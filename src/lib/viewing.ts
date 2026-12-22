@@ -83,6 +83,24 @@ export function projectViewings(rows: Facts[], rules: Rule[]): Viewing[] {
   });
 }
 
+// Group only adjacent, continuous positions. Keep every original record so
+// trial positions and split sources can still be reopened independently.
+export function viewingSessions(rows: Viewing[]) {
+  const sessions: Viewing[][] = [];
+  for (const row of rows) {
+    const session = sessions.at(-1);
+    const later = session?.at(-1);
+    const start = later?.intervals[0]?.[0];
+    const elapsed = later?.intervals.reduce((sum,[a,b])=>sum+b-a,0) ?? 0;
+    if (session && later && later.timeline === row.timeline && later.round === row.round &&
+        later.eligible && row.eligible && later.intent !== 'rewatch' && start !== undefined &&
+        Math.abs(row.playbackPosition-start) <= 3 && later.timestamp >= row.timestamp &&
+        later.timestamp-row.timestamp <= (elapsed+300)*1000) session.push(row);
+    else sessions.push([row]);
+  }
+  return sessions;
+}
+
 export function listViewings() {
   return viewingDb.transaction('r', viewingDb.facts, viewingDb.rules, async () =>
     projectViewings(await viewingDb.facts.toArray(), await viewingDb.rules.toArray()));
@@ -99,13 +117,24 @@ export async function previewCorrection(origins: string[], target: Target, direc
   if (!origins.length || new Set(origins).size !== origins.length) throw new Error('请选择不同的原始分集');
   const rows = await listViewings();
   const rules = await viewingDb.rules.bulkGet(origins);
+  const originals = origins.map(origin => rows.find(r => r.origin === origin));
+  if (origins.length > 1 && target && target !== 'auto' && originals.some((row,i) =>
+    !row || row.sourceKey !== originals[0]?.sourceKey || row.vodId !== originals[0]?.vodId ||
+    (i > 0 && row.episodeIndex <= (originals[i-1]?.episodeIndex ?? -1)))) {
+    throw new Error('源内位置重复或顺序已变化，请逐集确认');
+  }
   const changes = origins.map((origin, i) => {
     const group = rows.filter(row => row.origin === origin);
     if (!group.length) throw new Error('找不到原始记录');
     const before = rules[i]?.revisions.at(-1);
-    const after = target && target !== 'auto' ? { ...target, episode: target.episode + i * direction } : target;
+    const after = target && target !== 'auto' ? { ...target, episode: target.episode + (group[0].episodeIndex - originals[0]!.episodeIndex) * direction } : target;
     if (after !== null && after !== 'auto' && !validBinding(after)) throw new Error('请核对作品、季集和剪辑');
+    const aligned = after && after !== 'auto' ? rows.filter(row => row.origin !== origin &&
+      row.timeline === timeline(origin,after) && row.main) : [];
     return { origin, before, after, records: group.length, originalIndex: group[0].episodeIndex,
+      originalLabel: group[0].episodeLabel, positions: group.map(row=>row.playbackPosition),
+      aligned: aligned.map(row=>({origin:row.origin,position:row.playbackPosition,sequence:row.sequence})),
+      lastSequence:group[0].sequence,
       exception: origins.length > 1 && !!before && (before.single || before.target === null) };
   });
   return { id: recordId(), changes };
@@ -113,6 +142,17 @@ export async function previewCorrection(origins: string[], target: Target, direc
 
 export function applyCorrection(plan: Awaited<ReturnType<typeof previewCorrection>>) {
   return viewingDb.transaction('rw', viewingDb.rules, viewingDb.facts, async () => {
+    const rows = await listViewings();
+    for (const c of plan.changes) {
+      if (c.exception) continue;
+      const destination = timeline(c.origin,c.after);
+      const aligned = c.after && c.after !== 'auto' ? rows.filter(row=>row.origin!==c.origin &&
+        row.timeline===destination && row.main) : [];
+      if (rows.find(row=>row.origin===c.origin)?.sequence !== c.lastSequence ||
+          aligned.length !== c.aligned.length || aligned.some((row,i)=>row.sequence!==c.aligned[i].sequence ||
+          row.origin!==c.aligned[i].origin || row.playbackPosition!==c.aligned[i].position))
+        throw new Error('已预览的位置发生变化，请重新核对');
+    }
     for (const c of plan.changes) {
       if (c.exception) continue;
       const rule = await viewingDb.rules.get(c.origin) ?? { origin: c.origin, revisions: [] };

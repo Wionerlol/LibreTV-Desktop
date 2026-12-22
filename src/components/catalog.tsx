@@ -3,11 +3,14 @@
 import { useState, useEffect, useRef } from 'react';
 import { useQueries, useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
-import { episodeLabelAt } from '@/lib/episode-label';
+import { episodeLabel } from '@/lib/episode-label';
+import { candidateId, previousCandidate, reasonToConfirm, resolveEpisodes } from '@/lib/catalog-playback';
+import { listViewings } from '@/lib/viewing';
+import { useLiveQuery } from 'dexie-react-hooks';
 import { ratingOrder } from '@/lib/backup';
 import { api } from '@/lib/client-api';
 import { useAppStore, isSourceDisabled, isInDisabledSubscription, resolveSource } from '@/lib/store';
-import { buildWatchUrl, validateSourceUrl } from '@/lib/utils';
+import { buildWatchUrl, formatTime, validateSourceUrl } from '@/lib/utils';
 import {
   charts, channels, restoreChart, seriesTitle, sortDiscovery, type Bookmark, type Sort, matchRating, selectScore, platforms, asWork,
   type Feed, type Filter, type Platform, type Work,
@@ -20,10 +23,25 @@ const chip = 'rounded-lg bg-chip px-3 py-2 text-sm hover:bg-hover aria-pressed:b
 const grid = 'grid grid-cols-[repeat(auto-fill,minmax(min(128px,43%),1fr))] gap-x-4 gap-y-6';
 const initial: Filter = { platform: '豆瓣', min: 0, rule: 'default' };
 
-async function fetchFeed(feed: Feed, signal: AbortSignal) {
+const pageSize=50;
+const maxPages=10;
+function pageCount(key?:Bookmark) {
+  const offset = key?.offset ?? 0;
+  return Number.isSafeInteger(offset) ? Math.min(maxPages,Math.max(1,Math.floor(offset/pageSize)+1)) : 1;
+}
+
+async function fetchFeed(feed: Feed, signal: AbortSignal, pages=1) {
   const rows = feed.type === 'calendar' ? (await api.bangumiCalendar(signal)).days.flatMap(d => d.items)
     : feed.type === 'weekly' ? (await api.hotList(feed.tag, signal)).items
     : (await api.douban(feed.type, feed.tag, 0, 50, signal)).items;
+  if (feed.type==='movie' && pages>1) {
+    const entries = [...rows];
+    for(let page=1;page<pages && entries.length===page*pageSize;page++) {
+      const batch = await api.douban(feed.type,feed.tag,page*pageSize,pageSize,signal);
+      entries.push(...batch.items);
+    }
+    return entries.map(item=>asWork(item,feed));
+  }
   return rows.map((row,i) => ({...asWork(row,feed),
     heat:feed.tag === '热门' ? 1-i/rows.length : undefined}));
 }
@@ -50,6 +68,7 @@ function Browse({ view, query, onSearch }: Props) {
   const enabled = useAppStore(s => s.doubanEnabled);
   const [channel, setChannel] = useState('推荐');
   const [chart, setChart] = useState(-1);
+  const [pages,setPages] = useState(1);
   const [pins, setPins] = useState<number[]>([]);
   const [lists, setLists] = useState<number[]>([]);
   const [filter, setFilter] = useState<Filter>(initial);
@@ -81,8 +100,8 @@ function Browse({ view, query, onSearch }: Props) {
   const feeds = view === 'search' ? [] : isChart ? chart < 0 ? [...charts] : [charts[chart]]
     : channels[channel] ? [channels[channel]] : [...Object.values(channels)];
   const results = useQueries({ queries: feeds.map(feed => ({
-    queryKey: ['catalog', feed.type, feed.tag],
-    queryFn: ({ signal }: {signal: AbortSignal}) => fetchFeed(feed, signal),
+    queryKey: ['catalog', feed.type, feed.tag, feed.type==='movie' ? pages : 1],
+    queryFn: ({ signal }: {signal: AbortSignal}) => fetchFeed(feed, signal,pages),
     enabled, staleTime: 600_000, gcTime: 3600_000,
     retry: false, refetchOnWindowFocus: false, refetchOnMount: false,
   })) });
@@ -117,6 +136,7 @@ function Browse({ view, query, onSearch }: Props) {
       if (isChart && sessionChart) {
         anchor.current=sessionChart;
         setChart(sessionChart.chart);
+        setPages(pageCount(sessionChart));
       }
       const prefs = JSON.parse(localStorage.getItem('catalog-prefs') ?? '{}');
       const indices = (raw: unknown) => Array.isArray(raw) ? raw.filter(i => Number.isInteger(i) && charts[i]) : [];
@@ -140,14 +160,21 @@ function Browse({ view, query, onSearch }: Props) {
     anchor.current = key;
     sessionChart = index < 0 ? undefined : key ?? {chart:index,index:''};
     setChart(index);
+    setPages(pageCount(key));
     window.requestAnimationFrame(()=>{if(!key) window.scrollTo(0, index < 0 ? previous.current : 0);});
   }
 
   const chartRows = results[0]?.data;
   const refreshing = results[0]?.isFetching;
+  const paged = chart>=0 && charts[chart]?.type==='movie';
   useEffect(() => {
     if (!isChart || chart < 0 || !chartRows?.length || refreshing) return;
     if (anchor.current) {
+      if (paged && !chartRows.some(row=>row.key===anchor.current?.index) &&
+          (anchor.current.offset ?? 0)>=chartRows.length) {
+        setNotice('来源暂未返回原位置，已保留浏览记录');
+        return;
+      }
       const target = restoreChart(chartRows,anchor.current);
       if (target.change) { window.scrollTo(0,0); setNotice('本榜已换期，已回到榜首'); }
       else if(anchor.current.index) document.getElementById('work-' + target.key)?.scrollIntoView({block:'center'});
@@ -168,7 +195,7 @@ function Browse({ view, query, onSearch }: Props) {
     remember();
     window.addEventListener('scrollend',remember);
     return () => window.removeEventListener('scrollend',remember);
-  }, [chart, isChart, chartRows,refreshing]);
+  }, [chart, isChart, chartRows,refreshing,paged]);
 
   function card(row: Work, list = false) {
     const score = filter.min ? matchRating(row.scores,filter,order).score : selectScore(row.scores,sorted && sorted!=='hot' && sorted!=='year' && sorted!=='votes' ? sorted : order[0],order);
@@ -249,6 +276,15 @@ function Browse({ view, query, onSearch }: Props) {
       {results[i].isError && !results[i].data && <p className="text-muted text-sm">本榜暂不可用</p>}
     </section>) : <div className={lists.includes(chart) ? 'space-y-3' : grid}>
       {items.map(row => card(row,lists.includes(chart)))}
+    </div>}
+    {paged && pages>1 && !chartRows && !loading && <button className={chip} onClick={()=>setPages(pages-1)}>返回前一页</button>}
+    {paged && chartRows && <div className="text-sm text-muted">
+      {chartRows.length===pages*pageSize && items.length===chartRows.length && pages<maxPages ?
+        <button className={chip} disabled={loading} onClick={()=>{
+          anchor.current=sessionChart;
+          setPages(pages+1);
+        }}>继续加载 · 已展示 {items.length} 部</button> :
+        <span>{pages>=maxPages?'达到本次浏览上限':'来源未提供更多不重复的作品'} · 已展示 {items.length} 部</span>}
     </div>}
     {!overview && enabled && !loading && !errors.length && !items.length && <p>当前资料中没有符合条件的作品。</p>}
     {detail && <CatalogDetail row={detail} focusEpisodes={showEpisodes} close={() => setDetail(undefined)} onSearch={onSearch}/>}
@@ -338,8 +374,9 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
   const selection = useRef<HTMLDivElement>(null);
   const modal = useRef<HTMLDialogElement>(null);
   const store = useAppStore();
-  const [choice, setChoice] = useState(0);
-  const [group, setGroup] = useState(0);
+  const [choice, setChoice] = useState<string>();
+  const [selectedGroup, setGroup] = useState<number>();
+  const history = useLiveQuery(()=>listViewings().catch(()=>[]),[]);
   const [list, setList] = useState(false);
   const [spoilers, setSpoilers] = useState('strict');
   const [shown, reveal] = useState<number>();
@@ -352,13 +389,24 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
     enabled: !!sources.length, staleTime: 60000, retry: false, refetchOnWindowFocus: false,
   });
   const candidates = search.data?.list ?? [];
-  const chosen = candidates[choice];
+  const selectionKey = choice ?? previousCandidate(row,candidates,history ?? []);
+  const chosen = candidates.find(item=>candidateId(item)===selectionKey);
   const source = sources.find(s => s.key === chosen?.sourceKey);
   const detail = useQuery({
     queryKey: ['catalog-detail', chosen?.sourceKey,chosen?.vodId,source?.url],
-    queryFn: ({ signal }) => api.detail(chosen.vodId,source!,signal),
+    queryFn: ({ signal }) => api.detail(chosen!.vodId,source!,signal),
     enabled: !!source && !!chosen, staleTime: 60000, retry:false,
   });
+  const matches = useLiveQuery(async()=>{
+    if (!chosen || !detail.data || !history) return null;
+    const resolved = await resolveEpisodes(chosen,detail.data,history).catch(()=>null);
+    return resolved ? {...resolved,candidate:candidateId(chosen),detail:detail.data} : null;
+  },[chosen,detail.data,history]);
+  const validMatch = matches?.candidate === selectionKey && matches?.detail === detail.data ? matches : undefined;
+  const current = validMatch?.current;
+  const active = validMatch?.index ?? -1;
+  const group = selectedGroup ?? (active>=0 ? Math.floor(active/50) : 0);
+  const label = (index:number)=>episodeLabel(index,detail.data?.episodeInfo?.[index]?.label,validMatch?.bindings[index]);
   const info = detail.data?.videoInfo;
   const episodes = detail.data?.episodes ?? [];
   useEffect(() => {
@@ -402,13 +450,19 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
             <button onClick={() => void search.refetch()}>片源查询未完成，重试</button> :
           !candidates.length ? <p>未找到匹配项，可手动搜片源。</p> : <>
             <label className="block">候选片源 · 请核对季集和版本，独立播放
-              <select className={chip + ' block w-full mt-2'} value={choice}
-                onChange={e => {setChoice(+e.target.value);setGroup(0);reveal(undefined);}}>
-                {candidates.map((r,i) => <option key={i} value={i}>
-                  {[r.name,r.year,r.area,r.typeName,r.sourceName].filter(Boolean).join(' · ')}
+              <select className={chip + ' block w-full mt-2'} value={chosen ? selectionKey : ''}
+                onChange={e => {setChoice(e.target.value);setGroup(undefined);reveal(undefined);}}>
+                <option value="">请手动选择片源</option>
+                {candidates.map((r,i) => <option key={i} value={candidateId(r)}>
+                  {[reasonToConfirm(row,r),r.name,r.year,r.area,r.typeName,r.sourceName].filter(Boolean).join(' · ')}
                 </option>)}
               </select>
             </label>
+            {chosen && <>
+            {current && active>=0 && <Link prefetch={false} className={chip + ' inline-block'}
+              href={buildWatchUrl({sourceKey:chosen.sourceKey,vodId:chosen.vodId,title:chosen.name,index:active})+'&origin='+current.origin}>
+              继续观看 {episodes.length>1 ? label(active) : ''} · {formatTime(current.playbackPosition)}
+            </Link>}
             {detail.isFetching && <p>正在获取剧集…</p>}
             {detail.isError && <button onClick={() => void detail.refetch()}>详情读取失败，重试</button>}
             {info && <details>
@@ -423,7 +477,7 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
               }}>{list ? '数字网格' : '分集列表'}</button>
               {episodes.length > 50 && Array.from({length:Math.ceil(episodes.length/50)},(_,i) =>
                 <button key={i} className={chip} aria-pressed={group === i} onClick={() => {setGroup(i);reveal(undefined);}}>
-                  {episodeLabelAt(detail.data!,i*50)}–{episodeLabelAt(detail.data!,Math.min((i+1)*50,episodes.length)-1)}
+                  {label(i*50)}–{label(Math.min((i+1)*50,episodes.length)-1)}
                 </button>)}
             </div>}
             <div className={list ? 'grid gap-2' : 'flex gap-2 flex-wrap'}>
@@ -432,10 +486,10 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
                 const extra = detail.data?.episodeInfo?.[index];
                 const expanded = shown === index;
                 return <div key={index} className="flex items-center gap-2 flex-wrap">
-                  <Link prefetch={false} className={chip}
+                  <Link prefetch={false} className={chip} aria-current={active===index?'true':undefined}
                   href={buildWatchUrl({sourceKey:chosen.sourceKey,vodId:chosen.vodId,title:chosen.name,index,episodeUrl:url})}>
-                  {episodes.length === 1 && !row.isTv ? '播放' : episodeLabelAt(detail.data!,index)}
-                  {list && ' · '+chosen.sourceName}
+                  {episodes.length === 1 && !row.isTv ? '播放' : label(index)}
+                  {list && ' · '+chosen.sourceName}{active===index && ' · 在看'}
                 </Link>
                 {list && extra && <>
                   {(expanded || spoilers === 'off' || spoilers === 'light') && <span>{extra.label}</span>}
@@ -448,6 +502,7 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
               })}
             </div>
             {detail.data && !episodes.length && <p>该来源未返回可播放的分集。</p>}
+            </>}
           </>}
       </div>
     </div>

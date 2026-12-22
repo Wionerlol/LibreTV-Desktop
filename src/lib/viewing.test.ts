@@ -1,7 +1,7 @@
 import { beforeEach, it, expect, vi } from 'vitest';
 import {
   applyCorrection, exportViewing, linkEquivalent, listViewings, previewCorrection, restoreViewing,
-  startViewing, undoCorrection, viewingDb, viewingOrigin, viewingStatus,
+  startViewing, undoCorrection, viewingDb, viewingSessions, viewingOrigin, viewingStatus,
 } from './viewing';
 
 vi.mock('dexie', () => {
@@ -171,5 +171,34 @@ it('refuses to align conflicting seasons or cuts and ignores delayed callbacks a
     await expect(linkEquivalent(a,b)).rejects.toThrow('不同关联');
     expect(await startViewing(other).restore()).toBe(50);
     expect(await startViewing(input).restore()).toBe(1350);
+  }
+});
+
+it('preserves gaps in correction previews and rejects a stale destination',async()=>{
+  const urls=['one','two','three'];
+  const a={...input,episodeUrls:urls,totalEpisodes:3,mediaUrl:'one'};
+  const b={...a,mediaUrl:'three',episodeIndex:2};
+  const c={...a,sourceKey:'other'};
+  const target={work:'剧',season:2,episode:9,cut:'完整版'};
+  await play(120,'rewatch',a).detach();
+  await play(150,'rewatch',b).detach();
+  await play(800,'rewatch',c).detach();
+  await applyCorrection(await previewCorrection([await viewingOrigin(c)],target));
+  const plan=await previewCorrection([await viewingOrigin(a),await viewingOrigin(b)],target,-1);
+  expect(plan.changes[1].after).toMatchObject({episode:7});
+  expect(plan.changes[0].aligned[0].position).toBe(800);
+  await play(900,'rewatch',c).detach();
+  await expect(applyCorrection(plan)).rejects.toThrow('重新核对');
+  expect(await startViewing(a).restore()).toBe(120);
+});
+
+it('groups continuous aligned playback but not a new visit, different timeline, replay or trial',async()=>{
+  await play(120,'rewatch').detach();
+  const [old]=await listViewings();
+  const next={...old,sourceKey:'b',timestamp:old.timestamp+5000,intent:'resume' as const,intervals:[[120,125] as [number,number]]};
+  expect(viewingSessions([next,old])).toHaveLength(1);
+  for(const change of [{timestamp:old.timestamp+7200000},{timeline:'other'},{intent:'rewatch' as const},
+    {eligible:false,intent:'trial' as const},{round:'new'}]){
+    expect(viewingSessions([{...next,...change},old])).toHaveLength(2);
   }
 });

@@ -43,7 +43,7 @@ export function FollowChecks() {
             const detail = await api.detail(row.vodId, source, signal);
             const series = await numberedSeries(row, detail);
             if (signal.aborted || !series || enabledSource(row.sourceKey) !== source) continue;
-            const origins = await updateOrigins(row, entry, detail.episodes);
+            const origins = await updateOrigins(row, entry, detail.episodes, series.reversed);
             if (signal.aborted || enabledSource(row.sourceKey) !== source) continue;
             const fresh = readLibrary().entries[key];
             if (!fresh || fresh.added !== entry.added || fresh.follow !== entry.follow ||

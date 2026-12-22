@@ -46,3 +46,14 @@ it('records only new media hashes and drops ignored batches from later notificat
   expect(await updateOrigins(row,current,later)).toHaveLength(3);
   expect(await updateOrigins(row,{...current,ignored:4},later)).toHaveLength(1);
 });
+
+it('relocates the original numbered media after a reverse insertion without counting the tail as new',async()=>{
+  const episodes=['c','b','a'];
+  const saved={...row,episodeLabel:'第2集',episodeIndex:0,origin:await viewingOrigin({...row,
+    episodeIndex:0,episodeUrls:['b','a'],mediaUrl:'b'})};
+  const result=await numberedSeries(saved,{episodes,episodeInfo:[3,2,1].map(n=>({label:'第'+n+'集'})),
+    videoInfo:{sourceName:'A',sourceKey:'a',title:row.title}});
+  expect(result?.reversed).toBe(true);
+  expect(await updateOrigins(saved,entry,episodes,result?.reversed)).toEqual([
+    await viewingOrigin({...saved,episodeUrls:episodes,mediaUrl:'c',totalEpisodes:3})]);
+});

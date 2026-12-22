@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import Link from 'next/link';
 import {
-  listViewings, viewingDb, previewCorrection, applyCorrection, undoCorrection, type Viewing,
+  listViewings, viewingSessions, viewingDb, previewCorrection, applyCorrection, undoCorrection, type Viewing,
 } from '@/lib/viewing';
 import { episodeLabel, episodeNumber } from '@/lib/episode-label';
 import { workKey } from '@/lib/library';
@@ -130,7 +130,13 @@ export function HistoryPanel({ open, onClose }: { open: boolean; onClose: () => 
       {groups.map(([key, rows]) => {
         if (timeline) return <section key={key} className="mb-5">
           <h3 className="text-sm font-medium">{key}</h3>
-          {rows.map(row => <Session key={row.id} item={row} all={recent ?? []} />)}
+          {viewingSessions(rows).map(([row,...earlier])=><div key={row.id}>
+            <Session item={row} all={recent ?? []}/>
+            {earlier.length>0 && <details>
+              <summary className="text-xs text-muted">本次观看的其他位置 · {earlier.length}</summary>
+              {earlier.map(record=><Session key={record.id} item={record} historical all={recent ?? []}/>)}
+            </details>}
+          </div>)}
         </section>;
         const item = rows.find(r => r.main) ?? rows[0];
         return <article key={key} className="mb-3 rounded-xl bg-card px-4 py-2">
@@ -350,6 +356,7 @@ function Correction({ item, all, close }: { item: Viewing; all: Viewing[]; close
   const [season, setSeason] = useState(binding?.season ?? episodeNumber(item.episodeLabel)?.season ?? 1);
   const [episode, setEpisode] = useState(binding?.episode ?? episodeNumber(item.episodeLabel)?.episode ?? 1);
   const [cut, setCut] = useState(binding?.cut ?? '');
+  const [problem, setProblem] = useState('');
   const [scope, setScope] = useState('one');
   const [plan, setPlan] = useState<Awaited<ReturnType<typeof previewCorrection>>>();
   const { toast } = useToast();
@@ -359,6 +366,7 @@ function Correction({ item, all, close }: { item: Viewing; all: Viewing[]; close
   const rule = useLiveQuery(() => viewingDb.rules.get(item.origin), [item.origin]);
   const latest = rule?.revisions.at(-1);
   const preview = async (mode: 'bind' | 'detach' | 'auto') => {
+    setProblem('');
     const origins = scope === 'one' ? [item.origin] : Array.from(new Set(all
       .filter(r => r.sourceKey === item.sourceKey && r.vodId === item.vodId)
       .sort((a,b) => a.episodeIndex - b.episodeIndex).map(r => r.origin)));
@@ -366,14 +374,19 @@ function Correction({ item, all, close }: { item: Viewing; all: Viewing[]; close
       setPlan(await previewCorrection(origins,
         mode === 'bind' ? { work: work.trim(), season, episode, cut: cut.trim() } :
           mode === 'detach' ? null : 'auto', scope === 'reverse' ? -1 : 1));
-    } catch { toast('请核对作品、季集与剪辑，确保所有目标集号有效', 'error'); }
+    } catch (error) { setProblem(error instanceof Error ? error.message : '请核对作品、季集与剪辑'); }
   };
   return <div className="bg-chip p-3 rounded-lg text-xs space-y-2">
+    {problem && <p role="alert">{problem}</p>}
     {plan ? <>
       <p>只改变关联，保留各自原位置。同一作品、季集和剪辑将共用续播，请确认时间线一致。</p>
-      {plan.changes.map(c => <p key={c.origin}>原第 {c.originalIndex + 1} 项 · {c.records} 次观看 →
+      {plan.changes.map(c => <p key={c.origin}>{episodeLabel(c.originalIndex,c.originalLabel)} · {c.records} 次观看
+        （{c.positions.map(formatTime).join('、')}）→
         {c.exception ? '保留人工例外' : c.after === null ? '解绑' : c.after === 'auto' ? '恢复自动' :
-          ` ${c.after.work} 第 ${c.after.season} 季第 ${c.after.episode} 集 · ${c.after.cut}`}</p>)}
+          ` ${c.after.work} 第 ${c.after.season} 季第 ${c.after.episode} 集 · ${c.after.cut}`}
+        {!c.exception && c.aligned.map(r=><span className="block text-amber-600" key={r.origin}>
+          目标已有 {formatTime(r.position)} 进度，确认后保留双方记录，共用最近有效位置
+        </span>)}</p>)}
       <div className="flex gap-3">
         <button onClick={() => setPlan(undefined)}>返回修改</button>
         <button className="text-accent" onClick={() => void applyCorrection(plan).then(() => {

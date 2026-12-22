@@ -1,0 +1,32 @@
+import { expect, it } from 'vitest';
+import { asWork, charts } from './catalog';
+import { candidateId, previousCandidate, reasonToConfirm, resolveEpisodes } from './catalog-playback';
+import { viewingOrigin, type Viewing } from './viewing';
+
+const work=asWork({id:'1',title:'样本 第二季',year:2024,isTv:true,cover:''},charts[4]);
+const item={sourceKey:'s',sourceName:'站点',vodId:'v',name:work.title,year:'2024'};
+const saved={sourceKey:'s',vodId:'v',main:true,intent:'resume',episodeIndex:72,title:work.title} as Viewing;
+
+it('does not assign a film by search order, title or year alone',()=>{
+  const trailer={...item,typeName:'预告片'};
+  const older={...item,year:'2004'};
+  expect(previousCandidate(work,[trailer,older,item],[])).toBeUndefined();
+  expect(previousCandidate(work,[trailer,older,item],[{...saved,binding:null}])).toBeUndefined();
+  expect(previousCandidate(work,[trailer,older,item],[{...saved,sourceKey:'other'}])).toBeUndefined();
+  expect(previousCandidate(work,[trailer,older,{...item,vodId:'2'}],[saved])).toBeUndefined();
+  expect(previousCandidate(work,[trailer,older,item],[saved])).toBe(candidateId(item));
+  expect(reasonToConfirm(work,{...item,remarks:'电影解说'})).toBe('非正片候选');
+  expect(reasonToConfirm(work,{...item,year:undefined})).toBe('年份待核实');
+});
+
+it('resolves the corrected episode in a refreshed season rather than reusing an old index',async()=>{
+  const episodes=Array.from({length:100},(_,i)=>'episode-'+(i+1));
+  const origin=await viewingOrigin({...saved,episodeUrls:episodes,mediaUrl:episodes[72],totalEpisodes:episodes.length});
+  const history=[{...saved,origin,binding:{work:'series',season:2,episode:73,cut:'default'}}];
+  const detail={videoInfo:{sourceKey:'s',sourceName:'站点'},episodes:['insert',...episodes]};
+  const resolved=await resolveEpisodes(item,detail,history);
+  expect(resolved?.index).toBe(73);
+  expect(resolved?.bindings[73]).toEqual(history[0].binding);
+  expect((await resolveEpisodes(item,detail,[{...history[0],binding:null}]))?.current).toBeUndefined();
+  expect((await resolveEpisodes(item,{...detail,episodes:['other']},history))?.current).toBeUndefined();
+});
