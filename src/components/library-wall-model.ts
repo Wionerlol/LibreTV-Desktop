@@ -27,7 +27,7 @@ export function libraryCards(rows: Viewing[], data: Library): Card[] {
   const watched = new Map<string, Set<string>>();
   const members = new Set(data.lists.filter(list => !list.rule).flatMap(list => list.members));
   for (const row of rows) {
-    const id = workKey(row);
+    const id = workKey(row,data);
     timelines.set(row.origin, row.timeline);
     if (row.main && !active.has(id)) active.set(id, row);
     if (data.entries[id]?.episodeMarks?.[row.origin] ?? row.watched) {
@@ -54,7 +54,8 @@ export function libraryCards(rows: Viewing[], data: Library): Card[] {
     const playing = !!row && state(row, entry).playing;
     const batch = entry.updateOrigins?.map(origin => timelines.get(origin) ?? origin);
     const remaining = batch?.length ? [...new Set(batch)].filter(key => !seen.has(key)).length : undefined;
-    return [{ ...entry, id, row, playing, completed, watchedCount: seen.size, remaining }];
+    const title = row && data.seasons?.[id] ? row.title : entry.title;
+    return [{ ...entry, title, id, row, playing, completed, watchedCount: seen.size, remaining }];
   });
 }
 

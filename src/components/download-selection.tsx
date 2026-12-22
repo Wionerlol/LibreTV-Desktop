@@ -47,7 +47,7 @@ export function DownloadSelection({ payload, existing, onStart, onClose }: {
               anchor.current = i;
               select(selected.includes(i) ? selected.filter(n => n !== i) : [...selected, i]);
             }
-          }}>{episodeLabel(i,ep.episodeLabel)}{existing.has(ep.url) ? ' · 已有' : !ep.url ? ' · 缺源' : ''}</button>)}
+          }}>{episodeLabel(i,ep.episodeLabel,ep.binding)}{existing.has(ep.url) ? ' · 已有' : !ep.url ? ' · 缺源' : ''}</button>)}
       </div>
     </fieldset>}
     <p className="text-sm">选中 {plan.length} 项，新增 {valid.length} 项。开始后逐项选择保存位置，取消的项目不会入队。</p>

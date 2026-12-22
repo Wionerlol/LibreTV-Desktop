@@ -61,3 +61,25 @@ it('manual year, votes and heat sorts leave unknowns last without mutating sourc
   expect(seriesTitle('样本 第二季')).toBe('样本');
   expect(seriesTitle('样本 剧场版')).toBe('样本 剧场版');
 });
+
+import { withRatings } from './catalog';
+
+it('only merges verified additional ratings into the corresponding provider id',()=>{
+  const film=asWork({id:'1',title:'样本',cover:'',rating:'7.8'},charts[1]);
+  const batch={items:{'1':{IMDb:{value:8.6,votes:123,at:1,id:'tt1'}}},partial:true};
+  expect(withRatings(film,batch).scores).toEqual({豆瓣:7.8,IMDb:8.6});
+  expect(withRatings({...film,provider:'Bangumi'},batch).scores.IMDb).toBeUndefined();
+  expect(withRatings({...film,id:'2'},batch).scores.IMDb).toBeUndefined();
+  expect(film.scores.IMDb).toBeUndefined();
+});
+
+import { adjacentSeasons, seasonNumber } from './catalog';
+
+it('guards explicit season order when linking different source IDs',()=>{
+  expect(seasonNumber('样本 第十季')).toBe(10);
+  expect(adjacentSeasons('样本 第一季','样本 S02')).toBe(true);
+  expect(adjacentSeasons('样本 第十二季','样本 Season 13')).toBe(true);
+  expect(adjacentSeasons('样本 第三季','样本 第二季')).toBe(false);
+  expect(adjacentSeasons('样本 S1','样本 S3')).toBe(false);
+  expect(adjacentSeasons('样本 S0','样本 S1')).toBe(false);
+});

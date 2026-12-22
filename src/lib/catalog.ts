@@ -5,7 +5,7 @@ export type Platform = typeof platforms[number];
 // null is a confirmed absence, undefined means we do not know.
 export type Scores = Partial<Record<Platform, number | null>>;
 export type Filter = { platform: Platform; min: number; rule: 'default' | 'strict' | 'any' };
-export type Work = DoubanItem & { heat?:number; key: string; provider: Platform; scores: Scores; rank?: number };
+export type Work = DoubanItem & { extra?:Supplement; heat?:number; key: string; provider: Platform; scores: Scores; rank?: number };
 export const charts = [
   { label: '近期口碑', name: '豆瓣电影周榜', type: 'weekly', tag: 'douban_movie_weekly' },
   { label: '实时热门', name: '豆瓣热门电影', type: 'movie', tag: '热门' },
@@ -98,4 +98,37 @@ export function sortDiscovery(rows:Work[], sort:Sort, asc:boolean, order:readonl
 
 export function seriesTitle(title:string) {
   return title.replace(/\s*(?:第[一二三四五六七八九十百零〇两\d]+季|Season\s*\d+|S\d+)\s*$/iu,'').trim();
+}
+
+export type ExternalRating = {value:number|null;votes:number;at:number;id:string};
+export type Supplement = Partial<Record<'Bangumi'|'IMDb',ExternalRating>>;
+export type RatingBatch = {items:Record<string,Supplement>;partial:boolean};
+
+export function withRatings(row:Work, batch:RatingBatch|undefined): Work {
+  const extra = row.provider==='豆瓣' && /^\d+$/.test(row.id) && batch?.items?.[row.id];
+  if (!extra) return row;
+  const scores = {...row.scores};
+  for (const key of ['Bangumi','IMDb'] as const) {
+    const n = extra[key]?.value;
+    if (n===null || typeof n==='number' && n>0 && n<=10) scores[key]=n;
+  }
+  return {...row,scores,extra};
+}
+
+// A user may disambiguate missing season labels, but explicit numbers
+// must agree before enabling a transition between different source IDs.
+export function seasonNumber(title:string) {
+  const match=/(?:第([一二三四五六七八九十两\d]+)季|Season\s*(\d+)|S(\d+))\s*$/iu.exec(title);
+  if(!match)return;
+  const raw=match[1] ?? match[2] ?? match[3];
+  if(/^\d+$/.test(raw))return Number(raw);
+  const digit=(s:string)=>'零一二三四五六七八九'.indexOf(s.replace('两','二'));
+  if(raw.length===1 && raw!=='十')return digit(raw);
+  const tens=/^([一二三四五六七八九]?)十([一二三四五六七八九]?)$/.exec(raw);
+  if(tens)return (tens[1]?digit(tens[1]):1)*10+digit(tens[2]);
+}
+
+export function adjacentSeasons(from:string,to:string) {
+  const a=seasonNumber(from),b=seasonNumber(to);
+  return a!==0 && b!==0 && (a===undefined || b===undefined || b===a+1);
 }

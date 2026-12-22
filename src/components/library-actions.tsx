@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState, useRef } from 'react';
 import type { Viewing } from '@/lib/viewing';
-import { libraryKey, emptyLibrary, readLibrary, workKey, isLibrary, type Library, type Entry } from '@/lib/library';
+import { canonicalKey, libraryKey, emptyLibrary, readLibrary, workKey, isLibrary, type Library, type Entry } from '@/lib/library';
 import { useToast } from './toast';
 
 export function useLibrary() {
@@ -40,12 +40,14 @@ export function useLibrary() {
 }
 
 export function LibraryActions({item}:{item:Viewing}) {
-  return <WorkActions id={workKey(item)} title={item.title} pic={item.pic} resume={item.main} series={item.totalEpisodes>1}/>;
+  const {library}=useLibrary();
+  return <WorkActions id={workKey(item,library)} title={item.title} pic={item.pic} resume={item.main} series={item.totalEpisodes>1}/>;
 }
 
-export function WorkActions({id,title,pic,resume,series,...metadata}:{id:string;title:string;pic?:string;resume?:boolean;series?:boolean} & Pick<Entry,"score"|"platform"|"year"|"region"|"genre">) {
+export function WorkActions({id:rawId,title,pic,resume,series,...metadata}:{id:string;title:string;pic?:string;resume?:boolean;series?:boolean} & Pick<Entry,"score"|"platform"|"year"|"region"|"genre">) {
   const {library,save,failed} = useLibrary();
   const dialog = useRef<HTMLDialogElement>(null);
+  const id=canonicalKey(library,rawId);
   const entry = library.entries[id];
   const pinned = library.pin === id;
   function edit(values: Partial<Entry>,pin?:boolean) {

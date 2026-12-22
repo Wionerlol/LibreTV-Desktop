@@ -53,3 +53,30 @@ export function stepEpisode(detail: VideoDetail, index: number, step: 1 | -1, bi
   }
   return { index: target, cross };
 }
+
+// A gap, silently detached entry or alternate cut cannot prove the season ended.
+export function atSeasonEnd(detail: VideoDetail, index: number, bindings: Binding[]) {
+  const numbers = detail.episodes.map((_,i) => bindings[i] === null ? undefined :
+    episodeNumber(detail.episodeInfo?.[i]?.label,bindings[i]));
+  const current = numbers[index];
+  if (!current?.episode || current.season === 0) return false;
+  const used = new Set<number>();
+  for (const [i,n] of numbers.entries()) {
+    if (bindings[i] === null) return false;
+    if (n?.season === 0 || !n && /^(?:特别篇|番外|剧场版|SP)\s*\d*$/i.test(detail.episodeInfo?.[i]?.label.trim() ?? '')) continue;
+    if (!n?.episode || n.season !== current.season || n.episode > current.episode || used.has(n.episode)) return false;
+    used.add(n.episode);
+  }
+  return used.size === current.episode;
+}
+
+// The stored successor uses the same corrected step as the player. Cross-season
+// continuation needs explicit confirmation and is never a home-page shortcut.
+export function episodeNavigation(detail: VideoDetail, index: number, bindings: Binding[]) {
+  const next = stepEpisode(detail, index, 1, bindings);
+  return {
+    next,
+    previous: stepEpisode(detail, index, -1, bindings),
+    nextIndex: next && !next.cross ? next.index : undefined,
+  };
+}

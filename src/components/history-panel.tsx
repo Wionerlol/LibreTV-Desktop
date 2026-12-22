@@ -8,7 +8,7 @@ import {
 } from '@/lib/viewing';
 import { episodeLabel, episodeNumber } from '@/lib/episode-label';
 import { workKey } from '@/lib/library';
-import { LibraryActions } from './library-actions';
+import { LibraryActions, useLibrary } from './library-actions';
 import { Drawer } from './drawer';
 import { ConfirmDialog } from './confirm-dialog';
 import { EmptyState, LoadingState } from './states';
@@ -60,6 +60,7 @@ export function HistoryPanel({ open, onClose }: { open: boolean; onClose: () => 
   }, [history, keyword]);
 
   const total = history?.length ?? 0;
+  const {library}=useLibrary();
   const groups = useMemo(() => {
     const map = new Map<string, Viewing[]>();
     for (const row of recent ?? []) {
@@ -68,11 +69,11 @@ export function HistoryPanel({ open, onClose }: { open: boolean; onClose: () => 
       const text = [date, row.title, row.sourceKey, b?.work, b?.cut,
         b ? '第' + b.season + '季' : '', episodeLabel(row.episodeIndex,row.episodeLabel,row.binding)];
       if (keyword && !text.join(' ').toLowerCase().includes(keyword)) continue;
-      const key = timeline ? date : workKey(row);
+      const key = timeline ? date : workKey(row,library);
       map.set(key, [...map.get(key) ?? [], row]);
     }
     return Array.from(map.entries());
-  }, [keyword, timeline, recent]);
+  }, [keyword, timeline, recent, library]);
 
   return (
     <Drawer

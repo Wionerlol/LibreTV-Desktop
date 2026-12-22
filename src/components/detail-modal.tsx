@@ -7,7 +7,7 @@ import type { SearchResultItem, VideoDetail } from '@/lib/types';
 import { buildWatchUrl, cn, formatTime } from '@/lib/utils';
 import { formatRemarks } from '@/lib/remarks';
 import { SmartImage } from './smart-image';
-import { episodeLabel, episodeNumber } from '@/lib/episode-label';
+import { episodeLabel, episodeNumber, stepEpisode } from '@/lib/episode-label';
 import { useAppStore, resolveSource } from '@/lib/store';
 import { useToast } from './toast';
 import { addSearchHistory } from '@/lib/db';
@@ -15,8 +15,8 @@ import { copyToClipboard } from '@/lib/clipboard';
 import { EmptyState, ErrorState, LoadingState } from './states';
 import { useFocusTrap } from './use-focus-trap';
 import { enqueueDownload } from './download-manager';
-import { listViewings, viewingOrigin, type Viewing } from '@/lib/viewing';
-import { workKey } from '@/lib/library';
+import { listViewings, viewingDb, viewingOrigin, type Viewing } from '@/lib/viewing';
+import { canonicalKey, workKey } from '@/lib/library';
 import { WorkActions, useLibrary } from './library-actions';
 import { Icon } from './icon';
 
@@ -219,7 +219,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
   const store = useAppStore();
   const { toast } = useToast();
   const { library, save } = useLibrary();
-  const [data, setData] = useState<{ origins: string[]; rows: Viewing[] }>();
+  const [data, setData] = useState<{ origins: string[]; rows: Viewing[]; bindings: Viewing['binding'][] }>();
   const [failed, setFailed] = useState(false);
   const [list, setList] = useState(false);
   const [spoilers, setSpoilers] = useState('strict');
@@ -245,6 +245,8 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
         origins.push(await viewingOrigin({ sourceKey, vodId, title, episodeIndex: index,
           totalEpisodes: episodes.length, mediaUrl: episodes[index], episodeUrls: episodes }));
       }
+      if (!active) return;
+      const bindings = (await viewingDb.rules.bulkGet(origins)).map(rule => rule?.revisions.at(-1)?.target);
       if (active) {
         const local = new Set(origins);
         const counterparts = new Map<string, string>();
@@ -256,7 +258,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
           const origin = counterparts.get(row.timeline);
           return origin && row.main ? [{...row, origin}] : [];
         });
-        setData({ origins, rows: relevant });
+        setData({ origins, rows: relevant, bindings });
       }
     }
     void read().catch(() => { if (active) setFailed(true); });
@@ -264,19 +266,30 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
   }, [episodes, sourceKey, title, vodId]);
 
   const last = data?.rows.find(row => row.main);
-  const byOrigin = new Map(data?.rows.map(row => [row.origin, row.binding]));
-  const bindingAt = (i: number) => data && byOrigin.get(data.origins[i]);
+  const bindingAt = (i: number) => data?.bindings[i];
   const labelAt = (i: number) => episodeLabel(i, episodeInfo?.[i]?.label, bindingAt(i));
   const numbers = episodes.map((_, i) => bindingAt(i) === null ? undefined : episodeNumber(episodeInfo?.[i]?.label, bindingAt(i)));
   const firstSeason = Math.min(...numbers.flatMap(n => n?.season ? [n.season] : []));
   const first = numbers.findIndex(n => n?.episode === 1 && (n.season === firstSeason || n.season === undefined));
-  const current = last && data ? data.origins.indexOf(last.origin) : Math.max(0, first);
-  const id = last ? workKey(last) : JSON.stringify([sourceKey, vodId]);
+  let current = last && data ? data.origins.indexOf(last.origin) : Math.max(0, first);
+  const id = last ? workKey(last, library) : canonicalKey(library, JSON.stringify([sourceKey, vodId]));
   const marks = library.entries[id]?.episodeMarks;
   function watched(index: number) {
     if (!data) return false;
     const origin = data.origins[index];
     return marks?.[origin] ?? data.rows.some(row => row.origin === origin && row.watched);
+  }
+
+  // Manual watched marks select the next contiguous confirmed episode.
+  // They never create a synthetic playback position.
+  if(!last && data && first>=0 && watched(first)){
+    let index=first;
+    while(watched(index)){
+      const next=stepEpisode({episodes,episodeInfo,videoInfo:{sourceKey,sourceName:item.sourceName}},index,1,data.bindings);
+      if(!next || next.cross)break;
+      index=next.index;
+    }
+    if(!watched(index))current=index;
   }
 
   function play(index: number, rewatch = false) {
@@ -289,7 +302,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
     close();
     enqueueDownload({
       sourceKey, vodId, title, workTitle: title, pic, current, url: episodes[current],
-      episodes: episodes.map((url, i) => ({ url, watched: watched(i), episodeLabel: episodeInfo?.[i]?.label, title: series ? title + ' ' + labelAt(i) : title })),
+      episodes: episodes.map((url, i) => ({ url, watched: watched(i), binding: bindingAt(i), episodeLabel: episodeInfo?.[i]?.label, title: series ? title + ' ' + labelAt(i) : title })),
     });
   }
 
@@ -329,7 +342,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
       {series && labelAt(current) + ' · '}{formatTime(last.playbackPosition)} · 剩余 {formatTime(Math.max(0, last.duration - last.playbackPosition))}
     </p>}
     <div className="flex flex-wrap items-center gap-2 my-3">
-      <button className="btn-primary" disabled={!data && !failed} onClick={() => play(current)}>{last ? '继续播放' : '立即播放'}</button>
+      <button className="btn-primary" disabled={!data && !failed} onClick={() => play(current)}>{last ? '继续播放' : current!==first && first>=0 ? '播放'+labelAt(current) : '立即播放'}</button>
       {last && <button className="btn-ghost btn-sm" onClick={() => play(current, true)}>重新观看</button>}
       <button className="btn-ghost btn-sm" disabled={!data && !failed} onClick={download}>下载</button>
       <button className="btn-ghost btn-sm" onClick={copyLinks}>复制链接</button>

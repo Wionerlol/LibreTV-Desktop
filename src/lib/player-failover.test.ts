@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { bufferingWatch, canRecover, failoverCandidates } from './player-failover';
+import { bufferingWatch, canRecoverStartup, canRecover, failoverCandidates } from './player-failover';
 import type { Viewing } from './viewing';
 
 const binding = { work: 'A', season: 1, episode: 8, cut: 'theatrical' };
@@ -50,4 +50,15 @@ it('reports repeated distinct waits once, never counting startup, offline, seeki
   expect(watch(v,true,78000)).toBe(false);
   expect(watch(v,true,81000)).toBe(true);
   expect(watch(v,true,85000)).toBe(false);
+});
+
+it('distinguishes exhausted startup failures from playable paused media and lost connections', () => {
+  const video = {error:null, readyState:0, seeking:false, ended:false, currentTime:0};
+  expect(canRecoverStartup(video,true,false)).toBe(true);
+  expect(canRecoverStartup({...video,readyState:3},true,false)).toBe(false);
+  expect(canRecoverStartup({...video,seeking:true},true,false)).toBe(false);
+  expect(canRecoverStartup(video,false,false)).toBe(false);
+  expect(canRecoverStartup(null,true,true)).toBe(true);
+  expect(canRecoverStartup(null,true,false)).toBe(false);
+  expect(canRecoverStartup(null,false,true)).toBe(false);
 });

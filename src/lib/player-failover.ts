@@ -41,3 +41,12 @@ export function bufferingWatch() {
     return notified;
   };
 }
+
+// Only terminal decoder/manifest errors and exhausted detail lookups enter
+// this path. Being paused before the first frame is normal.
+export function canRecoverStartup(video: Pick<HTMLVideoElement, 'ended' | 'seeking' | 'currentTime' | 'readyState' | 'error'> | null,
+  online: boolean, missingDetail: boolean) {
+  if (!online) return false;
+  if (!video) return missingDetail;
+  return !video.ended && !video.seeking && (video.readyState < 2 || !!video.error);
+}

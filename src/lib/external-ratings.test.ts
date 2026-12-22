@@ -1,0 +1,60 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { externalRatings, parseRatingIds, readBangumi, readMappings } from './external-ratings';
+import { fetchUpstreamJson, getCache } from './fetch-utils';
+
+vi.mock('./fetch-utils', () => ({fetchUpstreamJson:vi.fn(),getCache:vi.fn(),setCache:vi.fn()}));
+
+const row = {
+  id: {value:'1291561'}, entity:{value:'http://www.wikidata.org/entity/Q42'}, imdb:{value:'tt0245429'},
+  bgm:{value:'311'}, votes:{value:'120'}, score:{value:'8.4/10'}, date:{value:'2025-02-11T00:00:00Z'},
+};
+const ids = ['1291561'];
+beforeEach(()=>vi.resetAllMocks());
+
+describe('cross-platform public rating snapshots',()=>{
+  it('accepts bounded decimal IDs only, never a URL or SPARQL fragment',async()=>{
+    expect(parseRatingIds('12,12,34')).toEqual(['12','34']);
+    for(const value of ['','00','0','1,','https://example.org','1" }','1\n2',Array(51).fill('1').join(',')]){
+      expect(parseRatingIds(value)).toBeUndefined();
+      await expect(externalRatings([value],new AbortController().signal)).rejects.toThrow();
+    }
+    expect(fetchUpstreamJson).not.toHaveBeenCalled();
+  });
+  it('selects latest dated IMDb rating, never a percent or malformed rating',()=>{
+    const valid = {...row,date:{value:'2025-04-22T00:00:00Z'},score:{value:'7.9/10'}};
+    expect(readMappings(ids,[valid,row])[ids[0]].IMDb).toEqual({id:'tt0245429',value:7.9,votes:120,at:Date.parse(valid.date.value)});
+    for (const change of [{date:undefined},{score:{value:'94%'}},{score:{value:'11/10'}},{votes:{value:'0'}},{imdb:{value:'nm0245429'}}])
+      expect(readMappings(ids,[{...row,...change}])[ids[0]].IMDb).toBeUndefined();
+    expect(readMappings(ids,[row,{...row,score:{value:'7.1/10'}}])[ids[0]].IMDb).toBeUndefined();
+  });
+  it('does not merge ambiguous subjects or truncated results',()=>{
+    expect(readMappings(ids,[row,{...row,entity:{value:'http://www.wikidata.org/entity/Q7'}}])).toEqual({});
+    expect(readMappings(ids,[row,{...row,bgm:{value:'123'}}])[ids[0]].bgm).toBeUndefined();
+    expect(()=>readMappings(ids,Array(501).fill(row))).toThrow();
+  });
+  it('requires matching verified Bangumi subject, type and rating totals',()=>{
+    const subject={id:311,type:2,rating:{score:8.3,total:1234}};
+    expect(readBangumi('311',subject)).toMatchObject({value:8.3,votes:1234});
+    expect(readBangumi('311',{...subject,rating:{score:0,total:0}}).value).toBeNull();
+    for(const change of [{id:3},{type:1},{rating:undefined},{rating:{score:0,total:120}}])
+      expect(()=>readBangumi('311',{...subject,...change})).toThrow();
+  });
+  it('retains independently verified ratings on failure, with no fallback invented',async()=>{
+    vi.mocked(fetchUpstreamJson).mockResolvedValueOnce({results:{bindings:[row]}}).mockRejectedValueOnce(new Error('timeout'));
+    const result=await externalRatings(ids,new AbortController().signal);
+    expect(result.partial).toBe(true);
+    expect(result.items[ids[0]].IMDb?.value).toBe(8.4);
+    expect(result.items[ids[0]].Bangumi).toBeUndefined();
+    expect(vi.mocked(fetchUpstreamJson).mock.calls.map(([url])=>new URL(url).hostname)).toEqual(['query.wikidata.org','api.bgm.tv']);
+  });
+
+  it('retains dated snapshots on outage but refuses stale scores after an ID change',async()=>{
+    const prior={value:8.2,id:'311',at:123,votes:444};
+    vi.mocked(getCache).mockImplementation(key=>key.startsWith('last-') ? {Bangumi:prior} : undefined);
+    vi.mocked(fetchUpstreamJson).mockRejectedValueOnce(new Error('timeout'));
+    expect(await externalRatings(ids,new AbortController().signal)).toEqual({partial:true,items:{1291561:{Bangumi:prior}}});
+    vi.mocked(fetchUpstreamJson).mockResolvedValueOnce({results:{bindings:[{...row,bgm:{value:'987'}}]}})
+      .mockRejectedValueOnce(new Error('timeout'));
+    expect((await externalRatings(ids,new AbortController().signal)).items[ids[0]].Bangumi).toBeUndefined();
+  });
+});

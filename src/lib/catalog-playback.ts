@@ -1,3 +1,4 @@
+import { episodeNumber, stepEpisode } from './episode-label';
 import type { SearchResultItem, VideoDetail } from './types';
 import type { Work } from './catalog';
 import { viewingOrigin, type Viewing } from './viewing';
@@ -38,5 +39,56 @@ export async function resolveEpisodes(item:SearchResultItem, detail:VideoDetail,
   const records = new Map(rows.map(r=>[r.origin,r.binding]));
   const current = rows.find(r=>r.main && r.binding!==null && r.intent!=='trial' &&
     !r.watched && origins.includes(r.origin));
-  return { bindings:origins.map(o=>records.get(o)), current, index:current ? origins.indexOf(current.origin) : -1 };
+  return { origins, watched:origins.map(origin=>rows.some(r=>r.origin===origin && r.watched)), bindings:origins.map(o=>records.get(o)), current, index:current ? origins.indexOf(current.origin) : -1 };
+}
+
+// Search results alone may be a remake. Compare independent fields from
+// the source detail too, and never infer a cut or share its timeline here.
+const parts = (s?:string) => (s ?? '').split(/[、,，/|\s]+/).filter(Boolean);
+const overlap = (a?:string,b?:string) => parts(a).some(x=>parts(b).includes(x));
+const variant = /加长版|删减版|特别版|导演剪辑|抢先|枪版|解说|预告|片段|精编|花絮|特辑|番外|trailer|teaser/i;
+export function clearMatch(row:Work,item:SearchResultItem,detail:VideoDetail) {
+  const info=detail.videoInfo;
+  if (reasonToConfirm(row,item) || info.sourceKey!==item.sourceKey ||
+    info.title?.trim()!==row.title.trim() || (info.year && info.year.trim()!==String(row.year)) ||
+    variant.test([info.title,info.remarks,info.typeName,item.typeName,item.remarks].join(' '))) return false;
+  if (reasonToConfirm(row,{...item,typeName:info.typeName ?? item.typeName})) return false;
+  const region=info.area || item.area;
+  if (row.region && region && !overlap(row.region,region)) return false;
+  if (row.directors && info.director && !overlap(row.directors,info.director)) return false;
+  const type=info.typeName || item.typeName;
+  const genreMatch=!!type && parts(row.genre).some(x=>type.includes(x));
+  const alignedType=row.isTv ? /剧|连续|动漫|综艺/.test(type ?? '') : row.isTv===false && /电影|片$/.test(type ?? '');
+  return overlap(row.directors,info.director) || overlap(row.cast,info.actor) ||
+    (overlap(row.region,region) && (genreMatch || alignedType));
+}
+
+export function firstPlayable(row:Work,detail:VideoDetail) {
+  const valid=(index:number)=>/^https?:\/\//i.test(detail.episodes[index] ?? '') &&
+    detail.episodes.indexOf(detail.episodes[index])===detail.episodes.lastIndexOf(detail.episodes[index]);
+  if (row.isTv===false && detail.episodes.length===1 && !variant.test(detail.episodeInfo?.[0]?.label ?? '')) {
+    return valid(0) ? 0 : -1;
+  }
+  if (!row.isTv) return -1;
+  const first=detail.episodes.flatMap((_,index)=>{
+    const n=episodeNumber(detail.episodeInfo?.[index]?.label);
+    return n?.episode===1 && n.season!==0 ? [index] : [];
+  });
+  return first.length===1 && valid(first[0]) ? first[0] : -1;
+}
+
+export function nearby(detail:VideoDetail,index:number,bindings:Viewing['binding'][]=[]) {
+  if (index<0) return [];
+  const indices=[index];
+  for (const direction of [-1,1] as const) {
+    let pos=index;
+    for(let n=0;n<2;n++){
+      const step=stepEpisode(detail,pos,direction,bindings);
+      if (!step || step.cross) break;
+      pos=step.index;
+      if (direction===1) indices.push(pos);
+      else indices.unshift(pos);
+    }
+  }
+  return indices;
 }

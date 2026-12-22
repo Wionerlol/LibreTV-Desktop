@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { episodeLabel, episodeLabelAt, stepEpisode } from './episode-label';
+import { atSeasonEnd, episodeLabel, episodeLabelAt, stepEpisode } from './episode-label';
 
 function list(...labels: string[]) {
   return { episodes: labels.map((_,i)=>'https://example.invalid/'+i),
@@ -29,4 +29,12 @@ it('requires an explicit next season and skips extras', () => {
   expect(stepEpisode(list('S01E09','S03E01'),0,1)).toBeUndefined();
   expect(stepEpisode(list('S01E09','S02E01','片花'),0,1)).toBeUndefined();
   expect(stepEpisode(list('S01E09','S02E01'),0,1,[undefined,null])).toBeUndefined();
+});
+
+it('only treats a unique complete positive sequence as an explicit season boundary', () => {
+  expect(atSeasonEnd(list('S01E02','S01E01','SP1'),0,[])).toBe(true);
+  expect(atSeasonEnd(list('S01E02','S01E01','SP1'),1,[])).toBe(false);
+  expect(atSeasonEnd(list('S01E02','S01E01'),0,[undefined,null])).toBe(false);
+  expect(atSeasonEnd(list('S01E03','S01E01'),0,[])).toBe(false);
+  expect(atSeasonEnd(list('S01E02','S01E02'),0,[])).toBe(false);
 });

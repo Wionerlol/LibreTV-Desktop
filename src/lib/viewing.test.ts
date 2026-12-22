@@ -202,3 +202,36 @@ it('groups continuous aligned playback but not a new visit, different timeline, 
     expect(viewingSessions([{...next,...change},old])).toHaveLength(2);
   }
 });
+
+it('reconstructs corrected successors for old rows and respects detach, undo and backup',async()=>{
+  const episodeUrls=['a','b','c'];
+  const origins=[];
+  for(const [episodeIndex,mediaUrl] of episodeUrls.entries()){
+    const media={...input,episodeUrls,episodeIndex,mediaUrl,totalEpisodes:3,
+      nextIndex:episodeIndex<2?episodeIndex+1:undefined};
+    await play(120,'rewatch',media).detach();
+    const origin=await viewingOrigin(media);
+    origins.push(origin);
+    await applyCorrection(await previewCorrection([origin],{work:'series',season:1,episode:3-episodeIndex,cut:'original'}));
+  }
+  const projected=async()=> (await listViewings()).map(row=>row.nextOrigin);
+  expect(await projected()).toEqual([origins[1],origins[0],undefined]);
+  const snapshot=await exportViewing();
+  const change=await previewCorrection([origins[1]],null);
+  await applyCorrection(change);
+  await restoreViewing(snapshot,false);
+  expect(await projected()).toEqual([undefined,undefined,undefined]);
+  await undoCorrection(change.id);
+  expect(await projected()).toEqual([origins[1],origins[0],undefined]);
+});
+
+it('commits the eligibility transition on short clips even before pause',async()=>{
+  const video=Object.assign(new EventTarget(),{currentTime:0,duration:6,playbackRate:1,paused:false,seeking:false});
+  const detach=startViewing(input).attach(video as unknown as HTMLVideoElement);
+  for(let i=0;i<5;i++){
+    video.currentTime+=0.25;
+    video.dispatchEvent(new Event('timeupdate'));
+  }
+  expect(await startViewing(input).restore()).toBe(1.25);
+  await detach();
+});

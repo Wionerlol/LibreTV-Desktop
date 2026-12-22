@@ -171,7 +171,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
       const current = origins.indexOf(row.origin);
       if (current < 0) return setIssue('分集或版本已变化，请在详情中核对');
       enqueueDownload({
-        sourceKey: row.sourceKey, vodId: row.vodId, title: card.title, workTitle: card.title, current,
+        sourceKey: row.sourceKey, vodId: row.vodId, title: row.title, workTitle: row.title, current,
         url: episodes[current], episodes: episodes.map((url, index) => ({
           url, watched: card.episodeMarks?.[origins[index]] ?? rows.some(item => item.origin === origins[index] && item.watched),
           episodeLabel: info.episodeInfo?.[index]?.label,
@@ -402,7 +402,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
             dialog.current?.close(); requestShowDownloadManager();
           }}>打开下载</button> : <Link className="btn-primary" href={buildWatchUrl({
             sourceKey: current.row.sourceKey, vodId: current.row.vodId,
-            index: current.row.episodeIndex, title: current.title,
+            index: current.row.episodeIndex, title: current.row.title,
           }) + '&origin=' + current.row.origin + '&intent=resume'}>继续观看 · {formatTime(current.row.playbackPosition)}</Link>}
           <LibraryActions item={current.row} />
         </> : <>

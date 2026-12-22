@@ -74,6 +74,18 @@ function timeline(origin: string, binding?: Target) {
 
 export function projectViewings(rows: Facts[], rules: Rule[]): Viewing[] {
   const bindings = new Map(rules.map(r => [r.origin, r.revisions.at(-1)]));
+  // Older records saved the next source slot before manual corrections.
+  // Rebuild only from unambiguous origins in the same provider, season and cut.
+  const slot = (row: Facts, target: Binding, delta = 0) =>
+    JSON.stringify([row.sourceKey,row.vodId,target.work,target.season,target.cut,target.episode + delta]);
+  const corrected = new Map<string,string | null>();
+  for (const row of rows) {
+    const target = bindings.get(row.origin)?.target;
+    if (!target || target === 'auto') continue;
+    const id = slot(row,target);
+    if (!corrected.has(id)) corrected.set(id,row.origin);
+    else if (corrected.get(id)!==row.origin) corrected.set(id,null);
+  }
   const active = new Set<string>();
   return [...rows].sort((a, b) => b.sequence - a.sequence).map(row => {
     const revision = bindings.get(row.origin);
@@ -81,7 +93,11 @@ export function projectViewings(rows: Facts[], rules: Rule[]): Viewing[] {
     const key = revision?.shared?.key ?? timeline(row.origin, binding);
     const main = row.eligible && !active.has(key);
     if (main) active.add(key);
-    return { ...row, timeline: key, main, binding, sharedWork: revision?.shared?.work };
+    const nextOrigin = binding && binding!=='auto'
+      ? binding.season && corrected.get(slot(row,binding))===row.origin
+        ? corrected.get(slot(row,binding,1)) ?? undefined : undefined
+      : binding===null || row.nextOrigin && bindings.get(row.nextOrigin)?.target===null ? undefined : row.nextOrigin;
+    return { ...row, nextOrigin, timeline: key, main, binding, sharedWork: revision?.shared?.work };
   });
 }
 
@@ -242,9 +258,11 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
   // only when a caller is ready to handle failures.
   let originPromise: Promise<string> | undefined;
   let nextPromise: Promise<string> | undefined;
+  let cachedIndex: number | undefined;
   function nextOrigin() {
     const i = input.nextIndex;
     if (i === undefined || !input.episodeUrls?.[i] || i === input.episodeIndex) return;
+    if (i !== cachedIndex) { cachedIndex=i; nextPromise=undefined; }
     return nextPromise ??= viewingOrigin({...input, episodeIndex:i, mediaUrl:input.episodeUrls[i]});
   }
   const readOrigin = () => originPromise ??= viewingOrigin(input);
@@ -267,6 +285,7 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
       let intervals: Interval[] = [];
       let dirty = false;
       let lastWrite = 0;
+      let savedSustained = false;
       let lastPosition = 0;
       let seek = false;
       let queue = Promise.resolve();
@@ -328,7 +347,11 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
           intervals = unionIntervals([...intervals, [last.time, time]]);
           lastPosition = time;
           dirty = true;
-          if (!lastWrite || now - lastWrite >= 5000) flush();
+          // Short clips can qualify before the next periodic write. Persist
+          // the transition immediately even if navigation skips pause.
+          const qualified = !savedSustained && viewingStatus(intervals,video.duration,time).sustained;
+          if (qualified) savedSustained = true;
+          if (qualified || !lastWrite || now - lastWrite >= 5000) flush();
         }
         last = { time, wall: now };
       };
@@ -341,6 +364,7 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
           id = recordId();
           intervals = [];
           lastWrite = 0;
+          savedSustained = false;
         }
       };
       const events = { playing: begin, timeupdate: sample, seeking: jump, seeked: begin,

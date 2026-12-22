@@ -320,6 +320,7 @@ export function PlayerShell({
             }
           } else {
             setError(`视频加载失败，${message}，请尝试其他视频源`);
+            if (data.details !== 'bufferStalledError') propsRef.current.onRequestSwitchSource?.('startup');
           }
           break;
         }
@@ -331,6 +332,7 @@ export function PlayerShell({
   const loadEpisode = (targetUrl: string) => {
     if (!targetUrl) return;
     mediaHealthyRef.current = true;
+    stalls.current = bufferingWatch();
     playbackStartedRef.current = false;
     videoErrorRetryUsedRef.current = false;
     restoredRef.current = false;
@@ -359,9 +361,9 @@ export function PlayerShell({
 
     // 初始化每集状态
     mediaHealthyRef.current = true;
+    stalls.current = bufferingWatch();
     playbackStartedRef.current = false;
     videoErrorRetryUsedRef.current = false;
-    stalls.current = bufferingWatch();
     restoredRef.current = false;
     recoveryRef.current?.dispose();
     recoveryRef.current = new PlaybackRecovery();
@@ -451,6 +453,7 @@ export function PlayerShell({
         return;
       }
       setError('视频播放失败，请尝试其他视频源');
+      propsRef.current.onRequestSwitchSource?.(playbackStartedRef.current ? 'terminal' : 'startup');
     });
     art.on('video:timeupdate', () => {
       const now = Date.now();

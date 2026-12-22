@@ -31,7 +31,7 @@ export function FollowChecks() {
         }
         for (const row of await listViewings()) {
           if (controller.signal.aborted) return;
-          const key = workKey(row);
+          const key = workKey(row,readLibrary());
           if (!row.main || row.totalEpisodes < 2 || seen.has(key)) continue;
           seen.add(key);
           const entry = readLibrary().entries[key];
@@ -46,7 +46,7 @@ export function FollowChecks() {
             const origins = await updateOrigins(row, entry, detail.episodes, series.reversed);
             if (signal.aborted || enabledSource(row.sourceKey) !== source) continue;
             const fresh = readLibrary().entries[key];
-            if (!fresh || fresh.added !== entry.added || fresh.follow !== entry.follow ||
+            if (workKey(row,readLibrary())!==key || !fresh || fresh.added !== entry.added || fresh.follow !== entry.follow ||
                 fresh.ignored !== entry.ignored || fresh.latest !== entry.latest || series.count < (fresh.latest ?? 0)) continue;
             const next = followChange(fresh, row, series, Date.now());
             const updated = origins && next.latest === series.count ? { ...next, updateOrigins: origins } : next;

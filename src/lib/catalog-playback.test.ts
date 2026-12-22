@@ -30,3 +30,29 @@ it('resolves the corrected episode in a refreshed season rather than reusing an 
   expect((await resolveEpisodes(item,detail,[{...history[0],binding:null}]))?.current).toBeUndefined();
   expect((await resolveEpisodes(item,{...detail,episodes:['other']},history))?.current).toBeUndefined();
 });
+
+import { clearMatch, firstPlayable, nearby } from './catalog-playback';
+
+it('requires independent confirmation before suggesting first play and rejects trailers and conflicting remakes',()=>{
+  const episode={...item,area:'中国大陆',typeName:'国产剧'};
+  const detail={videoInfo:{sourceKey:'s',sourceName:'站点',title:item.name},episodes:['https://movie.invalid/a']};
+  expect(clearMatch(work,item,detail)).toBe(false);
+  const candidate={...work,region:'中国大陆'};
+  expect(clearMatch(candidate,episode,detail)).toBe(true);
+  expect(clearMatch(candidate,episode,{...detail,videoInfo:{...detail.videoInfo,year:'2022'}})).toBe(false);
+  expect(clearMatch(candidate,episode,{...detail,videoInfo:{...detail.videoInfo,remarks:'预告'}})).toBe(false);
+  expect(clearMatch(candidate,{...episode,area:'法国'},detail)).toBe(false);
+});
+
+it('quick pick uses real nearby episode labels, preserves reversed order mapping and stops at gaps',()=>{
+  const detail={
+    videoInfo:{sourceKey:'s',sourceName:'站点'},
+    episodes:[19,18,17,16,15,1].map(i=>'https://video.invalid/'+i),
+    episodeInfo:[19,18,17,16,15,1].map(i=>({label:'第'+i+'集'})),
+  };
+  expect(firstPlayable(work,detail)).toBe(5);
+  expect(firstPlayable(work,{...detail,episodeInfo:undefined})).toBe(-1);
+  expect(nearby(detail,2)).toEqual([4,3,2,1,0]);
+  expect(nearby(detail,2,[undefined,null])).toEqual([4,3,2]);
+  expect(nearby(detail,5)).toEqual([5]);
+});

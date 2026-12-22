@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { DownloadSelection } from './download-selection';
 import { LocalPlayer, type SavedDownload } from './download-local';
-import { listViewings, viewingOrigin } from '@/lib/viewing';
+import { episodeLabel } from '@/lib/episode-label';
+import { listViewings, viewingDb, viewingOrigin } from '@/lib/viewing';
 import type { DownloadEpisode } from '@/lib/download-selection';
 import { Drawer } from './drawer';
 import { Icon } from './icon';
@@ -266,12 +267,17 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
         if (!detail.sourceKey || !detail.vodId || !detail.episodes?.length) return detail;
         const watched = new Set((await listViewings()).filter(row => row.watched).map(row => row.origin));
         const episodeUrls = detail.episodes.map(item => item.url);
-        const episodes = await Promise.all(detail.episodes.map(async (ep, i) => ({
-          ...ep, watched: ep.watched ?? watched.has(await viewingOrigin({
-            sourceKey: detail.sourceKey!, vodId: detail.vodId!, title: detail.title,
-            episodeIndex: i, totalEpisodes: episodeUrls.length, mediaUrl: ep.url, episodeUrls,
-          })),
+        const origins = await Promise.all(detail.episodes.map((ep, i) => viewingOrigin({
+          sourceKey: detail.sourceKey!, vodId: detail.vodId!, title: detail.title,
+          episodeIndex: i, totalEpisodes: episodeUrls.length, mediaUrl: ep.url, episodeUrls,
         })));
+        const rules = await viewingDb.rules.bulkGet(origins);
+        const episodes = detail.episodes.map((ep, i) => {
+          const binding = rules[i]?.revisions.at(-1)?.target;
+          const title = detail.workTitle && episodeUrls.length > 1
+            ? detail.workTitle + ' ' + episodeLabel(i, ep.episodeLabel, binding) : ep.title;
+          return { ...ep, binding, title, watched: ep.watched ?? watched.has(origins[i]) };
+        });
         return { ...detail, episodes };
       };
       void prepare().then(async result => {

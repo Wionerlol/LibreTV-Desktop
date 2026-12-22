@@ -10,13 +10,14 @@ import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
 import { viewingOrigin, viewingDb, listViewings, type Viewing } from '@/lib/viewing';
 import { libraryCards, pendingUpdates } from './library-wall-model';
-import { episodeLabel, stepEpisode } from '@/lib/episode-label';
+import { atSeasonEnd, episodeLabel, stepEpisode } from '@/lib/episode-label';
 import { playbackState, resumeRows, workKey } from '@/lib/library';
 import { buildWatchUrl, formatTime } from '@/lib/utils';
 import { enabledSource, useAppStore, resolveSource } from '@/lib/store';
 import { LibraryWall } from './library-wall';
 import { LibraryActions, useLibrary, WorkActions } from './library-actions';
 import { SmartImage } from './smart-image';
+import { nextSeasonHref } from './season-link';
 import { DetailModal } from './detail-modal';
 
 export function resumeLink(row: Viewing) {
@@ -29,12 +30,13 @@ function progress(row:Viewing) {
 }
 
 function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean; select: () => void }) {
+  const {library}=useLibrary();
   const provider = useAppStore(s => resolveSource(s,row.sourceKey));
   const filter = useAppStore(s => s.adFilter);
   const nearEnd = row.totalEpisodes > 1 && row.duration > 0 &&
     (!playing || row.duration - row.playbackPosition <= Math.min(240, row.duration * 0.08));
   const next = useQuery({
-    queryKey: ['home-next',row.id,row.sequence,provider?.url,filter],
+    queryKey: ['home-next',row.id,row.sequence,provider?.url,filter,library.seasons],
     enabled: nearEnd && !!provider && row.binding !== null,
     retry: false, gcTime: 0, staleTime: 0,
     queryFn: async ({signal}) => {
@@ -48,7 +50,18 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
       if (index < 0 || stop.aborted) return null;
       const bindings = (await viewingDb.rules.bulkGet(origins)).map(rule=>rule?.revisions.at(-1)?.target);
       const target = stepEpisode(detail,index,1,bindings);
-      if (!target || target.cross || stop.aborted) return null;
+      if(stop.aborted)return null;
+      if(!target && atSeasonEnd(detail,index,bindings)){
+        const href=await nextSeasonHref(row.sourceKey,row.vodId,stop);
+        if(!href)return null;
+        const url=new URL(href,location.href).searchParams.get('url');
+        if(!url)return null;
+        const { decodePreview } = await import('./player-preview');
+        await decodePreview(url,0,stop,filter);
+        if(stop.aborted)return null;
+        return {href,label:'下一季首集'};
+      }
+      if (!target) return null;
       const i = target.index;
       if (row.nextOrigin && origins[i] !== row.nextOrigin) return null;
       const { decodePreview } = await import('./player-preview');
@@ -103,14 +116,14 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
     if(!rows || failed) return;
     const changes: Record<string,typeof library.entries[string]> = {};
     for (const row of rows) {
-      const id = workKey(row);
+      const id = workKey(row,library);
       if (!row.sustained || changes[id]) continue;
       const current = library.entries[id];
       if (current && !(current.hidden && row.timestamp > (current.hiddenAt ?? Infinity))) continue;
       changes[id] = current ? {...current,hidden:false} :
         {title:row.title,pic:row.pic?.match(/^https?:\/\//i)?row.pic:undefined,added:row.timestamp};
     }
-    const fixed = rows.find(r => r.main && workKey(r)===library.pin);
+    const fixed = rows.find(r => r.main && workKey(r,library)===library.pin);
     const release = fixed && fixed.totalEpisodes===1 && fixed.watched;
     if(release || Object.keys(changes).length) save(data=>({...data,
       pin:release && data.pin===library.pin ? undefined : data.pin,
@@ -126,30 +139,32 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
   const {hero,current,ordered} = resumeRows(rows,library);
   const state = playbackState(rows);
   const updates = new Map(libraryCards(rows,library).map(card=>[card.id,pendingUpdates(card)]));
-  const playing = (r:Viewing)=>state(r, library.entries[workKey(r)]).playing;
-  const pinRecord = rows.find(r=>r.main && workKey(r)===library.pin);
-  const active = current.find(r=>workKey(r)===chosen);
+  const playing = (r:Viewing)=>state(r, library.entries[workKey(r,library)]).playing;
+  const pinRecord = rows.find(r=>r.main && workKey(r,library)===library.pin);
+  const active = current.find(r=>workKey(r,library)===chosen);
   const pinned = !active && library.pin && (!pinRecord || hero===pinRecord) && library.entries[library.pin];
-  const row = active ?? (!pinned || hero && workKey(hero)===library.pin ? hero : undefined);
+  const row = active ?? (!pinned || hero && workKey(hero,library)===library.pin ? hero : undefined);
   const feature = query.data?.[0];
   const title = row?.title || (pinned && pinned.title) || feature?.title;
   const cover = row?.pic || (pinned && pinned.pic) || feature?.cover;
   const others = ordered(row);
   const cards = (items:Viewing[],mode="全部") => items.filter(r=>mode==='全部' || (mode==='在看' ? playing(r) :
-    !!updates.get(workKey(r)))).map(r=>
-    <article key={r.id} className="min-w-0" onContextMenu={e=>{
+    !!updates.get(workKey(r,library)))).map(r=>
+    <article key={r.id} className="group min-w-0" onContextMenu={e=>{
       e.preventDefault();
       const actions=e.currentTarget.querySelector('details');
       if(actions) actions.open=true;
     }}>
       <Link href={resumeLink(r)} className="relative block aspect-video overflow-hidden rounded-xl bg-chip" aria-label={'继续观看 '+r.title}>
         <Art pic={r.pic}/>
-        {!!updates.get(workKey(r)) && <span className="absolute top-2 left-2 rounded bg-sky-700 px-2 text-white">有更新</span>}
+        {!!updates.get(workKey(r,library)) && <span className="absolute top-2 left-2 rounded bg-sky-700 px-2 text-white">更新至第{library.entries[workKey(r,library)]?.latest}集</span>}
         <span className="absolute bottom-2 left-2 rounded bg-black/75 px-2 text-sm text-white">{progress(r)}</span>
         <progress className="absolute inset-x-0 bottom-0 w-full h-1 accent-sky-400" value={r.playbackPosition} max={r.duration}/>
       </Link>
       <button className="block truncate max-w-full text-left font-semibold mt-2" onClick={()=>{all.current?.close();select(r);}}>{r.title}</button>
       <div className="text-xs text-muted">剩余 {formatTime(Math.max(0,r.duration-r.playbackPosition))}</div>
+      {r.totalEpisodes>1 && <button className="text-sm text-accent group-hover:underline"
+        onClick={()=>{all.current?.close();select(r);}}>选集</button>}
       <details><summary className="cursor-pointer text-sm">更多</summary><LibraryActions item={r}/></details>
     </article>);
   return <>
@@ -165,7 +180,7 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
           <Link className="rounded-full bg-white text-black font-semibold px-6 py-3" href={title?'/?s='+encodeURIComponent(title):'/?view=discover'}>
             {title?'查看作品':'浏览发现'}</Link>}
           {row && <button className="px-4 py-3 bg-white/15 rounded-full" onClick={()=>select(row)}>详情{row.totalEpisodes>1?'与选集':''}</button>}
-          {current.length>1 && <button onClick={()=>choose(workKey(current[(current.indexOf(row!)+1)%current.length]))}>换一部</button>}
+          {current.length>1 && <button onClick={()=>choose(workKey(current[(current.indexOf(row!)+1)%current.length],library))}>换一部</button>}
         </div>
         {row ? <LibraryActions item={row}/> : pinned && library.pin ? <WorkActions id={library.pin} title={pinned.title} pic={pinned.pic}/> : null}
       </div>

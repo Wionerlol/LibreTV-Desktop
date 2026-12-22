@@ -1,4 +1,4 @@
-import { isLibrary, libraryKey } from './library';
+import { isLibrary, libraryKey, consolidate, canonicalKey } from './library';
 import Dexie, { type EntityTable } from 'dexie';
 import { db, exportConfig, planHistory, type ProgressEntry } from './db';
 import { flushPendingPersist, PERSIST_KEY } from './persist-storage';
@@ -245,7 +245,9 @@ export async function restoreBackup(content: string, scope: RestoreScope, previe
     if (raw && !isLibrary(library)) throw new Error('请先核实本机片库');
     const imported = data.library;
     for (const [key, value] of Object.entries(imported.entries)) {
-      if (Object.hasOwn(library.entries, key)) {
+      if (canonicalKey(library,key)!==key && Object.hasOwn(library.entries,canonicalKey(library,key))) {
+        summary.conflicts++;
+      } else if (Object.hasOwn(library.entries, key)) {
         if (JSON.stringify(value) === JSON.stringify(library.entries[key])) summary.existing++;
         else summary.conflicts++;
       } else {
@@ -261,12 +263,27 @@ export async function restoreBackup(content: string, scope: RestoreScope, previe
       } else if (JSON.stringify(previous) === JSON.stringify(list)) summary.existing++;
       else summary.conflicts++;
     }
+    // Local detachments and newer associations outrank archived links.
+    for (const field of ['sources','seasons'] as const) {
+      for (const [id,value] of Object.entries(imported[field] ?? {})) {
+        const previous=library[field]?.[id];
+        if(previous!==undefined){
+          if(JSON.stringify(previous)===JSON.stringify(value))summary.existing++;
+          else summary.conflicts++;
+          continue;
+        }
+        const links={...library[field],[id]:value};
+        if(!isLibrary({...library,[field]:links})){summary.conflicts++;continue;}
+        library[field]=links;
+        summary.added++;
+      }
+    }
     if (!raw) {
       library.pin = imported.pin;
       library.orders = imported.orders;
       library.sorting = imported.sorting;
     }
-    if (!preview) localStorage.setItem(libraryKey, JSON.stringify(library));
+    if (!preview) localStorage.setItem(libraryKey, JSON.stringify(consolidate(library)));
   }
   if (settings && !preview) {
     flushPendingPersist();
