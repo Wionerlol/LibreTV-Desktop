@@ -80,9 +80,67 @@ export async function fetchDoubanRecommend(
     title: s.title,
     cover: s.cover,
     rating: s.rate && s.rate !== '0' ? s.rate : undefined,
+    retrieved: Date.now(),
+    ratingUnknown: s.rate === undefined,
     isTv: type === 'tv',
   }));
 
   setCache(cacheKey, items, CACHE_TTL);
   return items;
+}
+
+type Subject = Pick<DoubanItem, 'id'|'year'|'region'|'genre'|'rating'|'isTv'|'directors'|'cast'|'retrieved'|'ratingUnknown'>;
+
+function yearOf(value: unknown) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 1800 && n < 3000 ? n : undefined;
+}
+
+function names(value: unknown) {
+  if (Array.isArray(value)) return value.filter(v => typeof v === 'string' && v.trim()).slice(0,12).join(' / ') || undefined;
+}
+
+export function readSubject(id: string, data: Record<string,unknown>): Subject {
+  if (String(data?.id) !== id) throw new Error('资料编号不匹配');
+  const score = Number(data.rate);
+  const rating = score > 0 && score <= 10 ? String(score) : undefined;
+  return {
+    id, year:yearOf(data.release_year), genre:names(data.types),
+    region:typeof data.region === 'string' ? data.region.split(/\s*\/\s*/).join(' / ') || undefined : undefined,
+    directors:names(data.directors), cast:names(data.actors),
+    isTv:data.subtype === 'TV' ? true : data.subtype === 'Movie' ? false : undefined,
+    rating, ratingUnknown: !rating && ![null, '', 0, '0', '暂无评分'].includes(data.rate as string),
+    retrieved: Date.now(),
+  };
+}
+
+async function doubanJson(path: string, signal?:AbortSignal) {
+  const res = await fetchUpstream('https://movie.douban.com/j/' + path, {
+    timeoutMs: 5000, signal,
+    headers: { 'User-Agent': UA, Referer: 'https://movie.douban.com/', Accept: 'application/json' },
+  });
+  if (!res.ok) throw new Error('豆瓣资料暂不可用');
+  return res.json();
+}
+
+export async function fetchSubject(id:string, signal?:AbortSignal) {
+  if (!/^\d{1,12}$/.test(id)) throw new Error('资料编号无效');
+  const key = 'subject:' + id;
+  const cached = getCache<Subject>(key);
+  if (cached) return cached;
+  const data = await doubanJson('subject_abstract?subject_id=' + id,signal);
+  const subject = readSubject(id,data?.subject);
+  setCache(key,subject,3600_000);
+  return subject;
+}
+
+export async function searchWorks(query: string, signal?:AbortSignal): Promise<DoubanItem[]> {
+  const raw = await doubanJson('subject_suggest?q=' + encodeURIComponent(query),signal);
+  if (!Array.isArray(raw)) throw new Error('作品查询未完成');
+  return raw.slice(0,20).flatMap(item => {
+    if (item?.type !== 'movie' || !/^\d{1,12}$/.test(String(item.id)) ||
+      typeof item.title !== 'string' || !item.title.trim()) return [];
+    return [{id:String(item.id),title:item.title,cover:typeof item.img === 'string' ? item.img : '',
+      year:yearOf(item.year),isTv:Number(item.episode)>0 ? true : undefined,ratingUnknown:true}];
+  });
 }

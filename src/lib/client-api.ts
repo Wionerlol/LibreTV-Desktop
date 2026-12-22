@@ -196,6 +196,11 @@ export const api = {
     }
   },
 
+  searchWorks: (q: string, signal?: AbortSignal) =>
+    request<DoubanResponse>('/api/douban?' + new URLSearchParams({ q }), { signal }),
+  subject: (id: string, signal?: AbortSignal) =>
+    request<Awaited<ReturnType<typeof import('./douban').fetchSubject>>>('/api/douban?' + new URLSearchParams({ id }), { signal }),
+
   douban: (type: 'movie' | 'tv', tag: string, pageStart: number, pageSize: number, signal?: AbortSignal) => {
     const sp = new URLSearchParams({ type, tag, pageStart: String(pageStart), pageSize: String(pageSize) });
     return request<DoubanResponse>(`/api/douban?${sp.toString()}`, { signal });

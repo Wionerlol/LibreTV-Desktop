@@ -27,3 +27,37 @@ it('retains primary, replacement and missing groups in both directions', () => {
     expect(sorted[0].IMDb).toBe(asc ? 8.1 : 8.6);
   }
 });
+
+import { restoreChart, sortDiscovery, seriesTitle } from './catalog';
+import { readSubject } from './douban';
+import { doubanWeeklyToItem } from './douban-weekly';
+
+it('matches subject metadata by provider ID and preserves unknown ratings', () => {
+  expect(()=>readSubject('12',{id:'33'})).toThrow();
+  const fields=readSubject('12',{id:'12',release_year:'2023',region:'中国大陆/美国',types:['剧情','科幻'],subtype:'TV'});
+  expect(fields).toMatchObject({ratingUnknown:true,year:2023,region:'中国大陆 / 美国',genre:'剧情 / 科幻',isTv:true});
+  expect(asWork({...fields,title:'样本',cover:''},charts[1]).scores.豆瓣).toBeUndefined();
+  expect(readSubject('12',{id:'12',rate:'8.8'}).rating).toBe('8.8');
+  expect(doubanWeeklyToItem({id:123,title:'样本',cover:'poster',card_subtitle:'2026 / 西班牙 / 剧情 悬疑 / 某导演'},false))
+    .toMatchObject({year:2026,region:'西班牙',genre:'剧情 / 悬疑'});
+});
+
+it('locates a moved work, its old rank after removal, and only resets on a confirmed new period',()=>{
+  const rows=Array.from({length:150},(_,i)=>asWork({id:String(i),title:'样本',cover:'',period:'周一'},charts[0]));
+  const book={chart:2,index:rows[124].key,offset:136,period:'周一'};
+  expect(restoreChart(rows,book)).toEqual({change:false,key:rows[124].key});
+  expect(restoreChart(rows,{...book,index:'removed'}).key).toBe(rows[136].key);
+  expect(restoreChart(rows,{...book,period:'上期'})).toEqual({change:true,key:rows[0].key});
+  expect(restoreChart(rows,{...book,period:undefined}).change).toBe(false);
+});
+
+it('manual year, votes and heat sorts leave unknowns last without mutating source ranks',()=>{
+  const base=asWork({id:'1',title:'A',cover:''},charts[1]);
+  const items=[base,{...base,heat:0.8,year:2023,votes:200},{...base,heat:0.2,year:2024,votes:100}];
+  expect(sortDiscovery(items,'year',true,[])).toEqual([items[1],items[2],base]);
+  expect(sortDiscovery(items,'votes',true,[])).toEqual([items[2],items[1],base]);
+  expect(sortDiscovery(items,'hot',false,[])).toEqual([items[1],items[2],base]);
+  expect(items[0]).toBe(base);
+  expect(seriesTitle('样本 第二季')).toBe('样本');
+  expect(seriesTitle('样本 剧场版')).toBe('样本 剧场版');
+});

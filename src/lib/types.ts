@@ -47,6 +47,11 @@ export interface VideoDetail {
 }
 
 export interface DoubanItem {
+  directors?: string;
+  cast?: string;
+  retrieved?: number;
+  ratingUnknown?: boolean;
+  period?: string;
   rank?: number;
   votes?: number;
   year?: number;

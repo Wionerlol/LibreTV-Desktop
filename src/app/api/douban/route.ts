@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
-import { fetchDoubanRecommend } from '@/lib/douban';
+import { fetchDoubanRecommend, fetchSubject, searchWorks } from '@/lib/douban';
 
 export const runtime = 'nodejs';
 
@@ -16,6 +16,16 @@ export async function GET(req: Request) {
   const pageSize = Math.min(50, Math.max(1, parseInt(url.searchParams.get('pageSize') || '25', 10) || 25));
 
   try {
+    const id = url.searchParams.get('id');
+    const q = url.searchParams.get('q')?.trim();
+    if (id !== null) {
+      if (!/^\d{1,12}$/.test(id)) return NextResponse.json({ error: '无效编号' }, { status: 400 });
+      return NextResponse.json(await fetchSubject(id,req.signal));
+    }
+    if (q !== undefined) {
+      if (!q || q.length > 100) return NextResponse.json({ error: '请输入有效片名' }, { status: 400 });
+      return NextResponse.json({ items: await searchWorks(q,req.signal) }, { headers: { 'Cache-Control':'no-store' } });
+    }
     const items = await fetchDoubanRecommend(type, tag, pageStart, pageSize);
     return NextResponse.json({ items });
   } catch (err) {

@@ -3,12 +3,13 @@
 import { useState, useEffect, useRef } from 'react';
 import { useQueries, useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
+import { episodeLabelAt } from '@/lib/episode-label';
 import { ratingOrder } from '@/lib/backup';
 import { api } from '@/lib/client-api';
 import { useAppStore, isSourceDisabled, isInDisabledSubscription, resolveSource } from '@/lib/store';
 import { buildWatchUrl, validateSourceUrl } from '@/lib/utils';
 import {
-  charts, channels, compareScores, matchRating, selectScore, platforms, asWork,
+  charts, channels, restoreChart, seriesTitle, sortDiscovery, type Bookmark, type Sort, matchRating, selectScore, platforms, asWork,
   type Feed, type Filter, type Platform, type Work,
 } from '@/lib/catalog';
 import { WorkActions } from './library-actions';
@@ -23,7 +24,22 @@ async function fetchFeed(feed: Feed, signal: AbortSignal) {
   const rows = feed.type === 'calendar' ? (await api.bangumiCalendar(signal)).days.flatMap(d => d.items)
     : feed.type === 'weekly' ? (await api.hotList(feed.tag, signal)).items
     : (await api.douban(feed.type, feed.tag, 0, 50, signal)).items;
-  return rows.map(row => asWork(row, feed));
+  return rows.map((row,i) => ({...asWork(row,feed),
+    heat:feed.tag === '热门' ? 1-i/rows.length : undefined}));
+}
+
+// Same session tab switches retain position. A fresh app opens the overview.
+let sessionChart: Bookmark | undefined;
+
+async function findWorks(query:string,signal:AbortSignal) {
+  return (await api.searchWorks(query,signal)).items.map(item=>asWork(item,charts[1]));
+}
+
+async function enrich(row:Work,signal:AbortSignal) {
+  const info = await api.subject(row.id,signal);
+  if (info.id !== row.id) throw Error('资料对应失败');
+  const item = { ...row, rating:info.rating, ...Object.fromEntries(Object.entries(info).filter(([,v])=>v!==undefined)) };
+  return {...item,scores:asWork(item,charts[1]).scores};
 }
 
 export function Catalog(props: Props) {
@@ -53,14 +69,16 @@ function Browse({ view, query, onSearch }: Props) {
     window.addEventListener('libretv-preferences',update);
     return () => window.removeEventListener('libretv-preferences',update);
   }, []);
-  const [sorted, setSorted] = useState<Platform | ''>('');
+  const [sorted, setSorted] = useState<Sort>('');
   const [asc, setAsc] = useState(false);
   const [detail, setDetail] = useState<Work>();
   const [notice, setNotice] = useState('');
-  const [last, setLast] = useState<{ chart: number; index: string }>();
+  const [last, setLast] = useState<Bookmark>();
+  const [limit,setLimit] = useState(6);
+  const [showEpisodes,setShowEpisodes] = useState(false);
   const isChart = view === 'charts';
   const overview = isChart && chart === -1;
-  const feeds = isChart ? chart < 0 ? [...charts] : [charts[chart]]
+  const feeds = view === 'search' ? [] : isChart ? chart < 0 ? [...charts] : [charts[chart]]
     : channels[channel] ? [channels[channel]] : [...Object.values(channels)];
   const results = useQueries({ queries: feeds.map(feed => ({
     queryKey: ['catalog', feed.type, feed.tag],
@@ -68,22 +86,38 @@ function Browse({ view, query, onSearch }: Props) {
     enabled, staleTime: 600_000, gcTime: 3600_000,
     retry: false, refetchOnWindowFocus: false, refetchOnMount: false,
   })) });
-  const all = [...new Map(results.flatMap(r => r.data ?? []).map(r => [r.key,r])).values()];
+  const works = useQuery({
+    queryKey:['works',query],queryFn:({signal})=>findWorks(query,signal),
+    enabled: enabled && view==='search' && !!query.trim(),retry:false, staleTime:600_000,
+  });
+  const data = view==='search' ? works.data ?? [] : results.flatMap(r=>r.data ?? []);
+  const raw = [...new Map(data.map(r=>[r.key,r])).values()];
+  const incomplete = isChart ? [] : raw.filter(r=>r.provider==='豆瓣' && (!r.genre || !r.region || !r.year));
+  const subjects = useQueries({queries:incomplete.slice(0,limit).map(row=>({
+    queryKey:['subject',row.key,row.retrieved],queryFn:({signal}:{signal:AbortSignal})=>enrich(row,signal),
+    enabled,staleTime:3600_000,retry:false,refetchOnMount:false,
+  }))});
+  const details = new Map(subjects.flatMap(q=>q.data ? [[q.data.key,q.data] as const] : []));
+  const all = raw.map(r=>details.get(r.key) ?? r);
   const matched = all.filter(row =>
     (!year || row.year === +year) && (!genre || row.genre?.split(' / ').includes(genre)) &&
-    (!region || row.region?.split(' / ').includes(region)) &&
-    (view !== 'search' || row.title.toLowerCase().includes(query.trim().toLowerCase())));
-  const items = matched.filter(r => matchRating(r.scores,filter,order).status === 'included');
+    (!region || row.region?.split(' / ').includes(region)));
+  const included = matched.filter(r => matchRating(r.scores,filter,order).status === 'included');
   const pending = matched.filter(r => matchRating(r.scores,filter,order).status === 'pending').length;
-  if (sorted) items.sort((a,b) => compareScores(a.scores,b.scores,sorted,asc,order));
-  const errors = results.filter(r => r.isError);
-  const loading = results.some(r => r.isFetching);
+  const items = isChart || (view==='search' && !sorted) ? included : sortDiscovery(included,sorted,asc,order);
+  const queries = [...results,works,...subjects];
+  const errors = queries.filter(r => r.isError);
+  const loading = queries.some(r => r.isFetching);
   const pinned = [...pins, ...charts.map((_,i) => i).filter(i => !pins.includes(i))];
-  const anchor = useRef('');
+  const anchor = useRef<Bookmark | undefined>(undefined);
   const previous = useRef(0);
 
   useEffect(() => {
     try {
+      if (isChart && sessionChart) {
+        anchor.current=sessionChart;
+        setChart(sessionChart.chart);
+      }
       const prefs = JSON.parse(localStorage.getItem('catalog-prefs') ?? '{}');
       const indices = (raw: unknown) => Array.isArray(raw) ? raw.filter(i => Number.isInteger(i) && charts[i]) : [];
       setPins(indices(prefs.pins));
@@ -91,7 +125,7 @@ function Browse({ view, query, onSearch }: Props) {
       const bookmark = JSON.parse(localStorage.getItem('catalog-bookmark') ?? 'null');
       if (Number.isInteger(bookmark?.chart) && charts[bookmark.chart] && typeof bookmark.index === 'string') setLast(bookmark);
     } catch { setNotice('未能读取榜单偏好'); }
-  }, []);
+  }, [isChart]);
 
   function save(p: number[], l: number[]) {
     try {
@@ -100,54 +134,70 @@ function Browse({ view, query, onSearch }: Props) {
     } catch { setNotice('榜单偏好未保存'); }
   }
 
-  function open(index: number, key = '') {
+  function open(index: number, key?:Bookmark) {
     if (overview) previous.current = window.scrollY;
+    setNotice('');
     anchor.current = key;
+    sessionChart = index < 0 ? undefined : key ?? {chart:index,index:''};
     setChart(index);
-    window.scrollTo(0, index < 0 ? previous.current : 0);
+    window.requestAnimationFrame(()=>{if(!key) window.scrollTo(0, index < 0 ? previous.current : 0);});
   }
 
+  const chartRows = results[0]?.data;
+  const refreshing = results[0]?.isFetching;
   useEffect(() => {
-    if (!isChart || chart < 0 || !items.length) return;
+    if (!isChart || chart < 0 || !chartRows?.length || refreshing) return;
     if (anchor.current) {
-      document.getElementById('work-' + anchor.current)?.scrollIntoView({block:'center'});
-      anchor.current = '';
+      const target = restoreChart(chartRows,anchor.current);
+      if (target.change) { window.scrollTo(0,0); setNotice('本榜已换期，已回到榜首'); }
+      else if(anchor.current.index) document.getElementById('work-' + target.key)?.scrollIntoView({block:'center'});
+      anchor.current = undefined;
     }
     const remember = () => {
       const el = Array.from(document.querySelectorAll<HTMLElement>('[data-chart-work]'))
         .find(n => n.getBoundingClientRect().bottom > 100);
       if (!el) return;
-      const bookmark = { chart, index: el.dataset.chartWork ?? '' };
+      const index = el.dataset.chartWork ?? '';
+      const offset = chartRows.findIndex(r=>r.key===index);
+      if (offset<0) return;
+      const bookmark = {chart,index,offset,period:chartRows[0]?.period,neighbor:chartRows[offset+1]?.key};
+      sessionChart=bookmark;
       setLast(bookmark);
       try { localStorage.setItem('catalog-bookmark', JSON.stringify(bookmark)); } catch { setNotice('浏览位置未保存'); }
     };
+    remember();
     window.addEventListener('scrollend',remember);
     return () => window.removeEventListener('scrollend',remember);
-  }, [chart, isChart, items.length]);
+  }, [chart, isChart, chartRows,refreshing]);
 
   function card(row: Work, list = false) {
-    const score = filter.min ? matchRating(row.scores,filter,order).score : selectScore(row.scores,sorted || order[0],order);
+    const score = filter.min ? matchRating(row.scores,filter,order).score : selectScore(row.scores,sorted && sorted!=='hot' && sorted!=='year' && sorted!=='votes' ? sorted : order[0],order);
     return <Poster key={row.key} row={row} list={list} chart={chart >= 0}
-      score={score && score.platform + ' ' + score.value.toFixed(1)} show={() => setDetail(row)} />;
+      score={score && score.platform + ' ' + score.value.toFixed(1)} show={(episodes=false) => {setShowEpisodes(episodes);setDetail(row);}} />;
   }
 
   return <section className="space-y-5 pb-10">
     <div className="flex gap-3 flex-wrap items-center">
       {isChart && !overview && <button className={chip} onClick={() => open(-1)}>‹ 榜单总览</button>}
       <h2 className="text-2xl font-bold">{isChart ? charts[chart]?.name ?? '榜单' : view === 'search' ? '作品' : '发现'}</h2>
-      {overview && last && <button className={chip} onClick={() => open(last.chart,last.index)}>继续浏览上次榜单</button>}
+      {overview && last && <button className={chip} onClick={() => open(last.chart,last)}>继续浏览上次榜单</button>}
       {isChart && !overview && <button className={chip} onClick={() => save(pins, lists.includes(chart) ?
         lists.filter(i => i !== chart) : [...lists,chart])}>{lists.includes(chart) ? '海报墙' : '详细列表'}</button>}
+      {isChart && !overview && <button className={chip} disabled={loading} onClick={()=>{
+        anchor.current=sessionChart;
+        void results[0].refetch();
+      }}>刷新榜单</button>}
+      {isChart && !overview && chartRows?.[0]?.period && <span>{chartRows[0].period}</span>}
       {view === 'search' && <button className={chip} onClick={() => onSearch(query)}>搜片源 · {query}</button>}
     </div>
     {notice && <p role="status">{notice}</p>}
     {!enabled && <p>推荐资料已关闭，可在设置中恢复。</p>}
-    {view === 'search' && <p className="text-xs text-muted">查找当前频道收录的作品。未收录的版本可直接搜片源。</p>}
+    {view === 'search' && <p className="text-xs text-muted">豆瓣作品搜索 · 未收录的版本可直接搜片源。</p>}
     {overview && <div className="flex gap-2 flex-wrap">{charts.map((c,i) =>
       <button className={chip} key={c.label} onClick={() => open(i)}>{c.label}</button>)}</div>}
     {!isChart && <div className="flex gap-2 flex-wrap">
       {view === 'discover' && ['推荐',...Object.keys(channels)].map(c =>
-        <button key={c} className={chip} aria-pressed={channel === c} onClick={() => setChannel(c)}>{c}</button>)}
+        <button key={c} className={chip} aria-pressed={channel === c} onClick={() => {setLimit(6);setChannel(c);}}>{c}</button>)}
       {(['year','genre','region'] as const).map(key => {
         const values = [...new Set(all.flatMap(row => String(row[key] ?? '').split(' / ')).filter(Boolean))].sort().reverse();
         const [label,value,set] = key === 'year' ? ['年份',year,setYear] as const :
@@ -167,8 +217,10 @@ function Browse({ view, query, onSearch }: Props) {
       <select className={chip} aria-label="评分规则" value={filter.rule} onChange={e => setFilter({...filter,rule:e.target.value as Filter['rule']})}>
         <option value="default">缺分时替代</option><option value="strict">严格指定</option><option value="any">任意平台</option>
       </select>
-      <select className={chip} aria-label="排序" value={sorted} onChange={e => setSorted(e.target.value as Platform)}>
-        <option value="">来源顺序</option>{platforms.map(p => <option value={p} key={p}>{p}评分</option>)}
+      <select className={chip} aria-label="排序" value={sorted} onChange={e => setSorted(e.target.value as Sort)}>
+        <option value="">{view==='search'?'相关度':'综合推荐'}</option>
+        <option value="year">上映年份</option><option value="votes">评价人数</option>
+        {view==='discover' && <option value="hot">热门榜热度</option>}{platforms.map(p => <option value={p} key={p}>{p}评分</option>)}
       </select>
       {sorted && <button className={chip} onClick={() => setAsc(!asc)}>{asc ? '升序 ↑' : '降序 ↓'}</button>}
       <button className={chip} onClick={() => {setFilter({...initial,platform:order[0]});setSorted('');setYear('');setRegion('');setGenre('');setChannel('推荐');}}>清空条件</button>
@@ -177,8 +229,11 @@ function Browse({ view, query, onSearch }: Props) {
       {errors.length > 0 && '部分资料暂时不可用。'}
       {errors.filter(r => r.data).map(r => '缓存于 ' + new Date(r.dataUpdatedAt).toLocaleString()).join(' · ')}
       {pending > 0 && ` ${pending} 部评分待核实，暂未计入筛选。`}
-      <button className="text-accent ml-3" onClick={() => results.forEach(r => void r.refetch())}>重试</button>
+      <button className="text-accent ml-3" onClick={() => errors.forEach(r => void r.refetch())}>重试</button>
     </div>}
+    {enabled && incomplete.length>limit && <button className={chip} disabled={loading} onClick={()=>setLimit(limit+6)}>
+      继续补充年份、地区与类型 · 还有 {incomplete.length-limit} 部
+    </button>}
     {loading && <p role="status">正在获取资料…</p>}
     {overview ? pinned.map(i => <section key={i} className="space-y-3">
       <div className="flex flex-wrap gap-3 items-center">
@@ -196,7 +251,7 @@ function Browse({ view, query, onSearch }: Props) {
       {items.map(row => card(row,lists.includes(chart)))}
     </div>}
     {!overview && enabled && !loading && !errors.length && !items.length && <p>当前资料中没有符合条件的作品。</p>}
-    {detail && <CatalogDetail row={detail} close={() => setDetail(undefined)} onSearch={onSearch}/>}
+    {detail && <CatalogDetail row={detail} focusEpisodes={showEpisodes} close={() => setDetail(undefined)} onSearch={onSearch}/>}
   </section>;
 }
 
@@ -213,35 +268,74 @@ function Actions({ row }: { row: Work }) {
 }
 
 function Poster({ row, show, score, list, chart }: {
-  row: Work; show: () => void; score?: string; list: boolean; chart: boolean;
+  row: Work; show: (episodes?:boolean) => void; score?: string; list: boolean; chart: boolean;
 }) {
   const [hover, setHover] = useState(false);
+  const poster = useRef<HTMLButtonElement>(null);
+  const [edge,setEdge] = useState({right:false,above:false});
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   function leave() { clearTimeout(timer.current); setHover(false); }
+  useEffect(()=>{
+    if (!hover) return;
+    const close = (event:KeyboardEvent)=>{
+      if (event.key!=='Escape' || event.isComposing || document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      leave();
+      poster.current?.focus({preventScroll:true});
+    };
+    window.addEventListener('keydown',close);
+    return ()=>window.removeEventListener('keydown',close);
+  },[hover]);
   return <article className="relative min-w-0" id={chart ? 'work-' + row.key : undefined}
     data-chart-work={chart ? row.key : undefined}
-    onPointerEnter={e => { if (e.pointerType === 'mouse') timer.current = setTimeout(() => setHover(true),350); }}
-    onPointerLeave={leave} onKeyDown={e => { if (e.key === 'Escape') leave(); }}>
-    <button className={'w-full text-left group ' + (list ? 'flex gap-4 items-center' : '')} onClick={() => {leave();show();}}>
+    onPointerEnter={e => {
+      if (e.pointerType!=='mouse') return;
+      const box = e.currentTarget.getBoundingClientRect();
+      setEdge({right:box.left + 242 > innerWidth,above:box.top>225 && !chart});
+      timer.current = setTimeout(() => setHover(true),350);
+    }}
+    onPointerLeave={leave}>
+    <button ref={poster} className={'w-full text-left group ' + (list ? 'flex gap-4 items-center' : '')} onClick={() => {leave();show();}}>
       <div className={'relative aspect-[2/3] bg-chip rounded-lg overflow-hidden ' + (list ? 'w-20 shrink-0' : '')}>
+        <span className="absolute inset-0 grid place-items-center p-3 text-center break-all text-muted">{row.title}</span>
         <Cover row={row} className="absolute inset-0 w-full h-full object-cover motion-safe:transition-transform group-hover:scale-105"/>
         {row.rank && <span className="absolute top-0 left-0 px-2 py-1 rounded-br-lg bg-black/80 text-white text-xs">#{row.rank}</span>}
         {score && <span className="absolute bottom-1 right-1 rounded px-1.5 py-0.5 text-amber-300 text-xs font-semibold bg-black/80">{score}</span>}
       </div>
       <div className="mt-2 min-w-0">
         <div className="truncate text-sm font-medium">{row.title}</div>
-        {list && <p className="text-xs text-muted mt-2">{row.provider} · {row.isTv ? '剧集 / 节目' : '电影'} · {score ?? '暂无评分'}</p>}
+        <p className="truncate text-xs text-muted">{[row.year,row.region,row.genre].filter(Boolean).join(' · ')}</p>
+        {list && <p className="text-xs text-muted mt-2">{row.provider} · {row.isTv===undefined ? '影视作品' : row.isTv ? '剧集 / 节目' : '电影'} · {score ?? '暂无评分'}</p>}
       </div>
     </button>
-    {hover && <div className="absolute bottom-8 left-0 w-full bg-card p-2 rounded-md shadow-xl z-10">
+    {hover && <div className={'absolute w-[min(232px,78vw)] max-h-52 overflow-y-auto bg-card text-content p-3 rounded-xl shadow-xl z-10 '+
+      (edge.right?'right-0 ':'left-0 ')+(edge.above?'bottom-[98%]':'top-0')}>
       <button className="text-xs font-semibold mb-1 text-left" onClick={() => {leave();show();}}>{row.title} ›</button>
+      <p className="text-xs">{[row.year,row.region,row.genre].filter(Boolean).join(' · ')}</p>
+      {Object.entries(row.scores).map(([provider,v])=>typeof v==='number' && <p className="text-xs" key={provider}>{provider} {v}</p>)}
+      {row.isTv && <button className={chip} onClick={()=>{leave();show(true);}}>选集</button>}
       <Actions row={row}/>
     </div>}
   </article>;
 }
 
-export function CatalogDetail({ row, close, onSearch }: { row: Work; close: () => void; onSearch: Props['onSearch'] }) {
+type DetailProps = { row: Work; close: () => void; onSearch: Props['onSearch']; focusEpisodes?:boolean };
+
+export function CatalogDetail(props:DetailProps) {
+  const [selected,select] = useState(props.row);
+  const title = seriesTitle(props.row.title);
+  const seasons = useQuery({queryKey:['works',title],queryFn:({signal})=>findWorks(title,signal),
+    enabled:!!props.row.isTv && !!title && props.row.provider==='豆瓣',retry:false,staleTime:600_000});
+  const related = (seasons.data ?? []).filter(r=>r.isTv && r.title!==props.row.title && seriesTitle(r.title)===title && r.key!==props.row.key);
+  return <WorkSheet {...props} key={selected.key} row={selected} seasons={[props.row,...related]} select={select}/>;
+}
+
+function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: DetailProps & {seasons:Work[];select:(row:Work)=>void}) {
+  const extraInfo = useQuery({queryKey:['subject',base.key,base.retrieved],queryFn:({signal})=>enrich(base,signal),
+    enabled:base.provider==='豆瓣' && !base.cast,retry:false,staleTime:3600_000});
+  const row = extraInfo.data ?? base;
+  const selection = useRef<HTMLDivElement>(null);
   const modal = useRef<HTMLDialogElement>(null);
   const store = useAppStore();
   const [choice, setChoice] = useState(0);
@@ -251,9 +345,9 @@ export function CatalogDetail({ row, close, onSearch }: { row: Work; close: () =
   const [shown, reveal] = useState<number>();
   const sources = [...new Set(store.selectedKeys)].filter(k => !isSourceDisabled(store,k) &&
     !isInDisabledSubscription(store,k)).map(k => resolveSource(store,k))
-    .filter(s => !!s && validateSourceUrl(s.url)).filter((s): s is NonNullable<typeof s> => !!s);
+    .filter(s => !!s && !(s.isAdult && store.yellowFilter) && validateSourceUrl(s.url)).filter((s): s is NonNullable<typeof s> => !!s);
   const search = useQuery({
-    queryKey: ['catalog-match',row.key,sources.map(s => s.key),store.yellowFilter],
+    queryKey: ['catalog-match',row.key,sources.map(s => [s.key,s.url]),store.yellowFilter],
     queryFn: ({ signal }) => api.search(row.title.slice(0,100),sources,store.yellowFilter,{signal}),
     enabled: !!sources.length, staleTime: 60000, retry: false, refetchOnWindowFocus: false,
   });
@@ -261,7 +355,7 @@ export function CatalogDetail({ row, close, onSearch }: { row: Work; close: () =
   const chosen = candidates[choice];
   const source = sources.find(s => s.key === chosen?.sourceKey);
   const detail = useQuery({
-    queryKey: ['catalog-detail', chosen?.sourceKey,chosen?.vodId],
+    queryKey: ['catalog-detail', chosen?.sourceKey,chosen?.vodId,source?.url],
     queryFn: ({ signal }) => api.detail(chosen.vodId,source!,signal),
     enabled: !!source && !!chosen, staleTime: 60000, retry:false,
   });
@@ -270,9 +364,10 @@ export function CatalogDetail({ row, close, onSearch }: { row: Work; close: () =
   useEffect(() => {
     const el = modal.current!;
     el.showModal();
+    if (focusEpisodes) selection.current?.focus();
     try { setList(localStorage.getItem('catalog-episodes') === 'list'); setSpoilers(localStorage.getItem('libretv-spoilers') || 'strict'); } catch {}
     return () => el.close();
-  }, []);
+  }, [focusEpisodes]);
   return <dialog ref={modal} onCancel={close} aria-label={row.title}
     onClick={e => { if (e.target === modal.current) close(); }}
     className="m-auto w-[92vw] max-w-4xl max-h-[88vh] bg-card text-content rounded-2xl backdrop:bg-black/65 backdrop:backdrop-blur-md">
@@ -282,16 +377,25 @@ export function CatalogDetail({ row, close, onSearch }: { row: Work; close: () =
       <div className="flex items-start gap-5 mb-5">
         <Cover row={row} className="hidden sm:block w-40 aspect-[2/3] rounded-lg object-cover"/>
         <div className="space-y-4 flex-1 min-w-0 pr-7">
-          <p className="text-xs font-medium">{row.provider} · {row.isTv ? '剧集 / 节目' : '电影'}</p>
+          <p className="text-xs font-medium">{row.provider} · {row.isTv===undefined ? '影视作品' : row.isTv ? '剧集 / 节目' : '电影'}</p>
           <h2 className="text-3xl font-bold break-words">{row.title}</h2>
           <p>{[row.year,row.region,row.genre].filter(Boolean).join(' · ')}</p>
-          {Object.entries(row.scores).map(([p,v]) => <p key={p}>{p} {v ?? '暂无评分'} {row.votes && p === row.provider && ` · ${row.votes} 人评价`}</p>)}
+          {Object.entries(row.scores).map(([p,v]) => <p key={p}>{p} {v === null ? '暂无评分' : v ?? '评分待核实'} {row.votes && p === row.provider && ` · ${row.votes} 人评价`}</p>)}
           {row.summary && <p className="text-sm">{row.summary}</p>}
+          {row.directors && <p className="text-sm">导演 · {row.directors}</p>}
+          {row.cast && <p className="text-sm">主演 · {row.cast}</p>}
+          {row.retrieved && <p className="text-xs text-muted">{row.provider} · {new Date(row.retrieved).toLocaleString()} 获取</p>}
+          {extraInfo.isError && <button className={chip} onClick={()=>void extraInfo.refetch()}>资料不完整，重试</button>}
+          {seasons.length>1 && <div className="flex gap-2 flex-wrap">
+            <span>相关季候选 · 请核对年份</span>
+            {seasons.map(s=><button className={chip} key={s.key} aria-pressed={s.key===row.key}
+              onClick={()=>select(s)}>{s.title} {s.year}</button>)}
+          </div>}
           <Actions row={row}/>
           <button className={chip} onClick={() => { close(); onSearch(row.title); }}>搜片源 ›</button>
         </div>
       </div>
-      <div className="rounded-xl bg-card/80 p-4 space-y-3 text-sm">
+      <div ref={selection} tabIndex={-1} className="rounded-xl bg-card/80 p-4 space-y-3 text-sm">
         {!sources.length ? <p>未启用点播源，可在设置中添加。</p> :
           search.isFetching ? <p>正在查找片源…</p> :
           search.isError || (!candidates.length && !!search.data?.failures?.length) ?
@@ -314,12 +418,12 @@ export function CatalogDetail({ row, close, onSearch }: { row: Work; close: () =
             </details>}
             {episodes.length > 1 && <div className="flex gap-2 flex-wrap">
               <button className={chip} onClick={() => {
-                setList(!list);
+                setList(!list);reveal(undefined);
                 try { localStorage.setItem('catalog-episodes',list ? 'grid' : 'list'); } catch {}
               }}>{list ? '数字网格' : '分集列表'}</button>
               {episodes.length > 50 && Array.from({length:Math.ceil(episodes.length/50)},(_,i) =>
-                <button key={i} className={chip} aria-pressed={group === i} onClick={() => setGroup(i)}>
-                  {i*50+1}–{Math.min((i+1)*50,episodes.length)}
+                <button key={i} className={chip} aria-pressed={group === i} onClick={() => {setGroup(i);reveal(undefined);}}>
+                  {episodeLabelAt(detail.data!,i*50)}–{episodeLabelAt(detail.data!,Math.min((i+1)*50,episodes.length)-1)}
                 </button>)}
             </div>}
             <div className={list ? 'grid gap-2' : 'flex gap-2 flex-wrap'}>
@@ -330,7 +434,8 @@ export function CatalogDetail({ row, close, onSearch }: { row: Work; close: () =
                 return <div key={index} className="flex items-center gap-2 flex-wrap">
                   <Link prefetch={false} className={chip}
                   href={buildWatchUrl({sourceKey:chosen.sourceKey,vodId:chosen.vodId,title:chosen.name,index,episodeUrl:url})}>
-                  {episodes.length === 1 ? '播放' : list ? '第 ' + (index+1) + ' 集 · ' + chosen.sourceName : index+1}
+                  {episodes.length === 1 && !row.isTv ? '播放' : episodeLabelAt(detail.data!,index)}
+                  {list && ' · '+chosen.sourceName}
                 </Link>
                 {list && extra && <>
                   {(expanded || spoilers === 'off' || spoilers === 'light') && <span>{extra.label}</span>}

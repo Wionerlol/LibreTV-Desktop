@@ -51,6 +51,7 @@ interface DoubanWeeklyRaw {
   year?: string | number;
   rating_count?: number;
   rank?: number;
+  card_subtitle?: string;
   genres?: string[];
   regions?: string[];
   cover_proxy?: string;
@@ -65,6 +66,7 @@ interface BaiduTeleplayRaw {
 interface SixtyResponse<T> {
   code?: number;
   data?: T;
+  period?: string;
 }
 
 /** 豆瓣周榜条目 → DoubanItem；缺标题或封面的脏数据丢弃 */
@@ -73,13 +75,18 @@ export function doubanWeeklyToItem(raw: DoubanWeeklyRaw, isTv: boolean): DoubanI
   // 可稳定加载；cover_proxy（doubanio.viki.moe 公共镜像）限流严重，仅作兜底
   const cover = raw.cover || raw.cover_proxy;
   if (!raw.id || !raw.title || !cover) return undefined;
-  const year = Number(raw.year);
+  const fields = raw.card_subtitle?.split(' / ') ?? [];
+  const knownLayout = fields.length >= 3 && /^\d{4}$/.test(fields[0]);
+  const year = Number(raw.year ?? (knownLayout ? fields[0] : undefined));
   const genre = Array.isArray(raw.genres) && raw.genres.filter(g => typeof g === 'string').join(' / ');
   const region = Array.isArray(raw.regions) && raw.regions.filter(g => typeof g === 'string').join(' / ');
   return {
     ...(Number.isInteger(year) && year > 1800 && year < 3000 ? { year } : {}),
     ...(raw.rating_count && Number.isSafeInteger(raw.rating_count) && raw.rating_count > 0 && raw.rating ? { votes: raw.rating_count } : {}),
     ...(raw.rank && Number.isSafeInteger(raw.rank) && raw.rank > 0 ? { rank: raw.rank } : {}),
+    ...(knownLayout && fields[1] && fields[2] ? {
+      region: fields[1].split(/\s+/).join(' / '), genre: fields[2].split(/\s+/).join(' / '),
+    } : {}),
     ...(genre ? { genre } : {}),
     ...(region ? { region } : {}),
     id: String(raw.id),
@@ -142,6 +149,9 @@ export async function fetchHotList(id: HotListId): Promise<DoubanItem[]> {
     items = assertArray<DoubanWeeklyRaw>(raw.data, '豆瓣周榜')
       .map((entry, index) => doubanWeeklyToItem({ ...entry, rank: entry.rank ?? index + 1 }, isTv))
       .filter((item): item is DoubanItem => item !== undefined);
+    // Only an explicit edition is evidence of a period change.
+    const period = typeof raw.period === 'string' ? raw.period.trim().slice(0,80) : undefined;
+    items = items.map(item => ({...item,period,retrieved:Date.now()}));
   } else {
     const raw = (await fetchJson('/v2/baidu/teleplay')) as SixtyResponse<BaiduTeleplayRaw[]>;
     items = assertArray<BaiduTeleplayRaw>(raw.data, '百度热播剧榜')

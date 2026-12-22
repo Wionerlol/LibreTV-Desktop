@@ -5,7 +5,7 @@ export type Platform = typeof platforms[number];
 // null is a confirmed absence, undefined means we do not know.
 export type Scores = Partial<Record<Platform, number | null>>;
 export type Filter = { platform: Platform; min: number; rule: 'default' | 'strict' | 'any' };
-export type Work = DoubanItem & { key: string; provider: Platform; scores: Scores; rank?: number };
+export type Work = DoubanItem & { heat?:number; key: string; provider: Platform; scores: Scores; rank?: number };
 export const charts = [
   { label: '近期口碑', name: '豆瓣电影周榜', type: 'weekly', tag: 'douban_movie_weekly' },
   { label: '实时热门', name: '豆瓣热门电影', type: 'movie', tag: '热门' },
@@ -25,7 +25,7 @@ export function asWork(item: DoubanItem, feed: Feed): Work {
   const provider = feed.type === 'calendar' ? 'Bangumi' : '豆瓣';
   const score = Number(item.rating);
   return { ...item, key: provider + '/' + item.id, provider, scores: {
-    [provider]: score > 0 && score <= 10 ? score : item.rating === undefined ? null : undefined,
+    [provider]: score > 0 && score <= 10 ? score : !item.ratingUnknown && item.rating === undefined ? null : undefined,
   } };
 }
 
@@ -56,4 +56,46 @@ export function compareScores(a: Scores, b: Scores, platform: Platform, asc: boo
   if (!x || !y) return Number(!x) - Number(!y);
   return Number(x.platform !== platform) - Number(y.platform !== platform) ||
     (x.value - y.value) * (asc ? 1 : -1);
+}
+
+export type Bookmark = { chart:number; index:string; offset?:number; period?:string; neighbor?:string };
+
+export function restoreChart(rows:Work[], bookmark:Bookmark) {
+  const period = rows[0]?.period;
+  if (period && bookmark.period && period !== bookmark.period) return { change:true, key:rows[0]?.key };
+  const position = rows.find(r=>r.key === bookmark.index) ??
+    (bookmark.chart === 2 ? undefined : rows.find(r=>r.key===bookmark.neighbor)) ??
+    rows[Math.min(rows.length-1, Math.max(0, bookmark.offset ?? 0))];
+  return { change:false, key:position?.key };
+}
+
+export type Sort = Platform | 'year' | 'votes' | 'hot' | '';
+export function sortDiscovery(rows:Work[], sort:Sort, asc:boolean, order:readonly Platform[], now = new Date().getFullYear()) {
+  if (sort === 'hot') return [...rows].sort((a,b) => {
+    if (a.heat === undefined || b.heat === undefined) return Number(a.heat===undefined)-Number(b.heat===undefined);
+    return (a.heat-b.heat)*(asc ? 1 : -1);
+  });
+  if (sort === 'year' || sort === 'votes') return [...rows].sort((a,b) => {
+    const x = a[sort], y = b[sort];
+    if (x === undefined || y === undefined) return Number(x===undefined)-Number(y===undefined);
+    return (x-y)*(asc ? 1 : -1);
+  });
+  if (sort) return [...rows].sort((a,b)=>compareScores(a.scores,b.scores,sort,asc,order));
+  // Discovery only. Popularity is relative to each source list, not a new rating.
+  const weight = (row:Work) => (row.heat ?? 0)*0.44 +
+    (selectScore(row.scores,order[0],order)?.value ?? 0)*0.032 +
+    (row.year ? 0.14 / (1+Math.abs(now-row.year)) : 0) +
+    Math.min(1,Math.log10(1+(row.votes ?? 0))/6)*0.10;
+  const queue = rows.map(row=>({row,weight:weight(row)})).sort((a,b)=>b.weight-a.weight);
+  const result:Work[] = [];
+  while(queue.length) {
+    const genre = result.at(-1)?.genre;
+    const pick = genre ? queue.findIndex(x=>x.weight>=queue[0].weight-0.05 && x.row.genre && x.row.genre!==genre) : 0;
+    result.push(queue.splice(Math.max(0,pick),1)[0].row);
+  }
+  return result;
+}
+
+export function seriesTitle(title:string) {
+  return title.replace(/\s*(?:第[一二三四五六七八九十百零〇两\d]+季|Season\s*\d+|S\d+)\s*$/iu,'').trim();
 }
