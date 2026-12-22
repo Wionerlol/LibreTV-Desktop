@@ -86,6 +86,7 @@ async function fixture(t, { serverOptions, routes = {}, beforeLogin } = {}) {
   const cookieCalls = [];
   let savedCookie;
   let stripHeaders;
+  let beforeRequest;
   let checkPermission;
   let requestPermission;
   let page = ORIGIN + '/';
@@ -93,7 +94,7 @@ async function fixture(t, { serverOptions, routes = {}, beforeLogin } = {}) {
     setPermissionCheckHandler(callback) { checkPermission = callback; },
     setPermissionRequestHandler(callback) { requestPermission = callback; },
     setDevicePermissionHandler() {},
-    webRequest: { onBeforeSendHeaders(callback) { stripHeaders = callback; } },
+    webRequest: { onBeforeRequest(filter, cb) { beforeRequest = cb; }, onBeforeSendHeaders(callback) { stripHeaders = callback; } },
     protocol: { handle(scheme, handler) { handlers.set(scheme, handler); } },
     cookies: {
       async set(cookie) {
@@ -108,11 +109,11 @@ async function fixture(t, { serverOptions, routes = {}, beforeLogin } = {}) {
   });
   await bridge.bootstrap(session, fixturePassword);
   const window = { webContents: Object.assign(new EventEmitter(), {
-    session, getURL: () => page, setWindowOpenHandler() {},
+    session, id: 3, mainFrame: { url: ORIGIN + "/" }, getURL: () => page, setWindowOpenHandler() {},
   }) };
   bridge.bindWindow(window);
   const invoke = (req) => handlers.get(new URL(req.url).protocol.slice(0, -1))(req);
-  return { bridge, window, invoke, stripHeaders, events, cookieCalls, checkPermission, requestPermission,
+  return { bridge, window, invoke, beforeRequest, stripHeaders, events, cookieCalls, checkPermission, requestPermission,
     setPage: (url) => { page = url; },
     forgetCookie: () => { savedCookie = undefined; },
     tamperCookie: () => { savedCookie = { ...savedCookie, value: fakeCookie.replace(/a$/, 'b') }; },
@@ -565,7 +566,16 @@ test('local playback stays inside an authenticated video request, with no fallba
   const h = await fixture(t);
   if (!h) return;
   const route = '/api/local-download/sample';
-  const video = { headers: { 'sec-fetch-dest': 'video' } };
+  const video = { headers: { range: 'bytes=0-' } };
+  const admit = (change = {}) => {
+    let result;
+    h.beforeRequest({ url: ORIGIN + route, resourceType: 'media', method: 'GET',
+      webContentsId: 3, frame: h.window.webContents.mainFrame, ...change }, decision => { result = decision; });
+    return !result.cancel;
+  };
+  for (const change of [{ frame: null }, { frame: { url: ORIGIN } }, { webContentsId: 4 },
+    { resourceType: 'xhr' }, { resourceType: undefined }, { method: 'POST' }]) assert.equal(admit(change), false);
+  assert.equal((await h.invoke(request(route, { headers: { 'sec-fetch-dest': 'video' } }))).status, 403);
   let reads = 0;
   h.bridge.bindMedia(id => {
     assert.equal(id, 'sample');
@@ -573,10 +583,14 @@ test('local playback stays inside an authenticated video request, with no fallba
     return new Response('media');
   });
   assert.equal((await h.invoke(request(route))).status, 403);
+  assert.ok(admit());
   assert.equal((await h.invoke(request(route, video, 'https://example.org'))).status, 403);
   assert.equal((await h.invoke(request(route + '?file=x', video))).status, 403);
+  assert.ok(admit());
   assert.equal(await (await h.invoke(request(route, video))).text(), 'media');
+  assert.equal((await h.invoke(request(route, video))).status, 403);
   await h.invoke(request('/api/auth', { method: 'DELETE' }));
+  assert.ok(admit());
   assert.equal((await h.invoke(request(route, video))).status, 401);
   assert.equal(reads, 1);
   assert.ok(!h.events.some(row => row.addressed.startsWith(route)));

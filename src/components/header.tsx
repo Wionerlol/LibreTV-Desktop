@@ -48,7 +48,9 @@ export function Header({ showSearch = false, view = "" }: { view?: string; showS
     const q = text.trim().slice(0, 100);
     if (!q) return;
     searchHistory.close();
-    router.push(`/?s=${encodeURIComponent(q)}`, { scroll: false });
+    expand(false);
+    field.current?.blur();
+    router.push(`/?s=${encodeURIComponent(q)}`);
     // 顶栏搜索一并写入最近搜索（此前只有首页会记录）
     searchHistory.record(q);
   };

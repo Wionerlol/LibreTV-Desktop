@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState, useRef, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { CatalogDetail } from './catalog';
 import { asWork, charts, type Work } from '@/lib/catalog';
@@ -67,6 +67,8 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
     if(Object.keys(changes).length) save(data=>({...data,entries:{...data.entries,...changes}}));
   },[rows,failed,library,save]);
 
+  const detailItem = useMemo(()=>selected ? {sourceKey:selected.sourceKey,vodId:selected.vodId,name:selected.title,pic:selected.pic,
+    sourceName:resolveSource(useAppStore.getState(),selected.sourceKey)?.name ?? selected.sourceKey}:null,[selected]);
   if(rows===null || failed) return <div role="alert">读取观看记录失败，请检查本地存储。
     <button className="btn-ghost" onClick={()=>retry(n=>n+1)}>重试</button></div>;
   if(!rows) return <div aria-busy="true" className="h-80 rounded-2xl animate-pulse bg-chip"/>;
@@ -122,7 +124,6 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
       </dialog>
     </section>}
     {work && <CatalogDetail row={work} close={()=>setWork(undefined)} onSearch={t=>router.push('/?view=sources&s='+encodeURIComponent(t))}/>}
-    <DetailModal item={selected ? {sourceKey:selected.sourceKey,vodId:selected.vodId,name:selected.title,pic:selected.pic,
-      sourceName:resolveSource(useAppStore.getState(),selected.sourceKey)?.name ?? selected.sourceKey}:null} onClose={()=>select(undefined)}/>
+    <DetailModal item={detailItem} onClose={()=>select(undefined)}/>
   </>;
 }

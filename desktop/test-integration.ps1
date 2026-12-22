@@ -64,6 +64,7 @@ $checks = [ordered]@{
     'source-import' = 'VOD source import'
     'vod-search' = 'Synthetic VOD search and detail'
     'media-playback' = 'Authorized media playback'
+    'local-playback' = 'Restarted local playback through the download manager'
     'native-download' = 'Native download with size and SHA-256'
     'mp4-standard-control' = 'Chromium playback of the standard MP4 control'
     'downloaded-file-chromium' = 'Chromium playback of the downloaded MP4'
@@ -120,7 +121,7 @@ try {
         throw 'The selected package cannot run the dedicated media probes.'
     }
     if (!$candidate.RuntimeProbe) {
-        foreach ($name in @('credential-canary', 'native-fullscreen', 'indexeddb', 'preset-initial', 'preset-restart', 'source-import', 'vod-search', 'media-playback', 'native-download', 'mp4-standard-control', 'downloaded-file-chromium', 'mp4-remux-control', 'business-persistence', 'main-response')) {
+        foreach ($name in @('credential-canary', 'native-fullscreen', 'indexeddb', 'preset-initial', 'preset-restart', 'source-import', 'vod-search', 'media-playback', 'native-download', 'local-playback', 'mp4-standard-control', 'downloaded-file-chromium', 'mp4-remux-control', 'business-persistence', 'main-response')) {
             Set-Check $name 'NOT RUN' 'The selected package does not contain the dedicated integration probe.'
         }
     }
@@ -351,7 +352,7 @@ if (!$candidate.MediaComparison) { $optional += @('mp4-standard-control', 'mp4-r
 if (!$candidate.RuntimeProbe -or !$hasLifecycle) { $optional += 'packaged-integration' }
 $required = @($results.Values | Where-Object Check -notin $optional)
 if ($candidate.MediaOnly) {
-    $focusedChecks = @('packaged-integration', 'autologin', 'anonymous-access', 'media-playback', 'native-download', 'downloaded-file-chromium', 'mp4-standard-control', 'mp4-remux-control', 'business-persistence')
+    $focusedChecks = @('packaged-integration', 'autologin', 'anonymous-access', 'media-playback', 'native-download', 'local-playback', 'downloaded-file-chromium', 'mp4-standard-control', 'mp4-remux-control', 'business-persistence')
     $required = @($required | Where-Object Check -in $focusedChecks)
 }
 if ($setupError -or @($results.Values | Where-Object { $_.Check -notin $optional -and $_.Status -eq 'FAIL' }).Count -or

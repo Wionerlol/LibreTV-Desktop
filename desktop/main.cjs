@@ -161,7 +161,10 @@ async function start() {
   const { manifest, runtimeRequire } = verifyRuntime(runtime);
   const password = configureNext();
 
-  desktop = createDesktopServer();
+  // Restart verification runs with external renderer requests and every
+  // upstream-backed Next API disabled. The local auth/session path remains real.
+  let offline = false;
+  desktop = createDesktopServer({ offline: () => offline });
   await listen(desktop.server);
   log('owned-listener', { origin: ORIGIN });
 
@@ -171,10 +174,17 @@ async function start() {
   if (shuttingDown) return;
   const handleNext = nextApp.getRequestHandler();
   const fixture = integration === 'initial' ? await prepareIntegrationFixtures(profile) : undefined;
-  desktop.enable(fixture?.media ? (request, response) => {
-    if (serveIntegrationMedia(fixture, request, response)) return;
+  desktop.enable((request, response) => {
+    const pathname = new URL(request.url, ORIGIN).pathname;
+    if (offline && pathname.startsWith('/api/') &&
+        !['/api/status', '/api/auth'].includes(pathname)) {
+      response.writeHead(503);
+      response.end();
+      return;
+    }
+    if (fixture?.media && serveIntegrationMedia(fixture, request, response)) return;
     return handleNext(request, response);
-  } : handleNext);
+  });
   log('next-prepared', {
     buildId: manifest.buildId, commit: manifest.commit, next: manifest.next,
     electron: process.versions.electron, node: process.versions.node, arch: process.arch,
@@ -233,6 +243,7 @@ async function start() {
   await desktop.load(window, '/live');
   log('renderer-loaded', { route: '/live' });
   await smokeRenderer();
+  offline = integration === 'restart';
   if (integration) await observeIntegration(desktop, fixture);
   log('smoke-ready', { control: 'file-v1' });
   await waitForSmokeClose(profile);

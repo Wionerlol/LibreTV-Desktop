@@ -183,7 +183,7 @@ async function boundedBody(request, signal) {
   return Buffer.concat(chunks, bytes);
 }
 
-function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 30_000 } = {}) {
+function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 30_000, offline = () => false } = {}) {
   const admission = randomBytes(32).toString('base64url');
   const expected = Buffer.from(admission);
   const peers = new Map();
@@ -192,6 +192,10 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
   let draining = false;
   let handleRequest;
   let localMedia;
+  // Electron protocol.handle omits Sec-Fetch-Dest. Check the native resource
+  // type and the exact main frame before dispatch, then consume the decision
+  // synchronously. Neither a renderer header nor the URL alone grants access.
+  const mediaRequests = new Map();
   let navigation;
   let cookieUrl;
   let appSession;
@@ -379,6 +383,13 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
   }
 
   async function serve(request, url) {
+    const mediaPath = url.pathname.startsWith('/api/local-download/');
+    if (mediaPath) {
+      const expires = mediaRequests.get(request.url);
+      mediaRequests.delete(request.url);
+      if (!expires || expires < performance.now() || request.initiatorOrigin !== ORIGIN ||
+          request.method !== 'GET' || url.search) return response(403);
+    }
     if (!trustedRequest(request, navigation)) return response(403);
     if (!pathnameAllowed(request.method, url.pathname, false)) return response(405);
     const logout = request.method === 'DELETE' && url.pathname === '/api/auth';
@@ -392,9 +403,8 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
       const body = logout ? undefined : await boundedBody(request, signal);
       const cookie = await waitFor(logout ? signOut() : activeSession(), signal);
       if (!cookie) return response(401);
-      if (url.pathname.startsWith('/api/local-download/')) {
-        if (!localMedia || request.method !== 'GET' || url.search || request.initiatorOrigin !== ORIGIN ||
-            request.headers.get('sec-fetch-dest') !== 'video') return response(403);
+      if (mediaPath) {
+        if (!localMedia) return response(403);
         return await localMedia(url.pathname.slice('/api/local-download/'.length), request, signal);
       }
       reply = await localRequest(request.method, url, {
@@ -506,6 +516,16 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     });
     // Native requests, including any request that bypasses protocol interception,
     // never carry an app secret. Filter cookies case-insensitively.
+    appSession.webRequest.onBeforeRequest({ urls: [ORIGIN + '/api/local-download/*'] }, (details, callback) => {
+      const url = urlFor(details.url);
+      const allowed = url?.origin === ORIGIN && !url.search && details.method === 'GET' &&
+        details.resourceType === 'media' && details.webContentsId === webContents.id &&
+        details.frame && details.frame === webContents.mainFrame && isAppUrl(details.frame.url);
+      if (!allowed) return callback({ cancel: true });
+      mediaRequests.clear();
+      mediaRequests.set(details.url, performance.now() + 2000);
+      callback({ cancel: false });
+    });
     appSession.webRequest.onBeforeSendHeaders((details, callback) => {
       const headers = details.requestHeaders;
       for (const name of Object.keys(headers)) {
@@ -515,6 +535,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     });
     const intercept = (request) => {
       const url = urlFor(request.url);
+      if (offline() && url?.origin !== ORIGIN) return response(503);
       return url?.origin === ORIGIN ? serve(request, url) : external(request, url);
     };
     appSession.protocol.handle('http', intercept);

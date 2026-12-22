@@ -214,6 +214,8 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
     '复查上一轮实际写入的观看、进度、源设置和下载状态');
     if (previous.download) {
       await run('local-playback', async () => {
+        if ((await fetch('/api/detail?id=offline-check')).status !== 503)
+          throw new Error('未确认测试包已阻断在线接口');
         window.dispatchEvent(new CustomEvent('libretv:show-download-manager'));
         (await eventually(() => button('本地播放'))).click();
         const video = await eventually(() => document.querySelector('video[src^="/api/local-download/"]'));
@@ -235,7 +237,7 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
         }
         button('返回下载').click();
         return { frames, target };
-      }, 'PARTIAL', '重启后下载页本地解码、计时和定位。需要另行验证系统断网。');
+      }, 'PASS', '重启时隔离外部请求及在线 API，下载页本地视频解码、计时和定位。未断开主机网络。');
     }
     if (previous.presets) {
       await run('preset-restart', async () => {
