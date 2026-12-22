@@ -103,12 +103,13 @@ export const MAX_SEARCH_HISTORY = 10;
 export async function upsertHistory(entry: Omit<HistoryEntry, 'id'>): Promise<void> {
   const id = `${entry.sourceKey}_${entry.vodId}`;
   const existing = await db.history.get(id);
+  const sameEpisode = existing?.episodeIndex === entry.episodeIndex;
   const merged: HistoryEntry = {
     ...existing,
     ...entry,
     id,
-    playbackPosition: entry.playbackPosition > 10 ? entry.playbackPosition : existing?.playbackPosition ?? 0,
-    duration: entry.duration || existing?.duration || 0,
+    playbackPosition: entry.playbackPosition > 10 || !sameEpisode ? entry.playbackPosition : existing?.playbackPosition ?? 0,
+    duration: entry.duration || (sameEpisode && existing?.duration) || 0,
     timestamp: Date.now(),
   };
   await db.history.put(merged);
@@ -243,7 +244,7 @@ function historyNumber(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
-function normalizeHistoryRow(row: unknown): HistoryEntry | undefined {
+export function normalizeHistoryRow(row: unknown): HistoryEntry | undefined {
   if (row === null || typeof row !== 'object' || Array.isArray(row)) return;
   const item = row as Record<string, unknown>;
   const sourceKey = historyIdentifier(item.sourceKey) ?? historyIdentifier(item.sourceCode) ?? historyIdentifier(item.sourceName);
@@ -290,34 +291,52 @@ export async function importConfig(content: string): Promise<ConfigImportResult>
     return { historyImported: 0, historySkipped: 0, invalidHistoryRows: 0 };
   }
 
-  let invalidHistoryRows = 0;
+  const historyImported = await db.transaction('rw', db.history, async () => {
+    const plan = planHistory(rows, await db.history.toArray());
+    if (plan.accepted.length > 0) await db.history.bulkPut(plan.accepted);
+    writeSettings();
+    return plan;
+  });
+  return {
+    historyImported: historyImported.accepted.length,
+    historySkipped: rows.length - historyImported.accepted.length,
+    invalidHistoryRows: historyImported.invalid,
+  };
+}
+
+// Matching a legacy source id does not establish episode or cut identity.
+// Keep local rows intact even when an imported timestamp is further ahead.
+export function planHistory(rows: unknown[], local: HistoryEntry[]) {
+  let invalid = 0;
+  let existing = 0;
+  let conflicts = 0;
   const incoming = new Map<string, HistoryEntry>();
   for (const row of rows) {
     const entry = normalizeHistoryRow(row);
     if (!entry) {
-      invalidHistoryRows++;
+      invalid++;
       continue;
     }
     const previous = incoming.get(entry.id);
+    if (previous) {
+      if (JSON.stringify(previous) === JSON.stringify(entry)) existing++;
+      else conflicts++;
+    }
     if (!previous || entry.timestamp > previous.timestamp) incoming.set(entry.id, entry);
   }
 
-  const historyImported = await db.transaction('rw', db.history, async () => {
-    const current = new Map((await db.history.toArray()).map((entry) => [entry.id, entry]));
-    let available = MAX_HISTORY - current.size;
-    const accepted: HistoryEntry[] = [];
-    // 优先导入最新记录，保留本机同键的更新记录且不为导入项淘汰现有历史。
-    for (const entry of [...incoming.values()].sort((a, b) => b.timestamp - a.timestamp)) {
-      const existing = current.get(entry.id);
-      if (existing ? existing.timestamp >= entry.timestamp : available <= 0) continue;
-      accepted.push({ ...existing, ...entry });
-      if (!existing) available--;
-    }
-    if (accepted.length > 0) await db.history.bulkPut(accepted);
-    writeSettings();
-    return accepted.length;
-  });
-  return { historyImported, historySkipped: rows.length - historyImported, invalidHistoryRows };
+  const current = new Map(local.map((row) => [row.id, row]));
+  const accepted: HistoryEntry[] = [];
+  let capacity = 0;
+  for (const entry of [...incoming.values()].sort((a, b) => b.timestamp - a.timestamp)) {
+    const saved = current.get(entry.id);
+    if (saved) {
+      if (JSON.stringify(normalizeHistoryRow(saved)) === JSON.stringify(entry)) existing++;
+      else conflicts++;
+    } else if (current.size + accepted.length >= MAX_HISTORY) capacity++;
+    else accepted.push(entry);
+  }
+  return { accepted, existing, conflicts, invalid, capacity };
 }
 
 export type { SourceConfig };
