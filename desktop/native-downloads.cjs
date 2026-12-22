@@ -8,12 +8,13 @@ const {
   verifyFile, directoryUnchanged, removeOwnedPartial, retainedStageBytes, openDownloadJournal,
 } = require('./download-journal.cjs');
 
+const { openVerifiedMedia, serveMedia } = require('./download-playback.cjs');
 const MAX_LEASES = 8;
 const MAX_WRITING_LEASES = 3;
 const MAX_WRITE_BYTES = 1024 * 1024;
 const MAX_PARTIAL_BYTES = 24 * 1024 ** 3;
 const DISK_RESERVE_BYTES = 64n * 1024n ** 2n;
-const CHANNELS = ['pick', 'write', 'finish', 'abort', 'reconcile'].map((name) => 'libretv:download:' + name);
+const CHANNELS = ['pick', 'write', 'finish', 'abort', 'reconcile', 'play', 'release'].map((name) => 'libretv:download:' + name);
 const LINK_UNAVAILABLE = new Set(['EPERM', 'EACCES', 'EXDEV', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP']);
 const RECOVERY_STATUS = new Map([
   ['COMPLETED', 'completed'],
@@ -75,6 +76,13 @@ function registerDesktopDownloads({ ipcMain, dialog, getWindow, origin, profileP
   const leases = new Map();
   const writing = new Set();
   const owners = new Map();
+  let media;
+  let opening = false;
+  async function releaseMedia() {
+    const old = media;
+    media = undefined;
+    await old?.file.close();
+  }
   let closing = false;
   let pickerOpen = false;
   let reservedBytes = 0;
@@ -99,6 +107,7 @@ function registerDesktopDownloads({ ipcMain, dialog, getWindow, origin, profileP
     const owner = { generation: 0 };
     const revoke = () => {
       owner.generation++;
+      if (media?.owner === owner) void releaseMedia().catch(() => {});
       for (const lease of leases.values()) {
         if (lease.owner !== owner) continue;
         lease.revoked = true;
@@ -198,7 +207,7 @@ function registerDesktopDownloads({ ipcMain, dialog, getWindow, origin, profileP
     };
     if (!validTaskId(taskId)) throw new Error('下载任务编号无效');
     const { name, ext } = outputName(suggestedName);
-    if (pickerOpen || leases.size >= MAX_LEASES || [...leases.values()].some((item) => item.taskId === taskId)) {
+    if (pickerOpen || opening || leases.size >= MAX_LEASES || [...leases.values()].some((item) => item.taskId === taskId)) {
       throw new Error('请先结束当前的保存选择或已打开的下载任务');
     }
 
@@ -269,9 +278,16 @@ function registerDesktopDownloads({ ipcMain, dialog, getWindow, origin, profileP
     reservedBytes += data.byteLength;
     lease.reserved += data.byteLength;
     try {
-      const space = await fs.statfs(lease.directory, { bigint: true });
-      if (space.bavail * space.bsize < DISK_RESERVE_BYTES + BigInt(data.byteLength)) {
-        throw new Error('disk reserve');
+      // Native writes stage directly beside the destination. The profile
+      // volume separately needs room for an atomic journal replacement.
+      const [space, profileSpace] = await Promise.all([lease.directory, profilePath].map(
+        directory => fs.statfs(directory, { bigint: true })));
+      const journalReserve = 8n * 1024n ** 2n;
+      if (space.bavail * space.bsize < DISK_RESERVE_BYTES + BigInt(data.byteLength) + journalReserve) {
+        throw Object.assign(new Error('目标盘空间不足，请检查空间或重选位置'), { capacity: true });
+      }
+      if (profileSpace.bavail * profileSpace.bsize < DISK_RESERVE_BYTES + journalReserve) {
+        throw Object.assign(new Error('应用数据盘空间不足，请检查空间后重试'), { capacity: true });
       }
       if (!lease.file) {
         if (!(await directoryUnchanged(lease.destination))) throw new Error('destination directory changed');
@@ -288,8 +304,9 @@ function registerDesktopDownloads({ ipcMain, dialog, getWindow, origin, profileP
       }
       lease.hash.update(bytes);
       lease.size += bytes.byteLength;
-    } catch {
+    } catch (error) {
       lease.failed = true;
+      if (error.capacity) throw error;
       throw new Error('下载磁盘写入失败，请检查空间和目录权限');
     }
   }));
@@ -345,15 +362,67 @@ function registerDesktopDownloads({ ipcMain, dialog, getWindow, origin, profileP
       .map((item) => ({ taskId: item.taskId, status: RECOVERY_STATUS.get(item.phase) }));
   });
 
-  return async function closeDesktopDownloads() {
+  ipcMain.handle(CHANNELS[5], async (event, taskId, relocate) => {
+    const { window, owner, frame } = trustedFrame(event);
+    if (!validTaskId(taskId) || typeof relocate !== 'boolean' || opening || pickerOpen) throw new Error('无法打开此任务');
+    const generation = owner.generation;
+    opening = true;
+    let next;
+    try {
+      const journal = await journalReady;
+      const record = journal.get(taskId);
+      if (record?.phase !== 'COMPLETED') throw new Error('没有可验证的成品记录，请重新下载');
+      let destination = record.destination;
+      if (relocate) {
+        const result = await dialog.showOpenDialog(window, {
+          title: '重新定位已下载的原文件', properties: ['openFile'],
+          filters: [{ name: '视频', extensions: [path.extname(destination).slice(1)] }],
+        });
+        if (result.canceled) return null;
+        destination = result.filePaths[0];
+      }
+      next = await openVerifiedMedia(record, destination);
+      const assertCurrent = () => {
+        if (trustedFrame(event).frame !== frame || generation !== owner.generation) throw new Error('窗口已经变更');
+      };
+      assertCurrent();
+      if (relocate) {
+        if (record.reason) throw new Error('原位置仍有暂存文件需要核对');
+        await journal.remember({ ...record, destination });
+      }
+      await releaseMedia();
+      assertCurrent();
+      media = { ...next, owner };
+      next = undefined;
+      return media.id;
+    } catch (error) {
+      if (error.code || !/^(文件|未找到文件|没有可验证|原位置)/.test(error.message)) throw new Error('无法访问文件，请检查权限或重新定位');
+      throw error;
+    } finally {
+      opening = false;
+      await next?.file.close();
+    }
+  });
+
+  ipcMain.handle(CHANNELS[6], async (event, id) => {
+    const { owner } = trustedFrame(event);
+    if (media && media.owner === owner && media.id === id) await releaseMedia();
+  });
+
+  async function closeDesktopDownloads() {
     if (closing) return;
     closing = true;
+    await releaseMedia().catch(() => {});
     for (const owner of owners.values()) owner.detach();
     owners.clear();
     for (const channel of CHANNELS) ipcMain.removeHandler(channel);
     await Promise.allSettled([...leases.values()].map(releaseWhenIdle));
     await journalReady.catch(() => {});
-  };
+  }
+  closeDesktopDownloads.pendingCount = () => leases.size;
+  closeDesktopDownloads.serveMedia = (id, request, signal) =>
+    !closing && media && id === media.id ? serveMedia(media, request, signal) : new Response(null, { status: 404 });
+  return closeDesktopDownloads;
 }
 
 module.exports = { registerDesktopDownloads };

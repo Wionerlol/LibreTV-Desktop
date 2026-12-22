@@ -250,3 +250,10 @@ describe('filterRelevantResults', () => {
     ], '赛博朋克：边缘行者 2')).toEqual([relevant]);
   });
 });
+
+it('keeps original labels paired with playable URLs on the selected line', () => {
+  const detail = parseDetail({ list: [{ vod_play_url:
+    '旧线路$https://example.test/page$$$第9集$https://example.test/9.m3u8#坏条目#第8集$https://example.test/8.m3u8' }] }, source);
+  expect(detail.episodeInfo).toEqual([{ label: '第9集' }, { label: '第8集' }]);
+  expect(detail.episodes).toEqual(['https://example.test/9.m3u8', 'https://example.test/8.m3u8']);
+});

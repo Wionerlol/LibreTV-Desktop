@@ -93,3 +93,23 @@ it('preserves single exceptions during bulk offset and undo, imports once withou
   expect(await startViewing(input).restore()).toBe(1860);
   expect((await listViewings()).every(r => r.binding === null)).toBe(true);
 });
+
+it('preserves origin, playback, correction and backup on HTTP without secure-context APIs', async () => {
+  const expected = await viewingOrigin(input);
+  const getRandomValues = crypto.getRandomValues.bind(crypto);
+  vi.stubGlobal('crypto', { getRandomValues });
+  try {
+    expect(await viewingOrigin(input)).toBe(expected);
+    await play(1234, 'rewatch').detach();
+    await play(99, 'trial').detach();
+    await applyCorrection(await previewCorrection([expected], null));
+    const backup = await exportViewing();
+    expect(backup.omitted).toBe(0);
+    expect(backup.facts).toHaveLength(2);
+    expect(backup.rules).toHaveLength(1);
+    expect(await startViewing(input).restore()).toBe(1234);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(await startViewing(input).restore()).toBe(1234);
+});

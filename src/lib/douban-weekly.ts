@@ -48,6 +48,11 @@ interface DoubanWeeklyRaw {
   id?: number | string;
   title?: string;
   rating?: number;
+  year?: string | number;
+  rating_count?: number;
+  rank?: number;
+  genres?: string[];
+  regions?: string[];
   cover_proxy?: string;
   cover?: string;
 }
@@ -68,7 +73,15 @@ export function doubanWeeklyToItem(raw: DoubanWeeklyRaw, isTv: boolean): DoubanI
   // 可稳定加载；cover_proxy（doubanio.viki.moe 公共镜像）限流严重，仅作兜底
   const cover = raw.cover || raw.cover_proxy;
   if (!raw.id || !raw.title || !cover) return undefined;
+  const year = Number(raw.year);
+  const genre = Array.isArray(raw.genres) && raw.genres.filter(g => typeof g === 'string').join(' / ');
+  const region = Array.isArray(raw.regions) && raw.regions.filter(g => typeof g === 'string').join(' / ');
   return {
+    ...(Number.isInteger(year) && year > 1800 && year < 3000 ? { year } : {}),
+    ...(raw.rating_count && Number.isSafeInteger(raw.rating_count) && raw.rating_count > 0 && raw.rating ? { votes: raw.rating_count } : {}),
+    ...(raw.rank && Number.isSafeInteger(raw.rank) && raw.rank > 0 ? { rank: raw.rank } : {}),
+    ...(genre ? { genre } : {}),
+    ...(region ? { region } : {}),
     id: String(raw.id),
     title: raw.title,
     cover,
@@ -127,7 +140,7 @@ export async function fetchHotList(id: HotListId): Promise<DoubanItem[]> {
     const raw = (await fetchJson(`/v2/douban/weekly/${category}`)) as SixtyResponse<DoubanWeeklyRaw[]>;
     const isTv = id !== 'douban_movie_weekly';
     items = assertArray<DoubanWeeklyRaw>(raw.data, '豆瓣周榜')
-      .map((entry) => doubanWeeklyToItem(entry, isTv))
+      .map((entry, index) => doubanWeeklyToItem({ ...entry, rank: entry.rank ?? index + 1 }, isTv))
       .filter((item): item is DoubanItem => item !== undefined);
   } else {
     const raw = (await fetchJson('/v2/baidu/teleplay')) as SixtyResponse<BaiduTeleplayRaw[]>;

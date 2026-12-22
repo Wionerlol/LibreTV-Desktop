@@ -1,7 +1,8 @@
 'use client';
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
+import { SourceManagerDrawer } from '@/components/source-manager';
+import { useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
 import { copyToClipboard } from '@/lib/clipboard';
@@ -25,8 +26,8 @@ import { cn } from '@/lib/utils';
 import { SmartImage } from '@/components/smart-image';
 
 /**
- * 直播页：左侧播放器 + 频道信息 + 节目单；右侧频道侧栏。
- * 状态由 URL 驱动（?url=&name=&group=&tvgId=&epg=），支持频道深链与刷新保持。
+ * 直播页：左侧频道，右侧播放器与节目单。
+ * 深链与最近观看仅定位，选择频道后才开始播放。
  * 换台路径：侧栏点击、全局 ↑↓ 键盘、播放器控制条上一台/下一台（全屏可用）。
  * 移动端侧栏为底部抽屉（右下角 FAB 呼出，选中频道后自动收起）。
  */
@@ -40,7 +41,10 @@ export default function LivePage() {
 
 function LiveContent() {
   const searchParams = useSearchParams();
-  const router = useRouter();
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [selected, setSelected] = useState<LiveChannelItem>();
+  const recentUrl = useAppStore(s => s.liveRecent[0]?.url);
   // 精确订阅所需字段：任何其他 store 变化（如测活写回）不应触发本组件重渲染
   const liveSelectedUrls = useAppStore((s) => s.liveSelectedUrls);
   const liveEnvSources = useAppStore((s) => s.liveEnvSources);
@@ -68,9 +72,9 @@ function LiveContent() {
 
   // 聚合全部直播源的 M3U 解析结果（单源失败不影响整体）
   const playlistsQuery = useQuery({
-    queryKey: ['livePlaylists', sources.map((s) => s.url).join('|')],
-    queryFn: async () => {
-      const results = await Promise.allSettled(sources.map((s) => api.livePlaylist(s.url)));
+    queryKey: ['livePlaylists', sources.map((s) => [s.url, s.epg]), reload],
+    queryFn: async ({ signal }) => {
+      const results = await Promise.allSettled(sources.map((s) => api.livePlaylist(s.url, reload > 0, signal)));
       return sources.map((source, i) => ({ source, result: results[i] }));
     },
     enabled: verified && sources.length > 0,
@@ -98,21 +102,17 @@ function LiveContent() {
     return { channels: list, groups, failedCount: failed };
   }, [playlistsQuery.data]);
 
-  // 当前频道：优先取列表内完整对象（含台标），否则由 URL 参数重建
-  const currentUrl = searchParams.get('url') || '';
-  const currentChannel = useMemo(() => {
-    const found = channels.find((c) => c.url === currentUrl);
-    if (found) return found;
-    if (!currentUrl) return undefined;
-    return {
-      id: searchParams.get('tvgId') || currentUrl,
-      url: currentUrl,
-      name: searchParams.get('name') || '未知频道',
-      group: searchParams.get('group') || undefined,
-      tvgId: searchParams.get('tvgId') || undefined,
-      epg: searchParams.get('epg') || undefined,
-    } as LiveChannelItem;
-  }, [channels, currentUrl, searchParams]);
+  const currentChannel = selected && (!selected.sourceUrl || sources.some(s => s.url === selected.sourceUrl))
+    ? selected : undefined;
+  const currentUrl = currentChannel?.url || '';
+  const focusUrl = currentUrl || searchParams.get('url') || recentUrl || '';
+  const last = channels.find(c => c.url === focusUrl);
+  const sourceName = sources.find(source => source.url === currentChannel?.sourceUrl)?.name;
+  useEffect(() => {
+    if (!currentChannel && selected) setSelected(undefined);
+    if (lastChannelRef.current?.sourceUrl && !sources.some(s => s.url === lastChannelRef.current?.sourceUrl))
+      lastChannelRef.current = null;
+  }, [currentChannel, selected, sources]);
 
   useEffect(() => {
     setLogoFailed(false);
@@ -125,11 +125,8 @@ function LiveContent() {
     (c: LiveChannelItem) => {
       const cur = currentChannelRef.current;
       if (cur && cur.url !== c.url) lastChannelRef.current = cur;
-      const sp = new URLSearchParams({ url: c.url, name: c.name });
-      if (c.group) sp.set('group', c.group);
-      if (c.tvgId) sp.set('tvgId', c.tvgId);
-      if (c.epg) sp.set('epg', c.epg);
-      router.replace(`/live?${sp.toString()}`, { scroll: false });
+      currentChannelRef.current = c;
+      setSelected(c);
       useAppStore.getState().addLiveRecent({
         url: c.url,
         name: c.name,
@@ -140,7 +137,7 @@ function LiveContent() {
         sourceUrl: c.sourceUrl,
       });
     },
-    [router]
+    []
   );
 
   const handleFilteredChange = useCallback((list: LiveChannelItem[]) => {
@@ -152,7 +149,7 @@ function LiveContent() {
     (delta: 1 | -1) => {
       const list = filteredRef.current;
       if (list.length === 0) return;
-      const nowUrl = new URLSearchParams(window.location.search).get('url') || '';
+      const nowUrl = currentChannelRef.current?.url || '';
       const idx = list.findIndex((c) => c.url === nowUrl);
       const next =
         idx === -1 ? (delta === 1 ? 0 : list.length - 1) : (idx + delta + list.length) % list.length;
@@ -176,8 +173,13 @@ function LiveContent() {
   // 输入框/列表光标导航场景让位（列表聚焦时由列表内 ↑↓ 管理光标）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (listOpen && e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) {
+        e.preventDefault();
+        setListOpen(false);
+        return;
+      }
       const isChannelKey = e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Backspace';
-      if (!isChannelKey) return;
+      if (!isChannelKey || e.defaultPrevented || e.isComposing || sourcesOpen || document.querySelector('[aria-modal="true"]')) return;
       if (e.repeat || e.altKey || e.ctrlKey || e.metaKey) return;
       const target = e.target as HTMLElement | null;
       if (target) {
@@ -192,7 +194,7 @@ function LiveContent() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [switchChannelByOffset, backToPrevChannel]);
+  }, [switchChannelByOffset, backToPrevChannel, sourcesOpen, listOpen]);
 
   const handleSelect = useCallback(
     (c: LiveChannelItem) => {
@@ -214,6 +216,21 @@ function LiveContent() {
     );
   }
 
+  if (!sources.length || sourcesOpen) {
+    const disabled = liveEnvSources.length + liveSubscriptions.length > 0;
+    return <div className="min-h-screen flex flex-col">
+      <Header showSearch />
+      <main className="flex-1 grid place-content-center text-center gap-4 px-6">
+        <h1 className="text-2xl font-semibold">{disabled ? '直播源均已停用' : '还没有直播源'}</h1>
+        <p className="text-muted text-sm">{disabled ? '启用已有的订阅即可查看频道。' : '添加 M3U 播放列表，可选配节目表。'}</p>
+        <button className="btn bg-accent text-on-accent justify-self-center" onClick={() => setSourcesOpen(true)}>
+          {disabled ? '管理直播源' : '添加直播源'}
+        </button>
+      </main>
+      {sourcesOpen && <SourceManagerDrawer open onClose={() => setSourcesOpen(false)} initialTab="live" />}
+    </div>;
+  }
+
   const logo = currentChannel?.logo;
   const isFavorite = currentChannel ? liveFavorites.includes(currentChannel.url) : false;
 
@@ -221,13 +238,18 @@ function LiveContent() {
     <div className="min-h-screen flex flex-col">
       <Header showSearch />
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-4">
-        <div className="grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-4">
+        {!!failedCount && <div role="status" className="mb-4 flex flex-wrap items-center gap-2 text-sm text-muted">
+          加载失败 · {playlistsQuery.data?.filter(r => r.result.status === 'rejected').map(r => r.source.name || ('订阅 ' + (sources.indexOf(r.source) + 1))).join('、')}
+          <button className="btn-ghost" disabled={playlistsQuery.isFetching} onClick={() => setReload(n => n + 1)}>重试</button>
+        </div>}
+        <div className="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-4">
           {/* 主栏：播放器 + 信息条 + 节目单 */}
-          <div className="min-w-0">
+          <div className="min-w-0 lg:col-start-2 lg:row-start-1">
             <div className="aspect-video bg-black rounded-lg overflow-hidden">
               {currentUrl ? (
                 <LivePlayer
                   url={currentUrl}
+                  channelList={<LiveChannelList channels={channels} groups={groups} currentUrl={currentUrl} onSelect={handleSelect} />}
                   title={currentChannel?.name || '直播'}
                   onPrevChannel={goPrevChannel}
                   onNextChannel={goNextChannel}
@@ -236,14 +258,9 @@ function LiveContent() {
                 <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-black">
                   <span className="live-dot" />
                   <p className="text-white/60 text-sm">
-                    {sources.length === 0
-                      ? liveEnvSources.length + liveSubscriptions.length > 0
-                        ? '所有直播源均已停用，请在设置中勾选启用'
-                        : '请先在设置中添加直播源（M3U 订阅）'
-                      : playlistsQuery.isLoading
-                        ? '频道列表加载中...'
-                        : '从右侧选择一个频道开始观看'}
+                    {playlistsQuery.isLoading ? '频道列表加载中…' : channels.length ? '选择频道开始观看' : '未能获取频道，请检查订阅'}
                   </p>
+                  {last && <button className="btn bg-white text-black text-sm" onClick={() => handleSelect(last)}>播放 {last.name}</button>}
                 </div>
               )}
             </div>
@@ -273,7 +290,7 @@ function LiveContent() {
                       <span className="tag bg-chip text-faint shrink-0">{currentChannel.group}</span>
                     )}
                   </div>
-                  <p className="text-xs text-faint truncate mt-0.5">{currentChannel.url}</p>
+                  <p className="text-xs text-faint truncate mt-0.5">{sourceName || '直播频道'}</p>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
                   <button
@@ -382,7 +399,7 @@ function LiveContent() {
             {currentChannel && (
               <section className="bg-surface-raised border border-line rounded-lg p-3 mt-3">
                 <h2 className="text-sm font-semibold text-content mb-2.5">节目单</h2>
-                <LiveEpgPanel epgUrl={currentChannel.epg} tvgId={currentChannel.tvgId} />
+                <LiveEpgPanel key={currentChannel.url} epgUrl={currentChannel.epg} tvgId={currentChannel.tvgId} />
               </section>
             )}
           </div>
@@ -402,7 +419,7 @@ function LiveContent() {
               'bg-surface-raised border border-line flex-col overflow-hidden',
               'fixed inset-x-0 bottom-0 z-40 h-[75vh] rounded-t-2xl shadow-2xl',
               listOpen ? 'flex' : 'hidden',
-              'lg:sticky lg:top-20 lg:flex lg:h-[calc(100vh-6.5rem)] lg:rounded-xl lg:shadow-none'
+              'lg:col-start-1 lg:row-start-1 lg:sticky lg:top-20 lg:flex lg:h-[calc(100vh-6.5rem)] lg:rounded-xl lg:shadow-none'
             )}
           >
             {/* 抽屉把手栏（仅移动端） */}
@@ -427,19 +444,10 @@ function LiveContent() {
                 <LiveChannelList
                   channels={channels}
                   groups={groups}
-                  currentUrl={currentUrl}
+                  currentUrl={focusUrl}
                   onSelect={handleSelect}
                   onFilteredChange={handleFilteredChange}
                 />
-              )}
-              {(failedCount > 0 || sources.length === 0) && (
-                <p className="text-[10px] text-faint px-3 py-1.5 border-t border-line shrink-0">
-                  {sources.length === 0
-                    ? liveEnvSources.length + liveSubscriptions.length > 0
-                      ? '所有直播源均已停用，请在设置中勾选启用'
-                      : '暂无直播源，请在设置 → 直播源中添加'
-                    : `${failedCount > 0 ? `${failedCount} 个订阅拉取失败 · ` : ''}共 ${sources.length} 个已启用源`}
-                </p>
               )}
             </div>
           </aside>

@@ -16,8 +16,8 @@ const sourceInputs = [
   'eslint.config.mjs', 'postcss.config.mjs', 'tailwind.config.ts', 'vitest.config.ts',
 ];
 const mainInputs = [
-  'main.cjs', 'desktop-server.cjs', 'smoke-control.cjs', 'renderer-acceptance.cjs', 'runtime.cjs',
-  'native-downloads.cjs', 'download-journal.cjs', 'download-preload.cjs',
+  'main.cjs', 'window-state.cjs', 'desktop-server.cjs', 'smoke-control.cjs', 'renderer-acceptance.cjs', 'runtime.cjs',
+  'native-downloads.cjs', 'download-playback.cjs', 'download-journal.cjs', 'download-preload.cjs',
   'fullscreen-acceptance.cjs', 'canary-acceptance.cjs', 'integration-acceptance.cjs',
 ];
 const executableName = 'LibreTV Desktop.exe';

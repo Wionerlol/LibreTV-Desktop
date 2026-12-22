@@ -4,16 +4,19 @@ import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { api } from '@/lib/client-api';
 import type { SearchResultItem, VideoDetail } from '@/lib/types';
-import { buildWatchUrl } from '@/lib/utils';
+import { buildWatchUrl, cn, formatTime } from '@/lib/utils';
 import { formatRemarks } from '@/lib/remarks';
 import { SmartImage } from './smart-image';
 import { useAppStore, resolveSource } from '@/lib/store';
 import { useToast } from './toast';
-import { cn } from '@/lib/utils';
 import { addSearchHistory } from '@/lib/db';
 import { copyToClipboard } from '@/lib/clipboard';
 import { EmptyState, ErrorState, LoadingState } from './states';
 import { useFocusTrap } from './use-focus-trap';
+import { enqueueDownload } from './download-manager';
+import { listViewings, viewingOrigin, type Viewing } from '@/lib/viewing';
+import { workKey } from '@/lib/library';
+import { WorkActions, useLibrary } from './library-actions';
 import { Icon } from './icon';
 
 /**
@@ -23,12 +26,12 @@ import { Icon } from './icon';
 
 export function DetailModal({ item, onClose }: { item: SearchResultItem | null; onClose: () => void }) {
   const store = useAppStore();
-  const router = useRouter();
   const { toast } = useToast();
   const [detail, setDetail] = useState<VideoDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [reversed, setReversed] = useState(false);
+  const [retry, setRetry] = useState(0);
   const [posterFailed, setPosterFailed] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -54,14 +57,17 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
       setError('');
       return;
     }
+    setDetail(null);
     const source = resolveSource(store, item.sourceKey, {
       url: item.sourceUrl,
       name: item.sourceName,
     });
     if (!source) {
+      setLoading(false);
       setError('点播源配置不存在（可能已被删除），请在设置中重新添加');
       return;
     }
+    setReversed(false);
     setLoading(true);
     setError('');
     abortRef.current?.abort();
@@ -69,20 +75,20 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
     abortRef.current = controller;
     api
       .detail(item.vodId, source, controller.signal)
-      .then((d) => setDetail(d))
+      .then((d) => { if (!controller.signal.aborted) setDetail(d); })
       .catch((err) => {
-        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (controller.signal.aborted || err instanceof DOMException && err.name === 'AbortError') return;
         setError(err instanceof Error ? err.message : '获取详情失败');
       })
-      .finally(() => setLoading(false));
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [item]);
+  }, [item, retry]);
 
   useEffect(() => {
     if (!item) return;
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented && !document.querySelector('dialog[open]')) onClose();
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
@@ -90,22 +96,7 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
 
   if (!item) return null;
 
-  const episodes = detail ? (reversed ? [...detail.episodes].reverse() : detail.episodes) : [];
   const info = detail?.videoInfo;
-
-  const play = (index: number) => {
-    if (!detail || !detail.episodes[index]) return;
-    addSearchHistory(item.name).catch(() => {});
-    router.push(
-      buildWatchUrl({
-        sourceKey: item.sourceKey,
-        vodId: item.vodId,
-        index,
-        title: item.name,
-        sourceUrl: item.sourceUrl,
-      })
-    );
-  };
 
   const copyLinks = async () => {
     if (!detail) return;
@@ -159,7 +150,11 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
         <div className="p-5 pt-4">
           {loading && <LoadingState label="正在获取剧集信息..." />}
 
-          {!loading && error && <ErrorState message={error || '获取失败'} />}
+          {!loading && error && <>
+            <ErrorState message={error} />
+            <button className="btn-ghost btn-sm" onClick={() => setRetry(n => n + 1)}>重试</button>
+            <WorkActions id={JSON.stringify([item.sourceKey,item.vodId])} title={item.name} pic={item.pic} />
+          </>}
 
           {!loading && !error && detail && (
             <>
@@ -187,48 +182,15 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
                     </div>
                   )}
                   {info?.desc && (
-                    <p className="text-sm text-muted leading-relaxed line-clamp-3">{info.desc}</p>
+                    <p className="text-sm text-muted leading-relaxed line-clamp-3">{info.desc.replace(/<[^>]*>/g,' ')}</p>
                   )}
                 </div>
               </div>
 
-              {episodes.length > 0 ? (
-                <>
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                    <div className="flex items-center gap-2">
-                      <button
-                        className="btn-ghost btn-sm"
-                        onClick={() => setReversed((v) => !v)}
-                        aria-label={reversed ? '切换为正序排列' : '切换为倒序排列'}
-                        title="调整剧集列表的排列顺序"
-                      >
-                        <Icon
-                          name="arrowDown"
-                          className={cn('w-3.5 h-3.5 transition-transform', reversed && 'rotate-180')}
-                        />
-                        {reversed ? '正序排列' : '倒序排列'}
-                      </button>
-                      <span className="text-sm text-faint">共 {episodes.length} 集</span>
-                    </div>
-                    <button className="btn-primary btn-sm" onClick={copyLinks}>
-                      复制链接
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-7 gap-2 max-h-[40vh] overflow-y-auto scrollbar-thin pr-1">
-                    {episodes.map((_, i) => {
-                      const realIndex = reversed ? detail.episodes.length - 1 - i : i;
-                      return (
-                        <button
-                          key={realIndex}
-                          className="btn-ghost btn-sm !px-1 text-center"
-                          onClick={() => play(realIndex)}
-                        >
-                          {realIndex + 1}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </>
+              {detail.episodes.length > 0 ? (
+                <EpisodeList key={JSON.stringify([item.sourceKey,item.vodId])}
+                  detail={detail} item={item} reversed={reversed} reverse={() => setReversed(v => !v)}
+                  copyLinks={copyLinks} close={onClose} />
               ) : (
                 <EmptyState
                   icon="alert"
@@ -242,4 +204,173 @@ export function DetailModal({ item, onClose }: { item: SearchResultItem | null; 
       </div>
     </div>
   );
+}
+
+function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
+  item: SearchResultItem;
+  detail: VideoDetail;
+  reversed: boolean;
+  reverse: () => void;
+  copyLinks: () => void;
+  close: () => void;
+}) {
+  const router = useRouter();
+  const store = useAppStore();
+  const { toast } = useToast();
+  const { library, save } = useLibrary();
+  const [data, setData] = useState<{ origins: string[]; rows: Viewing[] }>();
+  const [failed, setFailed] = useState(false);
+  const [list, setList] = useState(false);
+  const [spoilers, setSpoilers] = useState('strict');
+  const [expanded, setExpanded] = useState<number>();
+  const [target, setTarget] = useState(0);
+  const [scope, setScope] = useState('one');
+  const [page, setPage] = useState<number>();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const { episodes, episodeInfo } = detail;
+  const { sourceKey, vodId, name: title, pic } = item;
+  const series = episodes.length > 1;
+
+  useEffect(() => {
+    let active = true;
+    try {
+      setList(localStorage.getItem('libretv-episode-view') === 'list');
+      setSpoilers(localStorage.getItem('libretv-spoilers') || 'strict');
+    } catch { /* Default to strict on unavailable storage. */ }
+    async function read() {
+      const rows = await listViewings();
+      const origins: string[] = [];
+      for (let index = 0; index < episodes.length && active; index++) {
+        origins.push(await viewingOrigin({ sourceKey, vodId, title, episodeIndex: index,
+          totalEpisodes: episodes.length, mediaUrl: episodes[index], episodeUrls: episodes }));
+      }
+      if (active) setData({ origins, rows: rows.filter(row => origins.includes(row.origin)) });
+    }
+    void read().catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [episodes, sourceKey, title, vodId]);
+
+  const last = data?.rows.find(row => row.main);
+  const current = last && data ? data.origins.indexOf(last.origin) : 0;
+  const id = last ? workKey(last) : JSON.stringify([sourceKey, vodId]);
+  const marks = library.entries[id]?.episodeMarks;
+  function watched(index: number) {
+    if (!data) return false;
+    const origin = data.origins[index];
+    return marks?.[origin] ?? data.rows.some(row => row.origin === origin && row.watched);
+  }
+
+  function play(index: number, rewatch = false) {
+    void addSearchHistory(title).catch(() => {});
+    const href = buildWatchUrl({ sourceKey, vodId, index, title, sourceUrl: item.sourceUrl });
+    router.push(href + (data ? '&origin=' + data.origins[index] : '') + (rewatch ? '&mode=rewatch' : ''));
+  }
+
+  function download() {
+    close();
+    enqueueDownload({
+      sourceKey, vodId, title, workTitle: title, pic, current, url: episodes[current],
+      episodes: episodes.map((url, i) => ({ url, watched: watched(i), title: series ? title + ' 第' + (i + 1) + '集' : title })),
+    });
+  }
+
+  const size = 50;
+  const block = page ?? Math.floor(current / size);
+  const indices = episodes.map((_, i) => i);
+  const visible = indices.slice(block * size, block * size + size);
+  const range = scope === 'all' ? indices : scope === 'through' ? indices.slice(0, target + 1) : [target];
+  function manage(i: number) {
+    setTarget(i);
+    setScope('one');
+    dialog.current?.showModal();
+  }
+  function mark(value: boolean) {
+    if (!data) return;
+    const ok = save(prev => {
+      const entry = prev.entries[id] ?? { title, added: Date.now(), pic: pic?.match(/^https?:\/\//i) ? pic : undefined };
+      const episodeMarks = { ...entry.episodeMarks };
+      for (const index of range) episodeMarks[data.origins[index]] = value;
+      return { ...prev, entries: { ...prev.entries, [id]: { ...entry, episodeMarks } } };
+    }, true);
+    if (ok) dialog.current?.close();
+  }
+
+  return <>
+    <WorkActions id={id} title={title} pic={pic} series={series} resume={!!last} />
+    {failed && <p role="alert" className="text-warning">读取观看记录失败，仍可单独播放</p>}
+    {last && <p className="my-3 text-sm text-muted">
+      {series && '第 ' + (current + 1) + ' 项 · '}{formatTime(last.playbackPosition)} · 剩余 {formatTime(Math.max(0, last.duration - last.playbackPosition))}
+    </p>}
+    <div className="flex flex-wrap items-center gap-2 my-3">
+      <button className="btn-primary" disabled={!data && !failed} onClick={() => play(current)}>{last ? '继续播放' : '立即播放'}</button>
+      {last && <button className="btn-ghost btn-sm" onClick={() => play(current, true)}>重新观看</button>}
+      <button className="btn-ghost btn-sm" disabled={!data && !failed} onClick={download}>下载</button>
+      <button className="btn-ghost btn-sm" onClick={copyLinks}>复制链接</button>
+    </div>
+    {series && <>
+      <div className="flex items-center flex-wrap gap-2 mb-3">
+        <span className="text-sm text-muted">共 {episodes.length} 集</span>
+        {episodes.length > size && <select value={block} className="bg-chip text-sm rounded p-1" aria-label="集数范围"
+          onChange={e => setPage(Number(e.target.value))}>
+          {indices.filter(i => i % size === 0).map(i =>
+            <option key={i} value={i / size}>{i + 1} – {Math.min(i + size, episodes.length)}</option>)}
+        </select>}
+        <button className="btn-ghost btn-sm" onClick={reverse}>
+          <Icon name="arrowDown" className={cn('w-3.5 h-3.5', reversed && 'rotate-180')} />
+          {reversed ? '正序排列' : '倒序排列'}
+        </button>
+        <button className="btn-ghost btn-sm" onClick={() => {
+          try {
+            localStorage.setItem('libretv-episode-view', list ? 'grid' : 'list');
+            setList(!list);
+          } catch { toast('选集偏好保存失败', 'error'); }
+        }}>{list ? '数字网格' : '图文列表'}</button>
+        <button className="btn-ghost btn-sm" disabled={!data} onClick={() => manage(current)}>管理已看</button>
+      </div>
+      <div className={cn('grid gap-2 max-h-[40vh] overflow-y-auto scrollbar-thin pr-1',
+        !list && 'grid-cols-3 sm:grid-cols-5 md:grid-cols-7')}>
+        {(reversed ? visible.reverse() : visible).map(i => {
+          const info = episodeInfo?.[i];
+          const row = data?.rows.find(r => r.origin === data.origins[i] && r.main);
+          const seen = watched(i);
+          const reveal = expanded === i || seen || spoilers === 'off';
+          const label = info?.label || '';
+          const number = label.match(/^(?:第\d+集|S\d+E\d+|\d+)$/i)?.[0] || String(i + 1);
+          return <div key={i} className={cn(list && 'flex items-center gap-3 p-2 rounded-lg bg-chip')}
+            onContextMenu={e => { if (data) { e.preventDefault(); manage(i); } }}>
+            {list && info?.image && <SmartImage url={info.image} mode={store.imageProxyMode}
+              customProxy={store.customImageProxy} alt="" className={cn('w-20 aspect-video object-cover', !reveal && spoilers === 'strict' && 'blur-md')} />}
+            <button className={cn('btn btn-sm !px-1', !list && 'w-full', i === current && last ? 'episode-active' : 'btn-ghost')}
+              onClick={() => play(i)}>
+              {number} {seen ? '✓' : row ? '在看' : ''}
+            </button>
+            {list && <div className="text-xs text-muted flex-1 min-w-0">
+              <p className="break-words">{reveal || spoilers === 'light' ? label || '暂无分集标题' : '已隐藏剧情'}</p>
+              {reveal && <p>{info?.description || '暂无单集简介'}</p>}
+              {row && <p>{formatTime(row.playbackPosition)} / {formatTime(row.duration)}</p>}
+              {!seen && spoilers !== 'off' && <button className="underline" onClick={() => setExpanded(expanded === i ? undefined : i)}>
+                {expanded === i ? '收起' : '查看本集资料'}
+              </button>}
+              <button className="ml-2 underline" disabled={!data} onClick={() => manage(i)}>管理</button>
+            </div>}
+          </div>;
+        })}
+      </div>
+      <dialog ref={dialog} className="rounded-xl bg-surface text-content p-5 backdrop:bg-black/60">
+        <h3 className="font-semibold mb-3">管理已看 · {title}</h3>
+        <label>源内列表第 <select className="bg-chip" value={target} onChange={e => setTarget(Number(e.target.value))}>
+          {indices.map(i => <option key={i} value={i}>{i + 1}</option>)}
+        </select> 项</label>
+        <select aria-label="标记范围" className="ml-2 bg-chip" value={scope} onChange={e => setScope(e.target.value)}>
+          <option value="one">仅本集</option><option value="through">源内首项至本集</option><option value="all">当前列表全部</option>
+        </select>
+        <p className="my-3 text-sm">将修改源内第 {range[0] + 1} 至 {range.at(-1)! + 1} 项，共 {range.length} 项。保留真实进度。</p>
+        <div className="flex gap-2 flex-wrap">
+          <button className="btn-ghost btn-sm" onClick={() => dialog.current?.close()}>取消</button>
+          <button className="btn-ghost btn-sm" onClick={() => mark(false)}>取消已看</button>
+          <button className="btn-primary btn-sm" onClick={() => mark(true)}>标记已看</button>
+        </div>
+      </dialog>
+    </>}
+  </>;
 }

@@ -22,7 +22,9 @@ interface BangumiSubject {
   name?: string;
   name_cn?: string;
   images?: { large?: string; common?: string; medium?: string; small?: string; grid?: string };
-  rating?: { score?: number };
+  rating?: { score?: number; total?: number };
+  air_date?: string;
+  summary?: string;
 }
 
 interface BangumiCalendarDay {
@@ -36,7 +38,12 @@ export function subjectToItem(subject: BangumiSubject): DoubanItem | undefined {
   const cover = subject.images?.large || subject.images?.common || subject.images?.medium;
   if (!subject.id || !title || !cover) return undefined;
   const score = subject.rating?.score ?? 0;
+  const year = Number(subject.air_date?.slice(0,4));
+  const votes = subject.rating?.total;
   return {
+    ...(Number.isInteger(year) && year > 1800 && year < 3000 ? { year } : {}),
+    ...(score > 0 && votes && Number.isSafeInteger(votes) && votes > 0 ? { votes } : {}),
+    ...(typeof subject.summary === 'string' && subject.summary ? { summary: subject.summary.slice(0,2000) } : {}),
     id: String(subject.id),
     title,
     cover,

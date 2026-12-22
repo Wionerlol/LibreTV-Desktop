@@ -1,6 +1,10 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { DownloadSelection } from './download-selection';
+import { LocalPlayer, type SavedDownload } from './download-local';
+import { listViewings, viewingOrigin } from '@/lib/viewing';
+import type { DownloadEpisode } from '@/lib/download-selection';
 import { Drawer } from './drawer';
 import { Icon } from './icon';
 import { useToast } from './toast';
@@ -32,7 +36,13 @@ const ADD_TASK_EVENT = 'libretv:add-download';
 const SHOW_MANAGER_EVENT = 'libretv:show-download-manager';
 export const DOWNLOADS_UPDATED_EVENT = 'libretv:downloads-updated';
 
-export interface AddDownloadPayload {
+export interface AddDownloadPayload extends DownloadEpisode {
+  episodes?: DownloadEpisode[];
+  current?: number;
+  sourceKey?: string;
+  vodId?: string;
+  pic?: string;
+  workTitle?: string;
   url: string;
   title: string;
   format?: 'TS' | 'MP4';
@@ -47,7 +57,22 @@ interface RunningHandle {
 
 export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) {
   const { toast } = useToast();
-  const [tasks, setTasks] = useState<DownloadTaskEntry[]>([]);
+  const [tasks, setTasks] = useState<SavedDownload[]>([]);
+  const [local, setLocal] = useState<SavedDownload>();
+  const [selection, setSelection] = useState<AddDownloadPayload>();
+  const [filter, setFilter] = useState('全部');
+  const [saving, setSaving] = useState(new Set<string>());
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const pending = useRef(new Set<string>());
+  const selectionVersion = useRef(0);
+  const close = useCallback(() => {
+    selectionVersion.current++;
+    if (local) setLocal(undefined);
+    else {
+      setSelection(undefined);
+      onClose();
+    }
+  }, [local, onClose]);
   const [capability, setCapability] = useState<ReturnType<typeof detectSavingCapability>>('memory');
   const [chunkCache, setChunkCache] = useState(true);
   const [proxy, setProxy] = useState(false);
@@ -58,7 +83,11 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
 
   const refresh = useCallback(() => {
     void db.downloads.orderBy('createdAt').reverse().toArray().then((entries) => {
-      setTasks(entries.map((entry) => entry.status === 'downloading' && !running.current.has(entry.id)
+      window.dispatchEvent(new CustomEvent(DOWNLOADS_UPDATED_EVENT, { detail: {
+        active: entries.filter(t => running.current.has(t.id) || queuedTargets.current.has(t.id)).length,
+        attention: entries.some(t => t.status !== 'completed' && !running.current.has(t.id) && !queuedTargets.current.has(t.id)),
+      } }));
+      setTasks(entries.map((entry) => (entry.status === 'downloading' || entry.status === 'waiting') && !running.current.has(entry.id) && !queuedTargets.current.has(entry.id)
         ? { ...entry, status: 'paused' } : entry));
     });
   }, []);
@@ -127,9 +156,16 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
       try {
         await updateEntry(entry.id, { status: 'downloading' });
         abort.signal.throwIfAborted();
+        const output: SaveTarget = {
+          ...target,
+          async close() {
+            setSaving(prev => new Set(prev).add(entry.id));
+            await target.close();
+          },
+        };
         await runDownloadJob({
           taskId: entry.id, url: entry.url, title: entry.title, format: entry.format,
-          signal: abort.signal, pause, target, onProgress, proxy: loadDownloadSettings().proxy,
+          signal: abort.signal, pause, target: output, onProgress, proxy: loadDownloadSettings().proxy,
         });
         abort.signal.throwIfAborted();
         saved = true;
@@ -139,12 +175,18 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
       } catch (err) {
         if (abort.signal.aborted) return;
         const message = err instanceof Error ? err.message : '未知错误';
+        setErrors(prev => ({ ...prev, [entry.id]: message }));
         await updateEntry(entry.id, { status: 'error' });
         toast(`《${entry.title}》下载失败：${message}`, 'error');
       } finally {
         try {
           if (!saved) await target.abort();
         } finally {
+          setSaving(prev => {
+            const next = new Set(prev);
+            next.delete(entry.id);
+            return next;
+          });
           running.current.delete(entry.id);
           refresh();
         }
@@ -173,57 +215,76 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
     }).catch(() => toast('无法读取下载队列，请检查本地存储', 'error'));
   }, [startTask, toast]);
 
-  // —— 事件：新增任务（用户手势内触发，可安全弹文件选择器） ——
-  // 监听器必须常驻：播放页「下载本集」在抽屉关闭时也会派发事件，
-  // 若仅 isOpen 时注册，事件会凭空丢失——toast 提示了入队，实际什么都没发生
+  const add = useCallback(async (detail: AddDownloadPayload, index: number) => {
+    const episode = detail.episodes?.[index] ?? detail;
+    const format = detail.format ?? 'MP4';
+    if (pending.current.has(episode.url)) return;
+    pending.current.add(episode.url);
+    const id = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const unique = detail.episodes?.filter(item => item.url === episode.url).length === 1;
+    const entry: SavedDownload = {
+      id, url: episode.url, title: episode.title, format,
+      status: 'waiting', finished: 0, total: 0, errorNum: 0,
+      createdAt: Date.now(), updatedAt: Date.now(),
+      origin: unique && detail.sourceKey && detail.vodId ? {
+        sourceKey: detail.sourceKey, vodId: detail.vodId, title: detail.workTitle ?? detail.title,
+        episodeIndex: index, totalEpisodes: detail.episodes!.length,
+      } : undefined,
+    };
+    let target: SaveTarget | undefined;
+    try {
+      if (getDesktopDownloadBridge() && await db.downloads.filter(t => t.url === entry.url).first()) {
+        toast('此版本已有下载记录，请在下载管理中查看', 'info');
+        return;
+      }
+      target = await pickSaveTarget(`${entry.title}.${format.toLowerCase()}`, { taskId: id });
+      await db.downloads.add(entry);
+      queuedTargets.current.set(id, target);
+      refresh();
+      scheduleNext();
+      if (!detail.episodes || detail.episodes.length <= 1) toast('已加入下载队列', 'success');
+    } catch (err) {
+      await target?.abort();
+      if (err instanceof UserCancelledError) toast('已取消下载', 'info');
+      else toast(err instanceof Error ? err.message : '无法加入下载队列，请检查保存位置和本地存储', 'error');
+    } finally {
+      pending.current.delete(episode.url);
+    }
+  }, [refresh, scheduleNext, toast]);
+
   useEffect(() => {
     const onAdd = (e: Event) => {
       const detail = (e as CustomEvent<AddDownloadPayload>).detail;
       if (!detail?.url || !detail?.title) return;
-      // 无 Cache Storage（HTTP 访问 / 老浏览器）时下载必然失败——分片无处暂存。
-      // 在入队这一步就讲清楚，别让用户等到任务跑到一半才看到报错
-      if (!supportsChunkCache() && detectSavingCapability() !== 'native') {
-        toast('当前环境不支持下载缓存（需通过 HTTPS 访问），无法下载', 'error');
+      if (!getDesktopDownloadBridge()) {
+        if (!supportsChunkCache()) toast('当前环境不支持下载缓存（需通过 HTTPS 访问），无法下载', 'error');
+        else void add(detail, detail.current ?? 0);
         return;
       }
-      void (async () => {
-        const format = detail.format ?? 'MP4';
-        const id = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        const entry: DownloadTaskEntry = {
-          id,
-          url: detail.url,
-          title: detail.title,
-          format,
-          status: 'waiting',
-          finished: 0,
-          total: 0,
-          errorNum: 0,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        };
-        // 用户手势内预选保存目标（FS Access 弹窗必须在手势内）
-        let target: SaveTarget | undefined;
-        try {
-          target = await pickSaveTarget(`${detail.title}.${format.toLowerCase()}`, { taskId: id });
-          await db.downloads.put(entry);
-        } catch (err) {
-          await target?.abort();
-          if (err instanceof UserCancelledError) toast('已取消下载', 'info');
-          else toast('无法加入下载队列，请检查保存位置和本地存储', 'error');
-          return;
-        }
-        queuedTargets.current.set(id, target);
-        refresh();
-        scheduleNext();
-        toast(`《${detail.title}》已加入下载队列`, 'success');
-      })();
+      const version = ++selectionVersion.current;
+      const prepare = async () => {
+        if (!detail.sourceKey || !detail.vodId || !detail.episodes?.length) return detail;
+        const watched = new Set((await listViewings()).filter(row => row.watched).map(row => row.origin));
+        const episodeUrls = detail.episodes.map(item => item.url);
+        const episodes = await Promise.all(detail.episodes.map(async (ep, i) => ({
+          ...ep, watched: ep.watched ?? watched.has(await viewingOrigin({
+            sourceKey: detail.sourceKey!, vodId: detail.vodId!, title: detail.title,
+            episodeIndex: i, totalEpisodes: episodeUrls.length, mediaUrl: ep.url, episodeUrls,
+          })),
+        })));
+        return { ...detail, episodes };
+      };
+      void prepare().then(async result => {
+        const entries = await db.downloads.toArray();
+        if (version !== selectionVersion.current) return;
+        setTasks(entries);
+        setSelection(result);
+        requestShowDownloadManager();
+      }).catch(() => toast('无法读取下载或观看记录，请检查本地存储', 'error'));
     };
-
     window.addEventListener(ADD_TASK_EVENT, onAdd);
-    return () => {
-      window.removeEventListener(ADD_TASK_EVENT, onAdd);
-    };
-  }, [refresh, scheduleNext, toast]);
+    return () => window.removeEventListener(ADD_TASK_EVENT, onAdd);
+  }, [add, toast]);
 
   // 抽屉打开时：刷新保存能力与任务列表，并启动排队中的任务
   useEffect(() => {
@@ -319,13 +380,38 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
     waiting: '排队中',
     downloading: '下载中',
     paused: '已暂停',
-    completed: '已完成',
+    completed: '已保存',
     error: '失败',
   };
 
+  const visible = tasks.filter(task => {
+    const active = running.current.has(task.id) || queuedTargets.current.has(task.id);
+    if (filter === '已完成') return task.status === 'completed';
+    if (filter === '进行中') return active;
+    if (filter === '需处理') return !active && task.status !== 'completed';
+    return true;
+  });
+  const groups = new Map<string, SavedDownload[]>();
+  for (const task of visible) {
+    const key = task.origin ? JSON.stringify([task.origin.sourceKey, task.origin.vodId]) : task.id;
+    groups.set(key, [...groups.get(key) ?? [], task]);
+  }
   return (
-    <Drawer open={isOpen} onClose={onClose} title="下载管理" width="max-w-lg">
+    <Drawer open={isOpen} onClose={close} title={selection ? '确认下载' : local ? '本地播放' : '下载管理'}
+      width={local ? 'max-w-5xl' : 'max-w-lg'}>
+      {selection ? <DownloadSelection payload={selection} existing={new Set(tasks.map(t => t.url))}
+        onClose={close} onStart={async indices => {
+          for (const index of indices) await add(selection, index);
+          setSelection(undefined);
+          setFilter('全部');
+        }} /> : local ? <LocalPlayer task={local} onBack={close} /> : (
       <div className="space-y-3">
+        <div className="flex flex-wrap gap-1">
+          {['全部', '进行中', '需处理', '已完成'].map(item =>
+            <button className="btn-ghost btn-sm aria-pressed:bg-chip" key={item}
+              aria-pressed={filter === item} onClick={() => setFilter(item)}>{item}</button>)}
+        </div>
+        <details><summary className="text-sm text-muted cursor-pointer">下载设置</summary>
         <div className="card p-3 flex items-start justify-between gap-3">
           <div className="min-w-0">
             <p className="text-sm text-content">经服务器中转下载</p>
@@ -341,12 +427,19 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
           {capability === 'native' ? ' · 重启后继续未完成的下载时需重新选择保存位置' : chunkCache ? ' · 支持断点续传' : ' · 当前环境无断点缓存（需 HTTPS 访问）'} ·
           同时进行 {Math.min(running.current.size, MAX_CONCURRENT_DOWNLOADS)}/{MAX_CONCURRENT_DOWNLOADS} 个任务
         </p>
-        {tasks.length === 0 && (
+        </details>
+        {visible.length === 0 && (
           <div className="py-10 text-center text-sm text-faint">
-            暂无下载任务。在播放页点击「下载本集」开始。
+            {tasks.length ? '此分类暂无任务' : '在作品详情或播放页选择下载，保存后可在这里找回。'}
           </div>
         )}
-        {tasks.map((t) => (
+        {[...groups.entries()].map(([key, group]) => (
+          <details key={key} open={group.length === 1} className="space-y-2">
+            <summary className="cursor-pointer text-sm text-content">{group[0].origin?.title ?? group[0].title}
+              {' · '}已保存 {group.filter(row => row.status === 'completed').length}/{group.length}
+              {group.some(row => row.status === 'error') && ' · 有失败项'}
+            </summary>
+            {group.map(t => (
           <div key={t.id} className="card p-3 space-y-2">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
@@ -355,12 +448,17 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
                   <p className="text-xs text-faint">无法确认原文件已完整保存。请检查原保存位置，必要时创建新任务。</p>
                 )}
                 <p className="text-xs text-faint">
-                  {t.format.toUpperCase()} · {statusLabel[t.status]}
+                  {t.format.toUpperCase()} · {saving.has(t.id) ? '正在校验／保存' : t.desktopRecoveryBlocked ? '需核对文件' :
+                    capability === 'native' && t.status === 'paused' && !running.current.has(t.id) ? '需确认保存位置，将从头下载' : statusLabel[t.status]}
+                  {t.status === 'error' && errors[t.id] && ' · ' + errors[t.id]}
                   {t.status === 'downloading' && t.total > 0 ? ` · ${t.finished}/${t.total} 分片` : ''}
                 </p>
               </div>
               <div className="flex items-center gap-1 shrink-0">
-                {t.status === 'downloading' && (
+                {capability === 'native' && t.status === 'completed' && (
+                  <button className="btn-ghost btn-sm" onClick={() => setLocal(t)}>本地播放</button>
+                )}
+                {t.status === 'downloading' && !saving.has(t.id) && (
                   <button
                     type="button"
                     className="px-2 py-1 rounded bg-chip hover:bg-hover text-xs text-content transition-colors"
@@ -380,7 +478,8 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
                 )}
                 <button
                   type="button"
-                  aria-label="删除下载任务"
+                  disabled={saving.has(t.id)}
+                  aria-label={t.status === 'completed' ? '移除记录，保留文件' : '取消下载任务'}
                   className="p-1.5 rounded bg-chip hover:bg-hover text-content transition-colors"
                   onClick={() => void onCancel(t)}
                 >
@@ -397,8 +496,10 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
               </div>
             )}
           </div>
+            ))}
+          </details>
         ))}
-      </div>
+      </div>)}
     </Drawer>
   );
 }

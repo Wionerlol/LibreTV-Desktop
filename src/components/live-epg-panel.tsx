@@ -60,13 +60,14 @@ export function LiveEpgPanel({ epgUrl, tvgId }: { epgUrl?: string; tvgId?: strin
   }
 
   const data = epgQuery.data;
-  const current = data?.current;
+  const current = data?.programs.find(program => program.start <= now && now < program.stop);
   const upcoming: EpgProgram[] = (data?.programs ?? []).filter((p) => p.start > now).slice(0, 5);
 
   const progress = current ? Math.min(100, Math.max(0, ((now - current.start) / (current.stop - current.start)) * 100)) : 0;
 
   return (
     <div className="space-y-3">
+      <p className="text-xs text-faint">本地时间 · 节目表读取于 {new Date(epgQuery.dataUpdatedAt).toLocaleString()}</p>
       {current ? (
         <div className="bg-card border border-line rounded-lg p-3">
           <div className="flex items-center gap-2 mb-1.5">

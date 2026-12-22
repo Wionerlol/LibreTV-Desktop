@@ -29,8 +29,24 @@ export const viewingDb = new Dexie('libretv-viewing') as Dexie & {
 };
 viewingDb.version(1).stores({ facts: 'id,origin,timestamp', rules: 'origin' });
 
+// Plain HTTP deployments still expose getRandomValues, but randomUUID and
+// SubtleCrypto require a secure context. Keep the same identifiers either way.
+function recordId(): string {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('');
+  return [hex.slice(0,8), hex.slice(8,12), hex.slice(12,16), hex.slice(16,20), hex.slice(20)].join('-');
+}
+
 async function digest(value: unknown) {
   const bytes = new TextEncoder().encode(JSON.stringify(value));
+  if (!crypto.subtle) {
+    // Next supplies the browser implementation for the bare crypto import.
+    const { createHash } = await import('crypto');
+    return createHash('sha256').update(bytes).digest('hex');
+  }
   const hash = await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
 }
@@ -88,7 +104,7 @@ export async function previewCorrection(origins: string[], target: Target, direc
     return { origin, before, after, records: group.length, originalIndex: group[0].episodeIndex,
       exception: origins.length > 1 && !!before && (before.single || before.target === null) };
   });
-  return { id: crypto.randomUUID(), changes };
+  return { id: recordId(), changes };
 }
 
 export function applyCorrection(plan: Awaited<ReturnType<typeof previewCorrection>>) {
@@ -142,10 +158,13 @@ let current: symbol | undefined;
 // Serialize snapshots across player replacements, including delayed origin hashes.
 let pendingWrites = Promise.resolve();
 export function startViewing(input: Input, intent: Intent = 'resume') {
-  const originPromise = viewingOrigin(input);
+  // Sessions may be created before a decoder exists. Start the async work
+  // only when a caller is ready to handle failures.
+  let originPromise: Promise<string> | undefined;
+  const readOrigin = () => originPromise ??= viewingOrigin(input);
   async function previous() {
     await pendingWrites;
-    const origin = await originPromise;
+    const origin = await readOrigin();
     const rule = await viewingDb.rules.get(origin);
     const key = timeline(origin, rule?.revisions.at(-1)?.target);
     return (await listViewings()).find(r => r.main && r.timeline === key);
@@ -156,7 +175,7 @@ export function startViewing(input: Input, intent: Intent = 'resume') {
     },
     attach(video: HTMLVideoElement, onError: (error: unknown) => void = () => {}) {
       const token = current = Symbol();
-      let id = crypto.randomUUID();
+      let id = recordId();
       let last: { time: number; wall: number } | undefined;
       let intervals: Interval[] = [];
       let dirty = false;
@@ -176,7 +195,7 @@ export function startViewing(input: Input, intent: Intent = 'resume') {
         lastWrite = performance.now();
         dirty = false;
         queue = pendingWrites = pendingWrites.then(async () => {
-          const origin = await originPromise;
+          const origin = await readOrigin();
           await viewingDb.transaction('rw', viewingDb.facts, viewingDb.rules, async () => {
             const rows = await listViewings();
             const rule = await viewingDb.rules.get(origin);
@@ -223,7 +242,7 @@ export function startViewing(input: Input, intent: Intent = 'resume') {
         flush();
         if (intervals.length) {
           seek = true;
-          id = crypto.randomUUID();
+          id = recordId();
           intervals = [];
           lastWrite = 0;
         }

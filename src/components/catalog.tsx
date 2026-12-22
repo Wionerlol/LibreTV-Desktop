@@ -1,0 +1,350 @@
+'use client';
+
+import { useState, useEffect, useRef } from 'react';
+import { useQueries, useQuery } from '@tanstack/react-query';
+import Link from 'next/link';
+import { ratingOrder } from '@/lib/backup';
+import { api } from '@/lib/client-api';
+import { useAppStore, isSourceDisabled, isInDisabledSubscription, resolveSource } from '@/lib/store';
+import { buildWatchUrl, validateSourceUrl } from '@/lib/utils';
+import {
+  charts, channels, compareScores, matchRating, selectScore, platforms, asWork,
+  type Feed, type Filter, type Platform, type Work,
+} from '@/lib/catalog';
+import { WorkActions } from './library-actions';
+import { SmartImage } from './smart-image';
+
+type Props = { view: 'charts' | 'discover' | 'search'; query: string; onSearch: (title: string) => void };
+const chip = 'rounded-lg bg-chip px-3 py-2 text-sm hover:bg-hover aria-pressed:bg-accent/20 aria-pressed:text-accent';
+const grid = 'grid grid-cols-[repeat(auto-fill,minmax(min(128px,43%),1fr))] gap-x-4 gap-y-6';
+const initial: Filter = { platform: '豆瓣', min: 0, rule: 'default' };
+
+async function fetchFeed(feed: Feed, signal: AbortSignal) {
+  const rows = feed.type === 'calendar' ? (await api.bangumiCalendar(signal)).days.flatMap(d => d.items)
+    : feed.type === 'weekly' ? (await api.hotList(feed.tag, signal)).items
+    : (await api.douban(feed.type, feed.tag, 0, 50, signal)).items;
+  return rows.map(row => asWork(row, feed));
+}
+
+export function Catalog(props: Props) {
+  return <Browse key={props.view + props.query} {...props}/>;
+}
+
+function Browse({ view, query, onSearch }: Props) {
+  const enabled = useAppStore(s => s.doubanEnabled);
+  const [channel, setChannel] = useState('推荐');
+  const [chart, setChart] = useState(-1);
+  const [pins, setPins] = useState<number[]>([]);
+  const [lists, setLists] = useState<number[]>([]);
+  const [filter, setFilter] = useState<Filter>(initial);
+  const [order, setOrder] = useState<readonly Platform[]>(platforms);
+  const [year, setYear] = useState('');
+  const [region, setRegion] = useState('');
+  const [genre, setGenre] = useState('');
+  useEffect(() => {
+    function update() {
+      try {
+        const priority = ratingOrder(localStorage.getItem('libretv-rating-order')) as Platform[];
+        setOrder([...priority, 'Bangumi']);
+        setFilter(f => f.min ? f : { ...f, platform: priority[0] });
+      } catch { setNotice('未能读取评分偏好'); }
+    }
+    update();
+    window.addEventListener('libretv-preferences',update);
+    return () => window.removeEventListener('libretv-preferences',update);
+  }, []);
+  const [sorted, setSorted] = useState<Platform | ''>('');
+  const [asc, setAsc] = useState(false);
+  const [detail, setDetail] = useState<Work>();
+  const [notice, setNotice] = useState('');
+  const [last, setLast] = useState<{ chart: number; index: string }>();
+  const isChart = view === 'charts';
+  const overview = isChart && chart === -1;
+  const feeds = isChart ? chart < 0 ? [...charts] : [charts[chart]]
+    : channels[channel] ? [channels[channel]] : [...Object.values(channels)];
+  const results = useQueries({ queries: feeds.map(feed => ({
+    queryKey: ['catalog', feed.type, feed.tag],
+    queryFn: ({ signal }: {signal: AbortSignal}) => fetchFeed(feed, signal),
+    enabled, staleTime: 600_000, gcTime: 3600_000,
+    retry: false, refetchOnWindowFocus: false, refetchOnMount: false,
+  })) });
+  const all = [...new Map(results.flatMap(r => r.data ?? []).map(r => [r.key,r])).values()];
+  const matched = all.filter(row =>
+    (!year || row.year === +year) && (!genre || row.genre?.split(' / ').includes(genre)) &&
+    (!region || row.region?.split(' / ').includes(region)) &&
+    (view !== 'search' || row.title.toLowerCase().includes(query.trim().toLowerCase())));
+  const items = matched.filter(r => matchRating(r.scores,filter,order).status === 'included');
+  const pending = matched.filter(r => matchRating(r.scores,filter,order).status === 'pending').length;
+  if (sorted) items.sort((a,b) => compareScores(a.scores,b.scores,sorted,asc,order));
+  const errors = results.filter(r => r.isError);
+  const loading = results.some(r => r.isFetching);
+  const pinned = [...pins, ...charts.map((_,i) => i).filter(i => !pins.includes(i))];
+  const anchor = useRef('');
+  const previous = useRef(0);
+
+  useEffect(() => {
+    try {
+      const prefs = JSON.parse(localStorage.getItem('catalog-prefs') ?? '{}');
+      const indices = (raw: unknown) => Array.isArray(raw) ? raw.filter(i => Number.isInteger(i) && charts[i]) : [];
+      setPins(indices(prefs.pins));
+      setLists(indices(prefs.lists));
+      const bookmark = JSON.parse(localStorage.getItem('catalog-bookmark') ?? 'null');
+      if (Number.isInteger(bookmark?.chart) && charts[bookmark.chart] && typeof bookmark.index === 'string') setLast(bookmark);
+    } catch { setNotice('未能读取榜单偏好'); }
+  }, []);
+
+  function save(p: number[], l: number[]) {
+    try {
+      localStorage.setItem('catalog-prefs', JSON.stringify({ pins:p, lists:l }));
+      setPins(p); setLists(l);
+    } catch { setNotice('榜单偏好未保存'); }
+  }
+
+  function open(index: number, key = '') {
+    if (overview) previous.current = window.scrollY;
+    anchor.current = key;
+    setChart(index);
+    window.scrollTo(0, index < 0 ? previous.current : 0);
+  }
+
+  useEffect(() => {
+    if (!isChart || chart < 0 || !items.length) return;
+    if (anchor.current) {
+      document.getElementById('work-' + anchor.current)?.scrollIntoView({block:'center'});
+      anchor.current = '';
+    }
+    const remember = () => {
+      const el = Array.from(document.querySelectorAll<HTMLElement>('[data-chart-work]'))
+        .find(n => n.getBoundingClientRect().bottom > 100);
+      if (!el) return;
+      const bookmark = { chart, index: el.dataset.chartWork ?? '' };
+      setLast(bookmark);
+      try { localStorage.setItem('catalog-bookmark', JSON.stringify(bookmark)); } catch { setNotice('浏览位置未保存'); }
+    };
+    window.addEventListener('scrollend',remember);
+    return () => window.removeEventListener('scrollend',remember);
+  }, [chart, isChart, items.length]);
+
+  function card(row: Work, list = false) {
+    const score = filter.min ? matchRating(row.scores,filter,order).score : selectScore(row.scores,sorted || order[0],order);
+    return <Poster key={row.key} row={row} list={list} chart={chart >= 0}
+      score={score && score.platform + ' ' + score.value.toFixed(1)} show={() => setDetail(row)} />;
+  }
+
+  return <section className="space-y-5 pb-10">
+    <div className="flex gap-3 flex-wrap items-center">
+      {isChart && !overview && <button className={chip} onClick={() => open(-1)}>‹ 榜单总览</button>}
+      <h2 className="text-2xl font-bold">{isChart ? charts[chart]?.name ?? '榜单' : view === 'search' ? '作品' : '发现'}</h2>
+      {overview && last && <button className={chip} onClick={() => open(last.chart,last.index)}>继续浏览上次榜单</button>}
+      {isChart && !overview && <button className={chip} onClick={() => save(pins, lists.includes(chart) ?
+        lists.filter(i => i !== chart) : [...lists,chart])}>{lists.includes(chart) ? '海报墙' : '详细列表'}</button>}
+      {view === 'search' && <button className={chip} onClick={() => onSearch(query)}>搜片源 · {query}</button>}
+    </div>
+    {notice && <p role="status">{notice}</p>}
+    {!enabled && <p>推荐资料已关闭，可在设置中恢复。</p>}
+    {view === 'search' && <p className="text-xs text-muted">查找当前频道收录的作品。未收录的版本可直接搜片源。</p>}
+    {overview && <div className="flex gap-2 flex-wrap">{charts.map((c,i) =>
+      <button className={chip} key={c.label} onClick={() => open(i)}>{c.label}</button>)}</div>}
+    {!isChart && <div className="flex gap-2 flex-wrap">
+      {view === 'discover' && ['推荐',...Object.keys(channels)].map(c =>
+        <button key={c} className={chip} aria-pressed={channel === c} onClick={() => setChannel(c)}>{c}</button>)}
+      {(['year','genre','region'] as const).map(key => {
+        const values = [...new Set(all.flatMap(row => String(row[key] ?? '').split(' / ')).filter(Boolean))].sort().reverse();
+        const [label,value,set] = key === 'year' ? ['年份',year,setYear] as const :
+          key === 'genre' ? ['类型',genre,setGenre] as const : ['地区',region,setRegion] as const;
+        return <select className={chip} key={key} aria-label={label} value={value}
+          disabled={!values.length && !value} onChange={e => set(e.target.value)}>
+          <option value="">{label}{values.length ? '不限' : '暂无资料'}</option>
+          {values.map(v => <option key={v}>{v}</option>)}
+        </select>;
+      })}
+      <select className={chip} aria-label="评分平台"  value={filter.platform} onChange={e => setFilter({...filter,platform:e.target.value as Platform})}>
+        {platforms.map(p => <option key={p}>{p}</option>)}
+      </select>
+      <select className={chip} aria-label="最低评分" value={filter.min} onChange={e => setFilter({...filter,min:+e.target.value})}>
+        {[0,5,6,7,7.5,8,8.5,9].map(n => <option key={n} value={n}>{n ? n + ' 分以上' : '评分不限'}</option>)}
+      </select>
+      <select className={chip} aria-label="评分规则" value={filter.rule} onChange={e => setFilter({...filter,rule:e.target.value as Filter['rule']})}>
+        <option value="default">缺分时替代</option><option value="strict">严格指定</option><option value="any">任意平台</option>
+      </select>
+      <select className={chip} aria-label="排序" value={sorted} onChange={e => setSorted(e.target.value as Platform)}>
+        <option value="">来源顺序</option>{platforms.map(p => <option value={p} key={p}>{p}评分</option>)}
+      </select>
+      {sorted && <button className={chip} onClick={() => setAsc(!asc)}>{asc ? '升序 ↑' : '降序 ↓'}</button>}
+      <button className={chip} onClick={() => {setFilter({...initial,platform:order[0]});setSorted('');setYear('');setRegion('');setGenre('');setChannel('推荐');}}>清空条件</button>
+    </div>}
+    {(errors.length > 0 || pending > 0) && <div className="text-sm text-muted" role="status">
+      {errors.length > 0 && '部分资料暂时不可用。'}
+      {errors.filter(r => r.data).map(r => '缓存于 ' + new Date(r.dataUpdatedAt).toLocaleString()).join(' · ')}
+      {pending > 0 && ` ${pending} 部评分待核实，暂未计入筛选。`}
+      <button className="text-accent ml-3" onClick={() => results.forEach(r => void r.refetch())}>重试</button>
+    </div>}
+    {loading && <p role="status">正在获取资料…</p>}
+    {overview ? pinned.map(i => <section key={i} className="space-y-3">
+      <div className="flex flex-wrap gap-3 items-center">
+        <button className="font-semibold text-lg" onClick={() => open(i)}>{charts[i].label} · {charts[i].name}</button>
+        <button className="text-sm text-accent" onClick={() => open(i)}>查看全部 ›</button>
+        <button className="text-sm text-muted" onClick={() => save(pins.includes(i) ? pins.filter(x => x !== i) : [...pins,i],lists)}>
+          {pins.includes(i) ? '取消置顶' : '置顶'}</button>
+        {pins.indexOf(i) > 0 && <button className="text-sm" onClick={() => save([i,...pins.filter(x => x !== i)],lists)}>移到首位</button>}
+      </div>
+      <div className="flex overflow-x-auto gap-4 pb-2">
+        {results[i].data?.slice(0,10).map(row => <div key={row.key} className="w-36 shrink-0">{card(row)}</div>)}
+      </div>
+      {results[i].isError && !results[i].data && <p className="text-muted text-sm">本榜暂不可用</p>}
+    </section>) : <div className={lists.includes(chart) ? 'space-y-3' : grid}>
+      {items.map(row => card(row,lists.includes(chart)))}
+    </div>}
+    {!overview && enabled && !loading && !errors.length && !items.length && <p>当前资料中没有符合条件的作品。</p>}
+    {detail && <CatalogDetail row={detail} close={() => setDetail(undefined)} onSearch={onSearch}/>}
+  </section>;
+}
+
+function Cover({ row, className }: { row: Work; className: string }) {
+  const mode = useAppStore(s => s.imageProxyMode);
+  const proxy = useAppStore(s => s.customImageProxy);
+  return <SmartImage mode={mode} customProxy={proxy} url={row.cover} alt="" className={className}/>;
+}
+
+function Actions({ row }: { row: Work }) {
+  const score = selectScore(row.scores,row.provider);
+  return <WorkActions id={row.key} title={row.title} pic={row.cover} series={row.isTv}
+    platform={score?.platform} score={score?.value} year={row.year} region={row.region} genre={row.genre}/>;
+}
+
+function Poster({ row, show, score, list, chart }: {
+  row: Work; show: () => void; score?: string; list: boolean; chart: boolean;
+}) {
+  const [hover, setHover] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  function leave() { clearTimeout(timer.current); setHover(false); }
+  return <article className="relative min-w-0" id={chart ? 'work-' + row.key : undefined}
+    data-chart-work={chart ? row.key : undefined}
+    onPointerEnter={e => { if (e.pointerType === 'mouse') timer.current = setTimeout(() => setHover(true),350); }}
+    onPointerLeave={leave} onKeyDown={e => { if (e.key === 'Escape') leave(); }}>
+    <button className={'w-full text-left group ' + (list ? 'flex gap-4 items-center' : '')} onClick={() => {leave();show();}}>
+      <div className={'relative aspect-[2/3] bg-chip rounded-lg overflow-hidden ' + (list ? 'w-20 shrink-0' : '')}>
+        <Cover row={row} className="absolute inset-0 w-full h-full object-cover motion-safe:transition-transform group-hover:scale-105"/>
+        {row.rank && <span className="absolute top-0 left-0 px-2 py-1 rounded-br-lg bg-black/80 text-white text-xs">#{row.rank}</span>}
+        {score && <span className="absolute bottom-1 right-1 rounded px-1.5 py-0.5 text-amber-300 text-xs font-semibold bg-black/80">{score}</span>}
+      </div>
+      <div className="mt-2 min-w-0">
+        <div className="truncate text-sm font-medium">{row.title}</div>
+        {list && <p className="text-xs text-muted mt-2">{row.provider} · {row.isTv ? '剧集 / 节目' : '电影'} · {score ?? '暂无评分'}</p>}
+      </div>
+    </button>
+    {hover && <div className="absolute bottom-8 left-0 w-full bg-card p-2 rounded-md shadow-xl z-10">
+      <button className="text-xs font-semibold mb-1 text-left" onClick={() => {leave();show();}}>{row.title} ›</button>
+      <Actions row={row}/>
+    </div>}
+  </article>;
+}
+
+export function CatalogDetail({ row, close, onSearch }: { row: Work; close: () => void; onSearch: Props['onSearch'] }) {
+  const modal = useRef<HTMLDialogElement>(null);
+  const store = useAppStore();
+  const [choice, setChoice] = useState(0);
+  const [group, setGroup] = useState(0);
+  const [list, setList] = useState(false);
+  const [spoilers, setSpoilers] = useState('strict');
+  const [shown, reveal] = useState<number>();
+  const sources = [...new Set(store.selectedKeys)].filter(k => !isSourceDisabled(store,k) &&
+    !isInDisabledSubscription(store,k)).map(k => resolveSource(store,k))
+    .filter(s => !!s && validateSourceUrl(s.url)).filter((s): s is NonNullable<typeof s> => !!s);
+  const search = useQuery({
+    queryKey: ['catalog-match',row.key,sources.map(s => s.key),store.yellowFilter],
+    queryFn: ({ signal }) => api.search(row.title.slice(0,100),sources,store.yellowFilter,{signal}),
+    enabled: !!sources.length, staleTime: 60000, retry: false, refetchOnWindowFocus: false,
+  });
+  const candidates = search.data?.list ?? [];
+  const chosen = candidates[choice];
+  const source = sources.find(s => s.key === chosen?.sourceKey);
+  const detail = useQuery({
+    queryKey: ['catalog-detail', chosen?.sourceKey,chosen?.vodId],
+    queryFn: ({ signal }) => api.detail(chosen.vodId,source!,signal),
+    enabled: !!source && !!chosen, staleTime: 60000, retry:false,
+  });
+  const info = detail.data?.videoInfo;
+  const episodes = detail.data?.episodes ?? [];
+  useEffect(() => {
+    const el = modal.current!;
+    el.showModal();
+    try { setList(localStorage.getItem('catalog-episodes') === 'list'); setSpoilers(localStorage.getItem('libretv-spoilers') || 'strict'); } catch {}
+    return () => el.close();
+  }, []);
+  return <dialog ref={modal} onCancel={close} aria-label={row.title}
+    onClick={e => { if (e.target === modal.current) close(); }}
+    className="m-auto w-[92vw] max-w-4xl max-h-[88vh] bg-card text-content rounded-2xl backdrop:bg-black/65 backdrop:backdrop-blur-md">
+    <div className="relative isolate overflow-hidden p-5 sm:p-9">
+      <Cover row={row} className="absolute w-full h-full inset-0 object-cover blur-2xl opacity-20 -z-10"/>
+      <button className="absolute top-3 right-4 bg-card rounded-full px-3 py-2" aria-label="关闭详情" onClick={close}>✕</button>
+      <div className="flex items-start gap-5 mb-5">
+        <Cover row={row} className="hidden sm:block w-40 aspect-[2/3] rounded-lg object-cover"/>
+        <div className="space-y-4 flex-1 min-w-0 pr-7">
+          <p className="text-xs font-medium">{row.provider} · {row.isTv ? '剧集 / 节目' : '电影'}</p>
+          <h2 className="text-3xl font-bold break-words">{row.title}</h2>
+          <p>{[row.year,row.region,row.genre].filter(Boolean).join(' · ')}</p>
+          {Object.entries(row.scores).map(([p,v]) => <p key={p}>{p} {v ?? '暂无评分'} {row.votes && p === row.provider && ` · ${row.votes} 人评价`}</p>)}
+          {row.summary && <p className="text-sm">{row.summary}</p>}
+          <Actions row={row}/>
+          <button className={chip} onClick={() => { close(); onSearch(row.title); }}>搜片源 ›</button>
+        </div>
+      </div>
+      <div className="rounded-xl bg-card/80 p-4 space-y-3 text-sm">
+        {!sources.length ? <p>未启用点播源，可在设置中添加。</p> :
+          search.isFetching ? <p>正在查找片源…</p> :
+          search.isError || (!candidates.length && !!search.data?.failures?.length) ?
+            <button onClick={() => void search.refetch()}>片源查询未完成，重试</button> :
+          !candidates.length ? <p>未找到匹配项，可手动搜片源。</p> : <>
+            <label className="block">候选片源 · 请核对季集和版本，独立播放
+              <select className={chip + ' block w-full mt-2'} value={choice}
+                onChange={e => {setChoice(+e.target.value);setGroup(0);reveal(undefined);}}>
+                {candidates.map((r,i) => <option key={i} value={i}>
+                  {[r.name,r.year,r.area,r.typeName,r.sourceName].filter(Boolean).join(' · ')}
+                </option>)}
+              </select>
+            </label>
+            {detail.isFetching && <p>正在获取剧集…</p>}
+            {detail.isError && <button onClick={() => void detail.refetch()}>详情读取失败，重试</button>}
+            {info && <details>
+              <summary className="cursor-pointer">{[info.title,info.year,info.area,info.typeName,'查看片源资料'].filter(Boolean).join(' · ')}</summary>
+              <p className="my-2">{[info.director,info.actor].filter(Boolean).join(' · ')}</p>
+              <p>{info.desc?.replace(/<[^>]*>/g,'')}</p>
+            </details>}
+            {episodes.length > 1 && <div className="flex gap-2 flex-wrap">
+              <button className={chip} onClick={() => {
+                setList(!list);
+                try { localStorage.setItem('catalog-episodes',list ? 'grid' : 'list'); } catch {}
+              }}>{list ? '数字网格' : '分集列表'}</button>
+              {episodes.length > 50 && Array.from({length:Math.ceil(episodes.length/50)},(_,i) =>
+                <button key={i} className={chip} aria-pressed={group === i} onClick={() => setGroup(i)}>
+                  {i*50+1}–{Math.min((i+1)*50,episodes.length)}
+                </button>)}
+            </div>}
+            <div className={list ? 'grid gap-2' : 'flex gap-2 flex-wrap'}>
+              {episodes.slice(group*50,group*50+50).map((url,i) => {
+                const index = group*50+i;
+                const extra = detail.data?.episodeInfo?.[index];
+                const expanded = shown === index;
+                return <div key={index} className="flex items-center gap-2 flex-wrap">
+                  <Link prefetch={false} className={chip}
+                  href={buildWatchUrl({sourceKey:chosen.sourceKey,vodId:chosen.vodId,title:chosen.name,index,episodeUrl:url})}>
+                  {episodes.length === 1 ? '播放' : list ? '第 ' + (index+1) + ' 集 · ' + chosen.sourceName : index+1}
+                </Link>
+                {list && extra && <>
+                  {(expanded || spoilers === 'off' || spoilers === 'light') && <span>{extra.label}</span>}
+                  {(expanded || spoilers === 'off') && extra.description && <p>{extra.description}</p>}
+                  {spoilers !== 'off' && <button className="text-accent" onClick={() => reveal(expanded ? undefined : index)}>
+                    {expanded ? '收起' : '查看本集资料'}
+                  </button>}
+                </>}
+                </div>;
+              })}
+            </div>
+            {detail.data && !episodes.length && <p>该来源未返回可播放的分集。</p>}
+          </>}
+      </div>
+    </div>
+  </dialog>;
+}

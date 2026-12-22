@@ -191,6 +191,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
   const activeHandlers = new Set();
   let draining = false;
   let handleRequest;
+  let localMedia;
   let navigation;
   let cookieUrl;
   let appSession;
@@ -391,6 +392,11 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
       const body = logout ? undefined : await boundedBody(request, signal);
       const cookie = await waitFor(logout ? signOut() : activeSession(), signal);
       if (!cookie) return response(401);
+      if (url.pathname.startsWith('/api/local-download/')) {
+        if (!localMedia || request.method !== 'GET' || url.search || request.initiatorOrigin !== ORIGIN ||
+            request.headers.get('sec-fetch-dest') !== 'video') return response(403);
+        return await localMedia(url.pathname.slice('/api/local-download/'.length), request, signal);
+      }
       reply = await localRequest(request.method, url, {
         headers: cleanRequestHeaders(request.headers), body, cookie, signal,
       });
@@ -532,7 +538,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     await Promise.allSettled(activeHandlers);
   }
 
-  return { server, bindWindow, load, bootstrap, drain, enable: (handler) => { handleRequest = handler; } };
+  return { server, bindMedia: (handler) => { localMedia = handler; }, bindWindow, load, bootstrap, drain, enable: (handler) => { handleRequest = handler; } };
 }
 
 module.exports = { HOST, PORT, ORIGIN, createDesktopServer };

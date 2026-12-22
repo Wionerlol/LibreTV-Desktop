@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { liveSession, liveStatus, releaseVideo } from './live-session';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import Artplayer from 'artplayer';
 import Hls, { type HlsConfig } from 'hls.js';
 import { Spinner } from './states';
@@ -45,12 +46,37 @@ interface LivePlayerProps {
   /** 上游直播流地址（直连优先，失败自动走代理） */
   url: string;
   title: string;
+  channelList?: ReactNode;
   /** 上一台/下一台：传入时注册为播放器控制条按钮（全屏内也可操作） */
   onPrevChannel?: () => void;
   onNextChannel?: () => void;
 }
 
-export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePlayerProps) {
+export function LivePlayer({ url, title, onPrevChannel, onNextChannel, channelList }: LivePlayerProps) {
+  const shell = useRef<HTMLDivElement>(null);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [menu, setMenu] = useState(false);
+  useEffect(() => {
+    const sync = () => {
+      setFullscreen(document.fullscreenElement === shell.current);
+      setMenu(false);
+    };
+    document.addEventListener('fullscreenchange', sync);
+    return () => document.removeEventListener('fullscreenchange', sync);
+  }, []);
+  useEffect(() => {
+    if (!menu && !expanded) return;
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.isComposing) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (menu) setMenu(false);
+      else setExpanded(false);
+    };
+    window.addEventListener('keydown', escape, true);
+    return () => window.removeEventListener('keydown', escape, true);
+  }, [menu, expanded]);
   const containerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const artRef = useRef<any>(null);
@@ -86,21 +112,23 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
     hintTimerRef.current = setTimeout(() => setHint(''), 2500);
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!containerRef.current || !url) return;
     setError('');
     setLoading(true);
     setShowPoster(true);
 
     let playbackStarted = false;
-    let disposed = false;
-    let destroyed = false;
+    const session = liveSession();
+    setHint('');
+    setMenu(false);
     /** 原生播放注册的 error 监听清理函数（切台/销毁时调用） */
     let nativeCleanup: (() => void) | null = null;
 
     const cleanupEngines = () => {
-      hlsRef.current?.destroy();
+      const hls = hlsRef.current;
       hlsRef.current = null;
+      hls?.destroy();
       if (mpegtsRef.current) {
         try { mpegtsRef.current.pause(); } catch { /* 忽略 */ }
         try { mpegtsRef.current.destroy(); } catch { /* 忽略 */ }
@@ -123,17 +151,18 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       allowProxyFallback: boolean,
       failMessage?: string
     ) => {
+      const current = session.attempt();
       cleanupEngines();
       const onError = () => {
+        if (!current()) return;
         video.removeEventListener('error', onError);
         nativeCleanup = null;
-        if (disposed || destroyed) return;
         if (allowProxyFallback && !mediaUrl.startsWith(STREAM_PROXY_PREFIX)) {
           showHint('直连失败，改用代理重试...');
           setupNative(video, proxyUrl(url), false, failMessage);
           return;
         }
-        setError(failMessage || '该地址不是可播放的直播流（内容可能是文件或错误提示）');
+        setError(liveStatus(navigator.onLine) || failMessage || '该地址不是可播放的直播流（内容可能是文件或错误提示）');
       };
       video.addEventListener('error', onError);
       nativeCleanup = () => video.removeEventListener('error', onError);
@@ -144,6 +173,7 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
 
     /** HLS 直播参数：小缓冲、快速追帧；与点播（大缓冲、进度恢复）刻意区分 */
     const setupHls = (video: HTMLVideoElement, mediaUrl: string, stage: 'direct' | 'proxy') => {
+      const current = session.attempt();
       cleanupEngines();
       let liveNetRetryCount = 0;
       let mediaRecoverCount = 0;
@@ -165,6 +195,7 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       hls.loadSource(mediaUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, (_evt, manifestData) => {
+        if (!current()) return;
         // H.265 检测：大量国内 IPTV 源为 HEVC 编码，Chromium 内核通常无法软解
         const videoCodecs = (manifestData.levels || []).map((l) => l.videoCodec || '').join(',');
         if (/hvc1|hev1|hevc/i.test(videoCodecs)) {
@@ -176,10 +207,15 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
         video.play().catch(() => {});
       });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
-        if (disposed || destroyed) return;
+        if (!current()) return;
         const httpCode = data.response?.code;
         const codeHint = httpCode ? `（HTTP ${httpCode}）` : '';
         if (!data.fatal) return;
+        const condition = liveStatus(navigator.onLine, httpCode);
+        if (condition) {
+          setError(condition);
+          return;
+        }
         // 媒体错误：起播前后统一尝试恢复，次数受限防止无限 recover 循环
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           if (mediaRecoverCount < 2) {
@@ -223,16 +259,18 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       mediaUrl: string,
       allowProxyFallback: boolean
     ) => {
+      const current = session.attempt();
       cleanupEngines();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       let Mpegts: any;
       try {
         Mpegts = (await import('mpegts.js')).default;
       } catch {
+        if (!current()) return;
         setError('FLV 播放模块加载失败，请检查网络后重试');
         return;
       }
-      if (disposed || destroyed) return;
+      if (!current()) return;
       if (!Mpegts.getFeatureList().mseLivePlayback) {
         setError('当前浏览器不支持 FLV 直播播放');
         return;
@@ -255,13 +293,13 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       player.attachMediaElement(video);
       player.load();
       player.on(Mpegts.Events.ERROR, (errType: string) => {
-        if (disposed || destroyed) return;
+        if (!current()) return;
         if (!playbackStarted && allowProxyFallback && !mediaUrl.startsWith(STREAM_PROXY_PREFIX)) {
           showHint('直连失败，改用代理重试...');
           void setupFlv(video, proxyUrl(url), false);
           return;
         }
-        setError(`直播流加载失败（${errType}），请尝试其他频道`);
+        setError(liveStatus(navigator.onLine) || `直播流加载失败（${errType}），请尝试其他频道`);
       });
       player.play().catch(() => {});
     };
@@ -310,8 +348,9 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       setting: false,
       playbackRate: false,
       aspectRatio: false,
-      fullscreen: true,
-      fullscreenWeb: true,
+      isLive: true,
+      fullscreen: false,
+      fullscreenWeb: false,
       miniProgressBar: false,
       hotkey: false,
       mutex: true,
@@ -324,35 +363,39 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       moreVideoAttr: { playsInline: true },
       customType: {
         m3u8: (video: HTMLVideoElement) => {
-          setupHls(video, url, 'direct');
+          if (session.active()) setupHls(video, url, 'direct');
         },
         flv: (video: HTMLVideoElement) => {
-          void setupFlv(video, url, true);
+          if (session.active()) void setupFlv(video, url, true);
         },
         mp4: (video: HTMLVideoElement) => {
-          setupNative(video, url, true);
+          if (session.active()) setupNative(video, url, true);
         },
       },
     });
     artRef.current = art;
     art.on('video:loadedmetadata', () => {
+      if (!session.active()) return;
       try {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (art as any).title = title;
       } catch { /* 忽略 */ }
     });
     art.on('video:playing', () => {
+      if (!session.active()) return;
       playbackStarted = true;
       setLoading(false);
       setShowPoster(false);
       setError('');
     });
     art.on('video:error', () => {
+      if (!session.active()) return;
       // mpegts 走自身 ERROR 事件；这里兜底其它未知错误
-      if (!mpegtsRef.current) setError('视频播放失败，请尝试其他频道');
+      if (!mpegtsRef.current && !nativeCleanup && !hlsRef.current) setError('视频播放失败，请尝试其他频道');
     });
     art.on('ready', () => {
-      // 直播隐藏进度条（ArtPlayer 无原生 isLive 开关）
+      if (!session.active()) return;
+      // 某些主题仍会显示进度条。
       try {
         const progress = art.controls?.progress as HTMLElement | undefined;
         if (progress) progress.style.display = 'none';
@@ -361,27 +404,35 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
 
     // 15s 内未起播则提示
     const startTimer = setTimeout(() => {
-      if (!playbackStarted && !disposed && !destroyed) {
-        setError('频道加载超时，可能该源已失效，请尝试其他频道');
+      if (!playbackStarted && session.active()) {
+        setError(liveStatus(navigator.onLine) || '频道加载超时，请重试或选择其他频道');
       }
     }, 15000);
 
-    return () => {
-      disposed = true;
+    function stop() {
+      if (!session.active()) return;
+      session.close();
       clearTimeout(startTimer);
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
+      const video = art.video;
+      video.muted = true;
       cleanupEngines();
+      releaseVideo(video);
       art.destroy();
       artRef.current = null;
       // CONTROL_HIDE_TIME 是全局 static：恢复库默认值，避免影响后续挂载的其它播放器
       if (touchPointer) Artplayer.CONTROL_HIDE_TIME = ART_DEFAULT_CONTROL_HIDE_MS;
-      destroyed = true;
+    }
+    window.addEventListener('pagehide', stop);
+    return () => {
+      window.removeEventListener('pagehide', stop);
+      stop();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, retryNonce, onPrevChannel, onNextChannel]);
 
   return (
-    <div className="relative w-full h-full">
+    <div ref={shell} className={expanded ? "fixed inset-0 z-50 bg-black" : "relative w-full h-full bg-black"}>
       <div ref={containerRef} className="w-full h-full" />
       {/* 起播前的品牌占位图 */}
       {showPoster && !error && (
@@ -395,9 +446,26 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
           }}
         />
       )}
+      <div className="absolute z-20 top-2 right-2 flex gap-1 text-xs text-white">
+        {(fullscreen || expanded) && channelList && <button className="bg-black/70 px-3 py-2 rounded" onClick={() => setMenu(m => !m)}>{menu ? '收起频道' : '频道'}</button>}
+        {!fullscreen && <button className="bg-black/70 px-3 py-2 rounded" onClick={() => {
+          setExpanded(!expanded);
+          setMenu(false);
+        }}>{expanded ? '恢复窗口' : '网页全屏'}</button>}
+        <button className="bg-black/70 px-3 py-2 rounded" onClick={async () => {
+          try {
+            if (document.fullscreenElement) await document.exitFullscreen();
+            else await shell.current?.requestFullscreen();
+          } catch { showHint('无法切换全屏，请重试'); }
+        }}>{fullscreen ? '退出全屏' : '全屏'}</button>
+      </div>
+      {menu && (fullscreen || expanded) && <aside className="absolute z-20 top-12 right-2 bottom-14 flex flex-col w-80 max-w-full overflow-hidden rounded-xl bg-surface-raised text-content"
+        onClick={e => { if ((e.target as HTMLElement).closest('[data-url]')) setMenu(false); }}>
+        {channelList}
+      </aside>}
       {/* LIVE 呼吸标识 */}
       {!error && (
-        <div className="absolute top-3 right-3 flex items-center gap-1.5 bg-black/60 px-2 py-1 rounded-full pointer-events-none">
+        <div className="absolute bottom-14 left-3 flex items-center gap-1.5 bg-black/60 px-2 py-1 rounded-full pointer-events-none">
           <span className="live-dot" />
           <span className="text-[10px] font-semibold text-white tracking-wider">LIVE</span>
         </div>

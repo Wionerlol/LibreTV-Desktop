@@ -1,9 +1,9 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
-import type { SourceConfig, SearchResultItem } from '@/lib/types';
+import type { SourceConfig, SearchResultItem, VideoDetail } from '@/lib/types';
 import { buildWatchUrl, cn } from '@/lib/utils';
 import { useAppStore, resolveSource } from '@/lib/store';
 import { qualityKey, qualityLabel } from '@/lib/quality';
@@ -17,7 +17,7 @@ import { useQualityProbe } from './use-quality-probe';
 
 /**
  * 换源面板：跨源按标题搜索 → 匹配同名/同前缀资源 → 并发测速（详情接口耗时）→ 按速度排序展示。
- * 切换时保留当前集数索引（旧版 switchToResource 逻辑的去 DOM 化重写）。
+ * 候选仅供选择，未核对版本和分集前不套用时间。
  */
 
 interface Candidate {
@@ -26,12 +26,13 @@ interface Candidate {
   ms?: number;
   ok?: boolean;
   episodes?: number;
+  detail?: VideoDetail;
   /** 测速失败原因：失败源点开后至少能知道是超时、还是源站直接拒绝 */
   error?: string;
 }
 
 /** 候选条目的稳定标识：选中态必须绑它，绑数组下标会在测速结果重排后指错源 */
-const candidateKey = (c: Candidate) => `${c.source.key}_${c.result.vodId}`;
+const candidateKey = (c: Candidate) => JSON.stringify([c.source.key, c.result.vodId]);
 
 const isCurrentCandidate = (c: Candidate, sourceKey: string, vodId: string) =>
   c.source.key === sourceKey && String(c.result.vodId) === String(vodId);
@@ -41,16 +42,27 @@ export function SwitchSourceModal({
   currentSourceKey,
   currentVodId,
   currentIndex,
-  onClose,
+  onClose, onSwitch,
 }: {
   currentTitle: string;
   currentSourceKey: string;
   currentVodId: string;
   currentIndex: number;
   onClose: () => void;
+  onSwitch: (href: string, sameCut: boolean) => Promise<boolean>;
 }) {
   const store = useAppStore();
-  const router = useRouter();
+  const client = useQueryClient();
+  const preferenceKey = 'libretv-preferred:' + JSON.stringify([currentSourceKey, currentVodId]);
+  const [preferred, setPreferred] = useState(() => {
+    try { return localStorage.getItem(preferenceKey); } catch { return null; }
+  });
+  const [priority] = useState(() => {
+    try { return localStorage.getItem('libretv-source-priority'); } catch { return null; }
+  });
+  const [target, setTarget] = useState<{ key: string; index: number }>();
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState('');
   const { toast } = useToast();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [phase, setPhase] = useState<'searching' | 'testing' | 'done'>('searching');
@@ -132,6 +144,7 @@ export function SwitchSourceModal({
             if (cancelled) return;
             c.ok = r.ok;
             c.ms = r.ms;
+            c.detail = r.detail;
             c.episodes = r.detail?.episodes.length ?? 0;
             c.error = r.ok ? undefined : r.error;
           })
@@ -172,10 +185,17 @@ export function SwitchSourceModal({
     const aCurrent = isCurrentCandidate(a, currentSourceKey, currentVodId);
     const bCurrent = isCurrentCandidate(b, currentSourceKey, currentVodId);
     if (aCurrent !== bCurrent) return aCurrent ? -1 : 1;
+    if (a.ok !== b.ok) return a.ok ? -1 : 1;
+    const preference = Number(candidateKey(b) === preferred) - Number(candidateKey(a) === preferred);
+    if (preference) return preference;
+    if (priority === 'quality') {
+      const height = (c: Candidate) => qualities[qualityKey(c.source.key, c.result.vodId)]?.height ?? 0;
+      if (height(a) !== height(b)) return height(b) - height(a);
+    }
     const msA = a.ok ? a.ms ?? 99_999 : 99_999;
     const msB = b.ok ? b.ms ?? 99_999 : 99_999;
     return msA - msB;
-  }), [candidates, currentSourceKey, currentVodId]);
+  }), [candidates, currentSourceKey, currentVodId, preferred, priority, qualities]);
 
   /**
    * 面板展示的源：优先用户点过的那个；还没点过时先落到「第一个可切换的源」——
@@ -186,6 +206,9 @@ export function SwitchSourceModal({
     sorted.find((c) => !isCurrentCandidate(c, currentSourceKey, currentVodId) && c.ok) ??
     sorted[0];
   const selectedCandidateKey = selected ? candidateKey(selected) : '';
+  useEffect(() => {
+    if (!selectedKey && selectedCandidateKey) setSelectedKey(selectedCandidateKey);
+  }, [selectedKey, selectedCandidateKey]);
 
   useEffect(() => {
     const el = tabBarRef.current;
@@ -226,7 +249,7 @@ export function SwitchSourceModal({
       setCandidates((prev) =>
         prev.map((x) =>
           candidateKey(x) === key
-            ? { ...x, ok: r.ok, ms: r.ms, episodes: r.detail?.episodes.length ?? 0, error: r.ok ? undefined : r.error }
+            ? { ...x, ok: r.ok, ms: r.ms, detail: r.detail, episodes: r.detail?.episodes.length ?? 0, error: r.ok ? undefined : r.error }
             : x
         )
       );
@@ -240,23 +263,30 @@ export function SwitchSourceModal({
     }
   };
 
-  const switchTo = (c: Candidate) => {
-    if (!c.episodes) {
-      toast('该源无可用播放资源', 'warning');
-      return;
-    }
-    const targetIndex = currentIndex < c.episodes ? currentIndex : 0;
-    onClose(); // 先关闭面板，避免路由参数变化后弹窗残留旧数据
-    router.push(
-      buildWatchUrl({
-        sourceKey: c.source.key,
-        vodId: c.result.vodId,
-        index: targetIndex,
-        title: c.result.name || currentTitle,
-        sourceUrl: c.source.url,
-        detail: c.source.detail,
-      })
-    );
+  const targetIndex = target?.key === selectedCandidateKey ? target.index :
+    selected?.episodes === 1 ? 0 : -1;
+  const switchTo = async (c: Candidate, sameCut: boolean) => {
+    const url = c.detail?.episodes?.[targetIndex];
+    if (!url || busy) return;
+    if (c.detail) client.setQueryData(['detail', c.source.key, c.result.vodId, c.source.url], c.detail);
+    setBusy(true);
+    setProblem('');
+    try {
+      const changed = await onSwitch(buildWatchUrl({
+        sourceKey: c.source.key, vodId: c.result.vodId, index: targetIndex,
+        episodeUrl: url, title: c.result.name || currentTitle,
+        sourceUrl: c.source.url, detail: c.source.detail,
+      }), sameCut);
+      if (changed && sameCut) {
+        try {
+          const key = candidateKey(c);
+          localStorage.setItem(preferenceKey, key);
+          localStorage.setItem('libretv-preferred:' + JSON.stringify([c.source.key, c.result.vodId]), key);
+        } catch { toast('选源偏好保存失败', 'warning'); }
+      }
+    } catch (err) {
+      setProblem(err instanceof Error ? err.message : '换源失败');
+    } finally { setBusy(false); }
   };
 
   return (
@@ -282,6 +312,10 @@ export function SwitchSourceModal({
               {currentTitle}
             </h2>
             <p className="text-xs text-faint">
+              {preferred && <button className="underline mr-2" onClick={() => {
+                try { localStorage.removeItem(preferenceKey); setPreferred(null); }
+                catch { toast('选源偏好保存失败', 'warning'); }
+              }}>恢复自动选源</button>}
               {phase === 'searching'
                 ? '正在搜索各资源...'
                 : phase === 'testing'
@@ -339,9 +373,11 @@ export function SwitchSourceModal({
                         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50',
                         active ? 'border-accent bg-accent/10 text-accent' : 'border-line bg-chip text-muted hover:bg-hover'
                       )}
-                      onClick={() => setSelectedKey(key)}
+                      disabled={busy}
+                      onClick={() => { setSelectedKey(key); setProblem(''); }}
                     >
                       <span className="max-w-[8rem] truncate font-medium">{c.source.name}</span>
+                      {key === preferred && <span>上次手选</span>}
                       {isCurrent && <span className="text-[10px] opacity-80">当前</span>}
                       {qLabel && <span className="text-[10px] tabular-nums opacity-70">{qLabel}</span>}
                       {c.ok ? (
@@ -427,9 +463,24 @@ export function SwitchSourceModal({
                         <span className="text-xs text-accent">当前正在播放</span>
                       ) : (
                         <>
-                          <button type="button" className="btn-primary btn-sm" disabled={!c.episodes} onClick={() => switchTo(c)}>
-                            切换到此源
+                          <div className="w-full text-xs text-muted">
+                            {c.result.name} · {c.result.year || '年份未知'} · {c.result.typeName || '类型未知'}
+                            {(c.episodes ?? 0) > 1 && <label className="block mt-2">
+                              当前为第 {currentIndex + 1} 项，请核对新源顺序
+                              <select className="bg-chip p-1 ml-2 rounded" disabled={busy} value={targetIndex}
+                                onChange={e => setTarget({ key, index: Number(e.target.value) })}>
+                                <option value={-1}>选择对应集</option>
+                                {c.detail?.episodes?.map((_, i) => <option key={i} value={i}>第 {i + 1} 项</option>)}
+                              </select>
+                            </label>}
+                          </div>
+                          <button type="button" className="btn-primary btn-sm" disabled={busy || targetIndex < 0} onClick={() => void switchTo(c, true)}>
+                            {busy ? '正在准备…' : '确认同集同剪辑，接续播放'}
                           </button>
+                          <button type="button" className="btn-ghost btn-sm" disabled={busy || targetIndex < 0} onClick={() => void switchTo(c, false)}>
+                            独立播放
+                          </button>
+                          {problem && <p role="alert" className="text-xs text-danger">{problem}</p>}
                           {/* 测速失败但拿得到集数：允许点。详情接口偶发超时很常见，别把能播的源挡在外面 */}
                           {!c.ok && !!c.episodes && <span className="text-xs text-warning">测速未通过，仍可尝试</span>}
                         </>

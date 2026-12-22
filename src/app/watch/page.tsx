@@ -22,14 +22,9 @@ import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
 import { resolveSource, useAppStore } from '@/lib/store';
 import { qualityKey } from '@/lib/quality';
-import {
-  clearProgress,
-  progressKeyOf,
-  saveProgress,
-  updateHistoryProgress,
-  upsertHistory,
-  db,
-} from '@/lib/db';
+import { startViewing, viewingOrigin } from '@/lib/viewing';
+import { consecutiveEpisodes } from '@/lib/preview';
+import { decodePreview } from '@/components/player-preview';
 import { cn } from '@/lib/utils';
 
 /**
@@ -58,7 +53,18 @@ function WatchContent() {
   const indexParam = parseInt(searchParams.get('index') || '0', 10) || 0;
 
   const [reversed, setReversed] = useState(false);
-  const [switchOpen, setSwitchOpen] = useState(false);
+  const [panel, setPanel] = useState<'episodes' | 'source' | 'settings' | null>(null);
+  const [countdown, setCountdown] = useState<number | null>(null);
+  const [immediate, setImmediate] = useState(false);
+  const [feedback, setFeedback] = useState('');
+  const [returnTo, setReturnTo] = useState<{ href: string; position: number; sameCut: boolean }>();
+  const video = useRef<HTMLVideoElement | null>(null);
+  const pending = useRef<AbortController | null>(null);
+  const point = useRef<{ url: string; position?: number; paused: boolean } | null>(null);
+  useEffect(() => {
+    try { setImmediate(localStorage.getItem('libretv-autoplay') === 'immediate'); }
+    catch { setFeedback('未能读取连播偏好'); }
+  }, []);
 
   const source = resolveSource(store, sourceKey, {
     url: searchParams.get('sourceUrl') || undefined,
@@ -76,89 +82,167 @@ function WatchContent() {
   const episodes = useMemo(() => detailQuery.data?.episodes ?? [], [detailQuery.data]);
   const videoTitle = titleParam || detailQuery.data?.videoInfo?.title || '未知视频';
 
-  // 当前播放地址：优先取剧集列表中的当前集，其次直连 URL 参数
-  const currentUrl = useMemo(() => {
-    if (episodes.length > 0) {
-      const idx = Math.min(Math.max(indexParam, 0), episodes.length - 1);
-      return episodes[idx] || directUrl;
-    }
-    return directUrl;
-  }, [episodes, indexParam, directUrl]);
-
-  const currentIndex = useMemo(() => {
-    if (episodes.length > 0) return Math.min(Math.max(indexParam, 0), episodes.length - 1);
-    return indexParam;
-  }, [episodes, indexParam]);
-
-  const goEpisode = useCallback(
-    (index: number) => {
-      const sp = new URLSearchParams(searchParams.toString());
-      sp.set('index', String(index));
-      sp.set('url', episodes[index] || directUrl);
-      sp.delete('position');
-      router.replace(`/watch?${sp.toString()}`, { scroll: false });
-    },
-    [router, searchParams, episodes, directUrl]
-  );
-
-  // 进度恢复优先级：URL position 参数 > IndexedDB 记录
-  const getRestorePosition = useCallback(async () => {
-    const urlPos = parseInt(searchParams.get('position') || '0', 10) || 0;
-    if (urlPos > 0) return urlPos;
-    if (!vodId) return 0;
-    const entry = await db.progress.get(progressKeyOf(sourceKey, vodId, currentIndex));
-    return entry?.position ?? 0;
-  }, [searchParams, sourceKey, vodId, currentIndex]);
-
-  // 写入观看历史（进入页面即记录，进度后续增量更新）
+  const mode = searchParams.get('mode') || searchParams.get('intent');
+  const origin = searchParams.get('origin');
+  const initial = Number(searchParams.get('position'));
+  // An insertion can change every index. Resolve the original identity before mounting a decoder.
+  const identity = useMemo(() => ({ origin, episodes, sourceKey, vodId, title: videoTitle }),
+    [origin, episodes, sourceKey, vodId, videoTitle]);
+  const [resolved, setResolved] = useState<{ identity: typeof identity; index: number }>();
   useEffect(() => {
-    if (!verified || !sourceKey || !currentUrl) return;
-    const timer = setTimeout(() => {
-      upsertHistory({
-        sourceKey,
-        sourceUrl: source?.url,
-        vodId: vodId || currentUrl,
-        title: videoTitle,
-        pic: detailQuery.data?.videoInfo?.cover,
-        episodeIndex: currentIndex,
-        totalEpisodes: episodes.length,
-        playbackPosition: 0,
-        duration: 0,
-        timestamp: Date.now(),
-      }).catch(() => {});
-    }, 2000);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [verified, sourceKey, vodId, currentIndex, videoTitle, currentUrl]);
-
-  // 播放中与暂停时的进度落盘逻辑一致，共用同一回调
-  const handleProgress = useCallback(
-    (position: number, duration: number) => {
-      if (vodId) {
-        saveProgress(sourceKey, vodId, currentIndex, position, duration).catch(() => {});
-        updateHistoryProgress(sourceKey, vodId || currentUrl, position, duration).catch(() => {});
+    if (!origin || !verified || !episodes.length) return;
+    let live = true;
+    async function locate() {
+      const candidates = [indexParam, ...episodes.map((_, i) => i).filter(i => i !== indexParam)];
+      for (const i of candidates) {
+        if (!live || !episodes[i]) continue;
+        const digest = await viewingOrigin({
+          sourceKey, vodId, title: videoTitle, episodeIndex: i,
+          totalEpisodes: episodes.length, mediaUrl: episodes[i], episodeUrls: episodes,
+        });
+        if (digest === origin) return i;
       }
-    },
-    [sourceKey, vodId, currentIndex, currentUrl]
-  );
+      return -1;
+    }
+    void locate().catch(() => -1).then(index => { if (live) setResolved({ identity, index }); });
+    return () => { live = false; };
+  }, [identity, origin, verified, episodes, sourceKey, vodId, videoTitle, indexParam]);
 
-  // 自动连播的 800ms 延迟切集要在卸载时取消，避免离开页面后跳转
-  const autoNextTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (autoNextTimer.current) clearTimeout(autoNextTimer.current);
+  const currentIndex = origin ? resolved?.identity === identity ? resolved.index : -1 :
+    directUrl && episodes.includes(directUrl) ? episodes.indexOf(directUrl) : indexParam;
+  const currentUrl = origin ? episodes[currentIndex] || '' : directUrl || episodes[currentIndex] || '';
+  const viewing = useMemo(() => startViewing({
+    sourceKey, vodId, title: videoTitle, pic: detailQuery.data?.videoInfo.cover,
+    episodeIndex: currentIndex, totalEpisodes: episodes.length, mediaUrl: currentUrl, episodeUrls: episodes,
+  }, mode === 'trial' || mode === 'rewatch' ? mode : 'resume'),
+  [sourceKey, vodId, videoTitle, detailQuery.data, episodes, currentIndex, currentUrl, mode]);
+
+  const getRestorePosition = useCallback(async () => {
+    if (point.current?.url === currentUrl && point.current.position !== undefined) return point.current.position;
+    if (mode === 'rewatch') return 0;
+    if (Number.isFinite(initial) && initial > 0) return initial;
+    return viewing.restore().catch(() => {
+      setFeedback('读取观看记录失败，原有位置已保留');
+      return 0;
+    });
+  }, [currentUrl, initial, mode, viewing]);
+
+  const close = useCallback(() => {
+    pending.current?.abort();
+    pending.current = null;
+    setPanel(null);
+    setCountdown(null);
   }, []);
 
-  const handleEnded = useCallback(() => {
-    if (vodId) clearProgress(sourceKey, vodId, currentIndex).catch(() => {});
-    if (store.autoplayNext && currentIndex < episodes.length - 1) {
-      autoNextTimer.current = setTimeout(() => goEpisode(currentIndex + 1), 800);
+  const episodeLink = useCallback((index: number) => {
+    const sp = new URLSearchParams(searchParams.toString());
+    sp.set('index', String(index));
+    sp.set('url', episodes[index]);
+    sp.delete('position');
+    sp.delete('mode');
+    sp.delete('intent');
+    sp.delete('origin');
+    return '/watch?' + sp;
+  }, [searchParams, episodes]);
+
+  const goEpisode = useCallback((index: number) => {
+    if (!episodes[index]) return;
+    close();
+    point.current = null;
+    setReturnTo(undefined);
+    setFeedback('');
+    router.replace(episodeLink(index), { scroll: false });
+  }, [close, router, episodes, episodeLink]);
+
+  const prepare = useCallback(async (href: string, sameCut: boolean, auto = false, previous?: number) => {
+    const target = new URL(href, location.href).searchParams.get('url');
+    if (!target) return false;
+    if (!video.current) {
+      close();
+      router.replace(href, { scroll: false });
+      return true;
     }
-  }, [store.autoplayNext, currentIndex, episodes.length, goEpisode, sourceKey, vodId]);
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    const original = video.current;
+    try {
+      // Confirm a frame can be decoded before giving up the current player.
+      await decodePreview(target, sameCut ? original.currentTime : 0, controller.signal, store.adFilter);
+      if (controller.signal.aborted || original !== video.current || (auto && !original.ended)) return false;
+      point.current = { url: target, position: sameCut ? original.currentTime : previous,
+        paused: !auto && original.paused && !original.ended };
+      if (!auto && currentUrl) {
+        const back = new URLSearchParams(searchParams.toString());
+        back.set('url', currentUrl);
+        back.delete('position');
+        setReturnTo({ href: '/watch?' + back, position: original.currentTime, sameCut });
+      }
+      setPanel(null);
+      setFeedback('');
+      router.replace(href, { scroll: false });
+      return true;
+    } catch {
+      if (controller.signal.aborted && pending.current !== controller) return false;
+      if (!auto) throw new Error('新源未能解码，已保留原播放。可重试或选择其他来源。');
+      setFeedback('下集暂时无法播放，请手动选集或换源');
+      return false;
+    } finally {
+      clearTimeout(timeout);
+      if (pending.current === controller) pending.current = null;
+    }
+  }, [router, searchParams, currentUrl, store.adFilter, close]);
+
+  useEffect(() => () => {
+    pending.current?.abort();
+    pending.current = null;
+  }, [currentUrl]);
+
+  useEffect(() => {
+    if (!returnTo) return;
+    const timer = setTimeout(() => setReturnTo(undefined), 15000);
+    return () => clearTimeout(timer);
+  }, [returnTo]);
+
+  const handleEnded = () => {
+    if (!store.autoplayNext || panel || !episodes[currentIndex + 1]) return;
+    const labels = detailQuery.data?.episodeInfo;
+    if (!consecutiveEpisodes(currentUrl, episodes[currentIndex + 1], labels ?
+      [labels[currentIndex]?.label ?? '', labels[currentIndex + 1]?.label ?? ''] : undefined)) {
+      setFeedback('无法确认下一集顺序，请手动选集');
+      return;
+    }
+    setCountdown(immediate ? 0 : 5);
+  };
+
+  useEffect(() => {
+    if (countdown === null || !store.autoplayNext) return;
+    const timer = setTimeout(() => {
+      if (countdown === 0 && video.current?.ended) void prepare(episodeLink(currentIndex + 1), false, true);
+      setCountdown(countdown > 0 && video.current?.ended ? countdown - 1 : null);
+    }, countdown === 0 ? 0 : 1000);
+    return () => clearTimeout(timer);
+  }, [countdown, prepare, episodeLink, currentIndex, store.autoplayNext]);
+
+  useEffect(() => {
+    if (!panel && countdown === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.isComposing && e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        close();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [panel, countdown, close]);
 
   // Alt+←/→ 集数切换快捷键
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (!e.altKey) return;
+      if (currentIndex < 0 || !e.altKey || e.isComposing || e.defaultPrevented || panel ||
+        (e.target as HTMLElement).closest('input,textarea,select,button,[contenteditable],[role=dialog]')) return;
       if (e.key === 'ArrowLeft' && currentIndex > 0) {
         e.preventDefault();
         goEpisode(currentIndex - 1);
@@ -169,7 +253,7 @@ function WatchContent() {
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
-  }, [currentIndex, episodes.length, goEpisode]);
+  }, [currentIndex, episodes.length, goEpisode, panel]);
 
   const orderedEpisodes = reversed ? [...episodes].map((_, i) => episodes.length - 1 - i) : episodes.map((_, i) => i);
 
@@ -195,6 +279,46 @@ function WatchContent() {
     );
   }
 
+  function download() {
+    if (!currentUrl) return;
+    const name = (index: number) => episodes.length > 1 ? videoTitle + ' 第' + (index + 1) + '集' : videoTitle;
+    enqueueDownload({
+      url: currentUrl, title: name(currentIndex), format: 'MP4', current: currentIndex,
+      sourceKey, vodId, workTitle: videoTitle, pic: detailQuery.data?.videoInfo.cover,
+      episodes: episodes.map((url, index) => ({ url, title: name(index) })),
+    });
+  }
+  const open = (next: NonNullable<typeof panel>) => {
+    close();
+    setFeedback('');
+    setPanel(next);
+  };
+  const overlays = <>
+    {panel === 'source' && (
+      <SwitchSourceModal currentTitle={videoTitle} currentSourceKey={sourceKey} currentVodId={vodId}
+        currentIndex={currentIndex} onClose={close} onSwitch={prepare} />
+    )}
+    {panel === 'episodes' && (
+      <div className="absolute inset-0 z-50 flex items-end justify-end p-3 pb-16" onClick={close}>
+        <section role="dialog" aria-label="选集" className="w-80 max-w-full max-h-full overflow-auto rounded-xl bg-black/85 p-4 text-white" onClick={e => e.stopPropagation()}>
+          <div className="flex justify-between mb-3">选集<button onClick={close}>关闭</button></div>
+          <div className="grid grid-cols-5 gap-2">
+            {orderedEpisodes.map(i => <EpisodeButton key={i} index={i} active={i === currentIndex} onClick={() => goEpisode(i)} />)}
+          </div>
+        </section>
+      </div>
+    )}
+    {countdown !== null && <div className="absolute bottom-16 right-3 z-40 rounded-xl bg-black/80 p-3 text-sm text-white">
+      {countdown ? countdown + ' 秒后播放下一集' : '正在准备下一集'}
+      <button className="ml-4 underline" onClick={close}>取消</button>
+    </div>}
+    {(returnTo || feedback) && !panel && <div className="absolute right-3 top-3 z-40 bg-black/75 text-white text-sm p-2 rounded-lg">
+      {feedback}
+      {returnTo && <button onClick={() => void prepare(returnTo.href, returnTo.sameCut, false, returnTo.position).catch(e => setFeedback(e.message))}>切回原源</button>}
+      <button className="ml-4" onClick={() => { setFeedback(''); setReturnTo(undefined); }}>关闭</button>
+    </div>}
+  </>;
+
   return (
     <div className="min-h-screen flex flex-col">
       <header className="sticky top-0 z-40 bg-surface/90 backdrop-blur border-b border-line">
@@ -205,27 +329,17 @@ function WatchContent() {
             <h1 className="text-sm font-medium text-content truncate">{videoTitle}</h1>
             <p className="text-xs text-faint">
               {source.name}
-              {episodes.length > 0 && ` · 第 ${currentIndex + 1}/${episodes.length} 集`}
+              {episodes.length > 0 && currentIndex >= 0 && ` · 第 ${currentIndex + 1}/${episodes.length} 集`}
             </p>
           </div>
           <div className="ml-auto flex items-center gap-2">
             <button
               className="btn-ghost btn-sm"
-              onClick={() => {
-                if (!currentUrl) return;
-                enqueueDownload({
-                  url: currentUrl,
-                  // 多集才带集数后缀；单集影片（含电影）文件名就是纯标题
-                  title: `${videoTitle}${episodes.length > 1 ? ` 第${currentIndex + 1}集` : ''}`,
-                  format: 'MP4',
-                });
-                // 「已加入下载队列」由 DownloadManager 在真正入队后提示：
-                // 这里先提示的话，用户随后取消保存位置会出现「已加入→已取消」的矛盾
-              }}
+              onClick={download}
             >
               下载本集
             </button>
-            <button className="btn-ghost btn-sm" onClick={() => setSwitchOpen(true)}>
+            <button className="btn-ghost btn-sm" onClick={() => open('source')}>
               切换资源
             </button>
           </div>
@@ -233,7 +347,7 @@ function WatchContent() {
       </header>
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-4">
-        <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4">
+        <div className={cn('grid grid-cols-1 gap-4', episodes.length !== 1 && 'lg:grid-cols-[1fr_300px]')}>
           <div>
             <div className="aspect-video bg-black rounded-lg overflow-hidden">
               {currentUrl ? (
@@ -241,18 +355,32 @@ function WatchContent() {
                   url={currentUrl}
                   title={videoTitle}
                   adFilter={store.adFilter}
-                  autoplayNext={store.autoplayNext}
+                  viewing={viewing}
+                  pausedOnLoad={point.current?.url === currentUrl && point.current.paused}
+                  overlay={overlays}
+                  onMedia={el => { video.current = el; }}
+                  onOpenEpisodes={() => open('episodes')}
+                  onOpenSettings={() => open('settings')}
+                  showSettings={panel === 'settings'}
+                  onCloseSettings={close}
+                  onDownload={() => { close(); download(); }}
+                  hasEpisodes={episodes.length > 1}
+                  onRequestSwitchSource={() => open('source')}
+                  autoMode={!store.autoplayNext ? 'manual' : immediate ? 'immediate' : 'progressive'}
+                  onMode={value => {
+                    try {
+                      if (value !== 'manual') {
+                        localStorage.setItem('libretv-autoplay', value);
+                        setImmediate(value === 'immediate');
+                      }
+                      store.updateSettings({ autoplayNext: value !== 'manual' });
+                    } catch { setFeedback('偏好保存失败'); close(); }
+                  }}
                   episodeKey={`${sourceKey}:${vodId}:${currentIndex}`}
                   nextUrl={currentIndex + 1 < episodes.length ? episodes[currentIndex + 1] : undefined}
                   nextEpisodeKey={currentIndex + 1 < episodes.length ? `${sourceKey}:${vodId}:${currentIndex + 1}` : undefined}
                   getRestorePosition={getRestorePosition}
-                  onTimeUpdate={handleProgress}
-                  onPause={handleProgress}
                   onEnded={handleEnded}
-                  hasPrevEpisode={currentIndex > 0}
-                  hasNextEpisode={episodes.length > 0 && currentIndex < episodes.length - 1}
-                  onPrevEpisode={() => goEpisode(currentIndex - 1)}
-                  onNextEpisode={() => goEpisode(currentIndex + 1)}
                   onQuality={(height) => {
                     // 播放实测是最权威的画质来源，回写后搜索列表里该「源 + 影片」直接显示
                     if (!sourceKey || !vodId) return;
@@ -263,11 +391,11 @@ function WatchContent() {
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center">
-                  {detailQuery.isLoading ? (
+                  {detailQuery.isLoading || (origin && episodes.length > 0 && resolved?.identity !== identity) ? (
                     <Spinner size="lg" />
                   ) : (
                     <p className="text-faint text-sm">
-                      {detailQuery.isError ? '视频加载失败，请尝试其他资源' : '无可用播放地址'}
+                      {detailQuery.isError ? '视频加载失败，请尝试其他资源' : origin ? '无法核对原分集，位置已保留。请手动选集独立播放。' : '无可用播放地址'}
                     </p>
                   )}
                 </div>
@@ -285,7 +413,7 @@ function WatchContent() {
               </button>
               <button
                 className="btn-ghost btn-sm"
-                disabled={episodes.length === 0 || currentIndex >= episodes.length - 1}
+                disabled={currentIndex < 0 || episodes.length === 0 || currentIndex >= episodes.length - 1}
                 onClick={() => goEpisode(currentIndex + 1)}
               >
                 下一集
@@ -303,7 +431,7 @@ function WatchContent() {
           </div>
 
           {/* 剧集侧栏 */}
-          <aside className="bg-surface-raised rounded-lg p-3 h-fit">
+          {episodes.length !== 1 && <aside className="bg-surface-raised rounded-lg p-3 h-fit">
             <div className="flex items-center justify-between gap-2 mb-2.5">
               <h2 className="text-sm font-semibold text-content">
                 剧集列表{episodes.length > 0 && `（${episodes.length}）`}
@@ -345,19 +473,11 @@ function WatchContent() {
             <p className="hidden md:block text-[10px] text-faint mt-3 leading-relaxed">
               快捷键：空格 播放/暂停 · ←/→ 快退/快进 5s · ↑/↓ 音量 · F 全屏 · Alt+←/→ 切换集数
             </p>
-          </aside>
+          </aside>}
         </div>
       </main>
 
-      {switchOpen && (
-        <SwitchSourceModal
-          currentTitle={videoTitle}
-          currentSourceKey={sourceKey}
-          currentVodId={vodId}
-          currentIndex={currentIndex}
-          onClose={() => setSwitchOpen(false)}
-        />
-      )}
+      {!currentUrl && overlays}
     </div>
   );
 }

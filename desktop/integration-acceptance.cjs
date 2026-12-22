@@ -142,10 +142,10 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, text);
     field.dispatchEvent(new Event('input', { bubbles: true }));
   };
-  const readDatabase = async (table) => {
-    if (!(await indexedDB.databases()).some((info) => info.name === 'libretv')) return [];
+  const readDatabase = async (table, name = 'libretv') => {
+    if (!(await indexedDB.databases()).some((info) => info.name === name)) return [];
     return new Promise((resolve, reject) => {
-      const open = indexedDB.open('libretv');
+      const open = indexedDB.open(name);
       open.onerror = () => reject(new Error('应用数据库无法读取'));
       open.onsuccess = () => {
         const db = open.result;
@@ -163,9 +163,14 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
   const getDownload = async () => (await readDatabase('downloads')).find((item) => item.title === title);
   const getRecords = async () => {
     const download = await getDownload();
+    const facts = (await readDatabase('facts', 'libretv-viewing')).filter(item =>
+      item.title === title && item.vodId === vodId && item.episodeIndex === 0);
+    const progress = facts.find(item => item.playbackPosition > 0 && item.duration >= item.playbackPosition &&
+      item.intervals.some(([start, end]) => end > start));
     return {
-      history: (await readDatabase('history')).some((item) => item.title === title && item.vodId === vodId),
-      progress: (await readDatabase('progress')).some((item) => String(item.key).endsWith('_' + vodId + '_0') && item.position > 0),
+      history: facts.length > 0,
+      progress: Boolean(progress),
+      factId: progress?.id, position: progress?.playbackPosition,
       download: download?.status === 'completed' ? download.id : undefined,
     };
   };
@@ -192,7 +197,7 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
     } else await run('business-persistence', async () => {
       const observed = await eventually(async () => {
         const rows = await getRecords();
-        return (!previous.history || rows.history) && (!previous.progress || rows.progress) &&
+        return (!previous.history || rows.history) && (!previous.progress || rows.progress && rows.factId === previous.factId && rows.position === previous.position) &&
           (!previous.download || rows.download === previous.download) && rows;
       });
       if (previous.download) {
@@ -207,6 +212,31 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       return { history: observed.history, progress: observed.progress, download: Boolean(observed.download) };
     }, previous.history && previous.progress && previous.downloadSha256 && previous.sources ? 'PASS' : 'PARTIAL',
     '复查上一轮实际写入的观看、进度、源设置和下载状态');
+    if (previous.download) {
+      await run('local-playback', async () => {
+        window.dispatchEvent(new CustomEvent('libretv:show-download-manager'));
+        (await eventually(() => button('本地播放'))).click();
+        const video = await eventually(() => document.querySelector('video[src^="/api/local-download/"]'));
+        await eventually(() => {
+          if (video.error) throw new Error('本地视频错误 ' + video.error.code);
+          return video.readyState >= 2 && video.duration > 0;
+        }, 12000);
+        video.muted = true;
+        await video.play();
+        const start = video.currentTime;
+        await eventually(() => video.currentTime > start + 0.1);
+        video.pause();
+        const target = video.duration * 0.5;
+        video.currentTime = target;
+        await eventually(() => !video.seeking && Math.abs(video.currentTime - target) < 0.15);
+        const frames = video.getVideoPlaybackQuality().totalVideoFrames;
+        if (!video.videoWidth || !frames || !video.currentSrc.startsWith(origin + '/api/local-download/')) {
+          throw new Error('没有本地视频帧');
+        }
+        button('返回下载').click();
+        return { frames, target };
+      }, 'PARTIAL', '重启后下载页本地解码、计时和定位。需要另行验证系统断网。');
+    }
     if (previous.presets) {
       await run('preset-restart', async () => {
         const result = await presetState();
@@ -273,8 +303,8 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
   try {
     const imported = await run('source-import', async () => {
       (await eventually(() => button('设置') || button('打开设置'))).click();
-      const section = await eventually(() => button('数据源订阅') || button('源管理'));
-      if (section === button('源管理')) {
+      const section = await eventually(() => button('数据源订阅') || button('片源与直播'));
+      if (section === button('片源与直播')) {
         section.click();
         (await eventually(() => button('数据源订阅'))).click();
       } else section.click();
@@ -332,6 +362,7 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       await sleep(150);
       if (field.form) field.form.requestSubmit();
       else field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      (await searchWait('等待原始搜索入口', () => button('搜片源'))).click();
       const card = await searchWait('等待搜索结果卡片', () => {
         const area = document.querySelector('section[aria-label="搜索结果"]');
         return area && Array.from(area.querySelectorAll('button, [role="button"]')).find((item) =>
@@ -341,7 +372,7 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       const modal = await searchWait('等待详情对话框', () => Array.from(document.querySelectorAll('[role="dialog"]')).find((item) =>
         item.getAttribute('aria-label')?.includes(title)));
       const episode = await searchWait('等待合成剧集', () => Array.from(modal.querySelectorAll('button')).find((item) =>
-        /^(?:1|第\s*1\s*集|合成第一集)$/.test(item.textContent.trim())));
+        /^(?:立即播放|1|第\s*1\s*集|合成第一集)$/.test(item.textContent.trim())));
       if (hits.search === 0 || hits.detail === 0) throw new Error('缺少搜索或详情请求观察');
       episode.click();
       await searchWait('等待进入播放页', () => location.pathname === '/watch');
@@ -385,6 +416,7 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
           checkVideo();
           return video.currentTime > 0.15 && video.videoWidth > 0;
         });
+        await waitStage('MEDIA_FACT_TIMEOUT', async () => (await getRecords()).progress);
         const duration = video.duration;
         const seekTime = duration / 2;
         video.currentTime = seekTime;
@@ -418,6 +450,7 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
         const trigger = await waitStage('DOWNLOAD_BUTTON_TIMEOUT', () => button('下载本集'));
         beforeDownload = mediaRequests('fetch');
         trigger.click();
+        (await waitStage('DOWNLOAD_CONFIRM_TIMEOUT', () => button('开始下载'))).click();
         await waitStage('DOWNLOAD_QUEUE_TIMEOUT', readTask);
         const completed = await waitStage('DOWNLOAD_COMPLETE_TIMEOUT', async () => {
           const entry = await readTask();
@@ -688,7 +721,7 @@ async function observeBusiness(window, log, { profile, phase, origin, fixture })
     log('integration-check', { name: 'indexeddb', status: 'FAIL', code: 'INDEXEDDB_PROBE_EXECUTION' });
   }
   const names = phase === 'initial' ? ['preset-initial', 'source-import', 'vod-search', 'media-playback', 'native-download', 'downloaded-file-chromium']
-    : ['business-persistence', 'preset-restart'];
+    : ['business-persistence', 'preset-restart', 'local-playback'];
   let args;
   let observed;
   try {

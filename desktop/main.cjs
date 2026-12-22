@@ -5,6 +5,7 @@ const { appendFileSync, mkdirSync, existsSync, readFileSync } = require('node:fs
 const path = require('node:path');
 const { verifyRuntime } = require('./runtime.cjs');
 const { HOST, PORT, ORIGIN, createDesktopServer } = require('./desktop-server.cjs');
+const { readPlacement, rememberPlacement } = require('./window-state.cjs');
 const { registerDesktopDownloads } = require('./native-downloads.cjs');
 const { waitForSmokeClose } = require('./smoke-control.cjs');
 const { observeRenderer } = require('./renderer-acceptance.cjs');
@@ -189,11 +190,11 @@ async function start() {
   }
   if (shuttingDown) return;
   log('desktop-auth-ready');
+  const placement = readPlacement(profile, screen);
   window = new BrowserWindow({
     title: 'LibreTV Desktop',
     icon: path.join(runtime, 'public', 'favicon.ico'),
-    width: 1280,
-    height: 840,
+    ...placement.bounds,
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'download-preload.cjs'),
@@ -206,6 +207,19 @@ async function start() {
     ipcMain, dialog: integration === 'initial' ? createIntegrationSaveDialog(profile) : dialog,
     getWindow: () => window, origin: ORIGIN, profilePath: profile,
   });
+  desktop.bindMedia(closeDownloads.serveMedia);
+  window.on('close', (event) => {
+    const count = closeDownloads.pendingCount();
+    if (shuttingDown || !count) return;
+    const choice = dialog.showMessageBoxSync(window, {
+      type: 'question', title: '下载尚未完成',
+      message: '有 ' + count + ' 项下载正在排队、传输或保存',
+      detail: '退出后需重新选择保存位置。未完成的传输需从头下载，保存中的文件将在下次启动时核对。',
+      buttons: ['留在应用继续下载', '保存任务并退出'], defaultId: 0, cancelId: 0,
+    });
+    if (choice !== 1) event.preventDefault();
+  });
+  rememberPlacement(window, profile, screen, placement, log);
   window.on('closed', () => { window = undefined; });
   await desktop.load(window, '/');
   log('renderer-loaded', { route: '/' });

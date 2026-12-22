@@ -10,5 +10,7 @@ contextBridge.exposeInMainWorld('libretvDownloads', {
   },
   finish: (leaseId) => ipcRenderer.invoke('libretv:download:finish', leaseId),
   abort: (leaseId) => ipcRenderer.invoke('libretv:download:abort', leaseId),
+  play: (taskId, relocate) => ipcRenderer.invoke('libretv:download:play', taskId, relocate),
+  release: (id) => ipcRenderer.invoke('libretv:download:release', id),
   reconcile: () => ipcRenderer.invoke('libretv:download:reconcile'),
 });

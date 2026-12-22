@@ -1,0 +1,59 @@
+import type { DoubanItem } from './types';
+
+export const platforms = ['豆瓣','IMDb','TMDB','Bangumi'] as const;
+export type Platform = typeof platforms[number];
+// null is a confirmed absence, undefined means we do not know.
+export type Scores = Partial<Record<Platform, number | null>>;
+export type Filter = { platform: Platform; min: number; rule: 'default' | 'strict' | 'any' };
+export type Work = DoubanItem & { key: string; provider: Platform; scores: Scores; rank?: number };
+export const charts = [
+  { label: '近期口碑', name: '豆瓣电影周榜', type: 'weekly', tag: 'douban_movie_weekly' },
+  { label: '实时热门', name: '豆瓣热门电影', type: 'movie', tag: '热门' },
+  { label: '经典高分', name: '豆瓣高分电影', type: 'movie', tag: '豆瓣高分' },
+  { label: '新片速递', name: '豆瓣最新电影', type: 'movie', tag: '最新' },
+  { label: '分类排名', name: '豆瓣热门剧集', type: 'tv', tag: '热门' },
+  { label: '专题榜单', name: 'Bangumi 新番放送合集', type: 'calendar', tag: '动画' },
+  { label: '地区榜单', name: '豆瓣国产剧周榜', type: 'weekly', tag: 'douban_tv_chinese' },
+] as const;
+export type Feed = { type: 'weekly' | 'calendar' | 'movie' | 'tv'; tag: string };
+export const channels: Record<string, Feed> = {
+  电影: charts[1], 电视剧: charts[4], 动漫: charts[5],
+  综艺: { type: 'tv', tag: '综艺' }, 纪录片: { type: 'tv', tag: '纪录片' },
+};
+
+export function asWork(item: DoubanItem, feed: Feed): Work {
+  const provider = feed.type === 'calendar' ? 'Bangumi' : '豆瓣';
+  const score = Number(item.rating);
+  return { ...item, key: provider + '/' + item.id, provider, scores: {
+    [provider]: score > 0 && score <= 10 ? score : item.rating === undefined ? null : undefined,
+  } };
+}
+
+export function selectScore(scores: Scores, platform: Platform, order: readonly Platform[] = platforms) {
+  for (const p of [platform, ...order]) {
+    const value = scores[p];
+    if (typeof value === 'number' && Number.isFinite(value)) return { platform: p, value };
+  }
+}
+
+export function matchRating(scores: Scores, filter: Filter, order: readonly Platform[] = platforms) {
+  const { platform, min, rule } = filter;
+  if (!min) return { status: 'included', score: selectScore(scores, platform, order) };
+  const candidates = rule === 'any' ? order :
+    rule === 'default' && scores[platform] === null ? order : [platform];
+  for (const p of candidates) {
+    const value = scores[p];
+    if (typeof value === 'number' && value >= min) return { status: 'included', score: { platform: p, value } };
+    if (rule === 'default' && typeof value === 'number') break;
+  }
+  const unknown = candidates.some(p => scores[p] === undefined);
+  return { status: unknown ? 'pending' : 'excluded' };
+}
+
+export function compareScores(a: Scores, b: Scores, platform: Platform, asc: boolean, order: readonly Platform[] = platforms) {
+  const x = selectScore(a, platform, order);
+  const y = selectScore(b, platform, order);
+  if (!x || !y) return Number(!x) - Number(!y);
+  return Number(x.platform !== platform) - Number(y.platform !== platform) ||
+    (x.value - y.value) * (asc ? 1 : -1);
+}

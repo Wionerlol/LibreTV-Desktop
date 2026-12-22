@@ -560,3 +560,24 @@ test('aborting a streaming JSON POST cancels the upload and leaves Next untouche
   await cancelled;
   assert.equal(f.events.length, 2);
 });
+
+test('local playback stays inside an authenticated video request, with no fallback to Next', async t => {
+  const h = await fixture(t);
+  if (!h) return;
+  const route = '/api/local-download/sample';
+  const video = { headers: { 'sec-fetch-dest': 'video' } };
+  let reads = 0;
+  h.bridge.bindMedia(id => {
+    assert.equal(id, 'sample');
+    reads++;
+    return new Response('media');
+  });
+  assert.equal((await h.invoke(request(route))).status, 403);
+  assert.equal((await h.invoke(request(route, video, 'https://example.org'))).status, 403);
+  assert.equal((await h.invoke(request(route + '?file=x', video))).status, 403);
+  assert.equal(await (await h.invoke(request(route, video))).text(), 'media');
+  await h.invoke(request('/api/auth', { method: 'DELETE' }));
+  assert.equal((await h.invoke(request(route, video))).status, 401);
+  assert.equal(reads, 1);
+  assert.ok(!h.events.some(row => row.addressed.startsWith(route)));
+});
