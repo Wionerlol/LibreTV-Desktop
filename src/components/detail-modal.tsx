@@ -15,7 +15,8 @@ import { copyToClipboard } from '@/lib/clipboard';
 import { EmptyState, ErrorState, LoadingState } from './states';
 import { useFocusTrap } from './use-focus-trap';
 import { enqueueDownload } from './download-manager';
-import { listViewings, viewingDb, viewingOrigin, type Viewing } from '@/lib/viewing';
+import { inspectEpisodes, playbackConflict } from './season-link';
+import { listViewings, viewingDb, mediaProof, type Viewing } from '@/lib/viewing';
 import { markReleased } from '@/lib/released';
 import { releasedSeries } from './released-series';
 import { canonicalKey, seasonKey, rowKey, sourceId } from '@/lib/library';
@@ -221,7 +222,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
   const store = useAppStore();
   const { toast } = useToast();
   const { library, save } = useLibrary();
-  const [data, setData] = useState<{ origins: string[]; rows: Viewing[]; bindings: Viewing['binding'][] }>();
+  const [data, setData] = useState<{ origins: string[]; trial: boolean[]; rows: Viewing[]; bindings: Viewing['binding'][] }>();
   const [failed, setFailed] = useState(false);
   const [list, setList] = useState(false);
   const [spoilers, setSpoilers] = useState('strict');
@@ -242,15 +243,13 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
     } catch { /* Default to strict on unavailable storage. */ }
     async function read() {
       const rows = await listViewings();
-      const origins: string[] = [];
-      for (let index = 0; index < episodes.length && active; index++) {
-        origins.push(await viewingOrigin({ sourceKey, vodId, title, episodeIndex: index,
-          totalEpisodes: episodes.length, mediaUrl: episodes[index], episodeUrls: episodes }));
-      }
+      const items=await inspectEpisodes(sourceKey,vodId,detail,rows,title);
+      const origins=items.map(item=>item.origin);
+      const trial=items.map((item,i)=>item.reused || playbackConflict(library,sourceKey,vodId,detail,i,item.prior));
       if (!active) return;
       const bindings = (await viewingDb.rules.bulkGet(origins)).map(rule => rule?.revisions.at(-1)?.target);
       if (active) {
-        const local = new Set(origins);
+        const local = new Set(origins.filter((_,i)=>!trial[i]));
         const counterparts = new Map<string, string>();
         for (const row of rows) if (local.has(row.origin)) counterparts.set(row.timeline, row.origin);
         // Only explicitly aligned timelines share positions. Keep the selected
@@ -260,12 +259,12 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
           const origin = counterparts.get(row.timeline);
           return origin && row.main ? [{...row, origin}] : [];
         });
-        setData({ origins, rows: relevant, bindings });
+        setData({ origins, trial, rows: relevant, bindings:bindings.map((value,i)=>trial[i]?undefined:value) });
       }
     }
     void read().catch(() => { if (active) setFailed(true); });
     return () => { active = false; };
-  }, [episodes, sourceKey, title, vodId]);
+  }, [sourceKey, title, vodId, detail, library]);
 
   const last = data?.rows.find(row => row.main);
   const bindingAt = (i: number) => data?.bindings[i];
@@ -284,7 +283,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
     return row ? rowKey(library,row) : seasonKey(library,sourceId(item));
   };
   function watched(index: number) {
-    if (!data) return false;
+    if (!data || data.trial[index]) return false;
     const origin = data.origins[index];
     return library.entries[keyAt(index)]?.episodeMarks?.[origin] ?? data.rows.some(row => row.origin === origin && row.watched);
   }
@@ -304,13 +303,13 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
   function play(index: number, rewatch = false) {
     void addSearchHistory(title).catch(() => {});
     const href = buildWatchUrl({ sourceKey, vodId, index, title, sourceUrl: item.sourceUrl });
-    router.push(href + (data ? '&origin=' + data.origins[index] : '') + (rewatch ? '&mode=rewatch' : ''));
+    router.push(href + (data ? '&origin=' + data.origins[index] : '') + (!data || data.trial[index] ? '&mode=trial' : rewatch ? '&mode=rewatch' : ''));
   }
 
   function download() {
     close();
     enqueueDownload({
-      sourceKey, vodId, title, workTitle: title, pic, current, url: episodes[current],
+      sourceKey, vodId, title, proof:mediaProof(detail.videoInfo), workTitle: title, pic, current, url: episodes[current],
       episodes: episodes.map((url, i) => ({ url, binding: bindingAt(i), episodeLabel: episodeInfo?.[i]?.label, title: series ? title + ' ' + labelAt(i) : title })),
     });
   }
@@ -337,6 +336,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
   }
   async function mark(value: boolean) {
     if (!data || checking) return;
+    if (range.some(i=>data.trial[i])) { toast('选中范围含待确认的集数，请先核对来源', 'error'); return; }
     let batches=[{key:keyAt(target),title,origins:range.map(index=>data.origins[index])}];
     if(scope==='linked' || scope==='previous'){
       const control=dialog.current;
@@ -364,7 +364,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
       {series && labelAt(current) + ' · '}{formatTime(last.playbackPosition)} · 剩余 {formatTime(Math.max(0, last.duration - last.playbackPosition))}
     </p>}
     <div className="flex flex-wrap items-center gap-2 my-3">
-      <button className="btn-primary" disabled={!data && !failed} onClick={() => play(current)}>{last ? '继续播放' : current!==first && first>=0 ? '播放'+labelAt(current) : '立即播放'}</button>
+      <button className="btn-primary" disabled={!data && !failed} onClick={() => play(current)}>{data?.trial[current] || failed ? '独立试播' : last ? '继续播放' : current!==first && first>=0 ? '播放'+labelAt(current) : '立即播放'}</button>
       {last && <button className="btn-ghost btn-sm" onClick={() => play(current, true)}>重新观看</button>}
       <button className="btn-ghost btn-sm" disabled={!data && !failed} onClick={download}>下载</button>
       <button className="btn-ghost btn-sm" onClick={copyLinks}>复制链接</button>
@@ -387,7 +387,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
             setList(!list);
           } catch { toast('选集偏好保存失败', 'error'); }
         }}>{list ? '数字网格' : '图文列表'}</button>
-        <button className="btn-ghost btn-sm" disabled={!data} onClick={() => manage(current)}>管理已看</button>
+        <button className="btn-ghost btn-sm" disabled={!data || data.trial[current]} onClick={() => manage(current)}>管理已看</button>
       </div>
       <div className={cn('grid gap-2 max-h-[40vh] overflow-y-auto scrollbar-thin pr-1',
         !list && 'grid-cols-3 sm:grid-cols-5 md:grid-cols-7')}>
@@ -399,12 +399,12 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
           const label = info?.label || '';
           const number = labelAt(i);
           return <div key={i} className={cn(list && 'flex items-center gap-3 p-2 rounded-lg bg-chip')}
-            onContextMenu={e => { if (data) { e.preventDefault(); manage(i); } }}>
+            onContextMenu={e => { if (data && !data.trial[i]) { e.preventDefault(); manage(i); } }}>
             {list && info?.image && <SmartImage url={info.image} mode={store.imageProxyMode}
               customProxy={store.customImageProxy} alt="" className={cn('w-20 aspect-video object-cover', !reveal && spoilers === 'strict' && 'blur-md')} />}
             <button className={cn('btn btn-sm !px-1', !list && 'w-full', i === current && last ? 'episode-active' : 'btn-ghost')}
               onClick={() => play(i)}>
-              {number} {seen ? '✓' : row ? '在看' : ''}
+              {number} {data?.trial[i] ? '独立试播' : seen ? '✓' : row ? '在看' : ''}
             </button>
             {list && <div className="text-xs text-muted flex-1 min-w-0">
               <p className="break-words">{reveal || spoilers === 'light' ? label || '暂无分集标题' : '已隐藏剧情'}</p>

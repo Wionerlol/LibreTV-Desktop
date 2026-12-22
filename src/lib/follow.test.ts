@@ -1,4 +1,6 @@
 import { expect, it } from 'vitest';
+import { emptyLibrary, sourceId, type Entry } from './library';
+import { releasedSeason } from './released';
 import { observeRelease, followChange, hasUpdate, numberedSeries, updateOrigins } from './follow';
 import { viewingOrigin, type Viewing } from './viewing';
 
@@ -67,4 +69,56 @@ it('checks an unplayed confirmed season without fake history or repeating a dism
   expect(observeRelease(ignored,['one','two','three'],30)).toBe(ignored);
   expect(observeRelease(ignored,['one','two','three','four'],40).updateOrigins).toEqual(['four']);
   expect(observeRelease({...ignored,follow:false},['one','two','three','four'],50).latest).toBe(3);
+});
+
+it('uses only verified regular episode identities after reloading or dismissing a batch with SPs',async()=>{
+  const title='晴空 第3季';
+  const detail=(labels:string[])=>({
+    episodes:labels.map(label=>'https://example.invalid/'+label+'.mp4'),
+    episodeInfo:labels.map(label=>({label})),videoInfo:{sourceKey:'a',sourceName:'A',title},
+  });
+  const one='S03E01',two='S03E02',three='S03E03',four='S03E04';
+  const initial=detail([one,two,'SP1']);
+  const saved={...row,title,totalEpisodes:3,episodeLabel:two,
+    origin:await viewingOrigin({...row,title,totalEpisodes:3,episodeUrls:initial.episodes,mediaUrl:initial.episodes[1]})};
+  const hash=(label:string)=>viewingOrigin({...saved,episodeIndex:0,episodeUrls:detail([label]).episodes,
+    mediaUrl:detail([label]).episodes[0],totalEpisodes:1});
+  const check=async(current:Entry,labels:string[])=>{
+    const latest=detail(labels);
+    const {origins}=await releasedSeason(emptyLibrary,sourceId(saved),latest,async()=>[],undefined,[saved]);
+    const result=await numberedSeries(saved,latest,origins);
+    expect(result?.count).toBe(labels.filter(label=>/^S03E/.test(label)).length);
+    const next=followChange(current,saved,result!,42);
+    const ids=await updateOrigins(saved,current,latest.episodes,result?.reversed,origins);
+    return JSON.parse(JSON.stringify(ids ? {...next,updateOrigins:ids} : next));
+  };
+  expect(await numberedSeries({...saved,totalEpisodes:8},initial)).toBeUndefined();
+  expect(await numberedSeries({...saved,regularCount:3},initial)).toBeUndefined();
+  expect((await numberedSeries({...saved,regularCount:2},detail([one,two])))?.count).toBe(2);
+  const firstPoll={...entry,title,follow:true};
+  const known={...saved,regularCount:2};
+  const newDetail=detail([one,two,'SP1',three]);
+  const newSeries=await numberedSeries(known,newDetail);
+  const newRelease=await releasedSeason(emptyLibrary,sourceId(known),newDetail,async()=>[],undefined,[known]);
+  expect(followChange(firstPoll,known,newSeries!,10).latest).toBe(3);
+  expect(await updateOrigins(known,firstPoll,newDetail.episodes,false,newRelease.origins)).toEqual([await hash(three)]);
+  const baseline=await check({...entry,title,follow:true},[one,two,'SP1']);
+  expect(baseline.observed).toBe(2);
+  expect(hasUpdate(baseline)).toBe(false);
+  const next=await check(baseline,['SP1',one,two,three]);
+  expect(next).toMatchObject({latest:3,updateOrigins:[await hash(three)]});
+  const ignored={...next,ignored:3};
+  expect(await check(ignored,[one,two,'SP1',three,'S00E01'])).toEqual(ignored);
+  const fourth=await check(ignored,[four,three,'SP1',two,one]);
+  expect(fourth).toMatchObject({latest:4,ignored:3,updateOrigins:[await hash(four)]});
+  expect(fourth.episodeMarks).toBeUndefined();
+  expect(saved.origin).toBe(await hash(two));
+  expect(await check(next,[one,two,three,four])).toMatchObject({updateOrigins:[await hash(three),await hash(four)]});
+  for(const labels of [[one,two,four,'SP1'],[one,two,three,'预告'],[one,two,two],[one,two,'S02E03']]){
+    expect(await numberedSeries(saved,detail(labels))).toBeUndefined();
+  }
+  await expect(releasedSeason(emptyLibrary,sourceId(saved),detail([one,two,three]),
+    async()=>[undefined,undefined,null],undefined,[saved])).rejects.toThrow();
+  expect(await numberedSeries({...saved,proof:{director:'王甲'}},{
+    ...initial,videoInfo:{...initial.videoInfo,director:'王乙'}})).toBeUndefined();
 });

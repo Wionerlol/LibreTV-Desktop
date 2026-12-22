@@ -1,0 +1,68 @@
+import { expect, it } from 'vitest';
+import { asWork, cachedWork, charts, matchRating, mergeSubject, withRatings } from './catalog';
+import { readDoubanRating, readSubject } from './douban';
+import { subjectToItem } from './bangumi';
+
+const filter={platform:'豆瓣',min:8,rule:'default'} as const;
+const imdb={items:{'123':{IMDb:{value:8.6,votes:1000,at:1,id:'tt1234567'}}},partial:false};
+const source={id:'123',title:'样本',cover:'图'};
+const row=(rate:unknown,retrieved:number)=>asWork({...source,...readDoubanRating(rate),retrieved},charts[1]);
+const detail=(rate:unknown,retrieved:number)=>({...readSubject(source.id,{id:source.id,rate,types:['剧情']}),retrieved});
+
+it.each([['0','default'],['8.5','strict']] as const)('merges by observation time across list and subject caches (%s, %s)',(initial,rule)=>{
+  const old=detail(initial,1);
+  for (const minute of [0,20,61]) {
+    const list=row(minute===0?initial:'7.8',minute+1);
+    const info=minute===61?detail('7.8',62):old;
+    const work=withRatings(mergeSubject(list,info),imdb);
+    expect(work.genre).toBe('剧情');
+    expect(work.retrieved).toBe(minute+1);
+    expect(matchRating(work.scores,{...filter,rule}).status).toBe(minute===0?'included':'excluded');
+    if (minute) expect(work.scores).toEqual({豆瓣:7.8,IMDb:8.6});
+  }
+});
+
+it('does not let an earlier positive or stale absence supersede newer evidence',()=>{
+  const list={...row('8.5',1),votes:100,rank:137};
+  const work=mergeSubject(list,detail('7.8',2));
+  expect(work).toMatchObject({rank:137,retrieved:2,scores:{豆瓣:7.8}});
+  expect(work.votes).toBeUndefined();
+  expect(mergeSubject(list,detail('0',2)).scores.豆瓣).toBeNull();
+  expect(mergeSubject(list,detail(undefined,2))).toMatchObject({cachedRating:true,retrieved:1,votes:100,scores:{豆瓣:8.5}});
+  expect(mergeSubject(row(undefined,2),detail('8.5',1))).toMatchObject({cachedRating:true,retrieved:1,scores:{豆瓣:8.5}});
+  expect(mergeSubject(row(undefined,2),detail('0',1)).scores.豆瓣).toBeUndefined();
+  expect(mergeSubject(list,{...detail('7.8',2),id:'124'})).toBe(list);
+});
+
+it('never substitutes on a timeout using only an old absence; labels dated numeric cache',()=>{
+  const cached=cachedWork(row('8.5',5));
+  expect(cached).toMatchObject({cachedRating:true,retrieved:5,scores:{豆瓣:8.5}});
+  for(const work of [cachedWork(row('0',1)),mergeSubject(row(undefined,1),detail('0',2),true)]){
+    const combined=withRatings(work,imdb);
+    expect(matchRating(combined.scores,filter).status).toBe('pending');
+    expect(matchRating(combined.scores,{...filter,rule:'strict'}).status).toBe('pending');
+    expect(matchRating(combined.scores,{...filter,rule:'any'}).status).toBe('included');
+  }
+  const absence={items:{'123':{Bangumi:{value:null,votes:0,at:1,id:'311'}}},partial:false};
+  expect(withRatings(row('8.5',5),absence,true).scores.Bangumi).toBeUndefined();
+  expect(withRatings(row('8.5',5),absence).scores.Bangumi).toBeNull();
+});
+
+it('keeps malformed rating fields unknown and normalizes explicit missing values',()=>{
+  for(const raw of [undefined,-1,11,'-1','error',true,[],[8.5]]) {
+    expect(row(raw,1).scores.豆瓣).toBeUndefined();
+    expect(detail(raw,1).ratingUnknown).toBe(true);
+  }
+  for(const raw of [0,'0','0.0','暂无评分']) expect(row(raw,1).scores.豆瓣).toBeNull();
+});
+
+it('leaves the calendar unranked and distinguishes unknown ratings from zero',()=>{
+  for(const score of [undefined,-1,12,0,8.5]){
+    const item=subjectToItem({id:3,name:'样本',images:{large:'图'},rating:{score}})!;
+    const work=asWork(item,charts[5]);
+    expect(work.rank).toBeUndefined();
+    expect(work.scores.Bangumi).toBe(score===8.5 ? 8.5 : score===0 ? null : undefined);
+  }
+  expect(asWork({...source,rank:137},charts[0]).rank).toBe(137);
+  expect(asWork(source,charts[1]).rank).toBeUndefined();
+});

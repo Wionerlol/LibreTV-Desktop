@@ -16,7 +16,7 @@ interface DoubanRawSubject {
   id: string;
   title: string;
   cover: string;
-  rate: string;
+  rate?: unknown;
   url?: string;
 }
 
@@ -80,9 +80,8 @@ export async function fetchDoubanRecommend(
     id: s.id,
     title: s.title,
     cover: s.cover,
-    rating: s.rate && s.rate !== '0' ? s.rate : undefined,
+    ...readDoubanRating(s.rate),
     retrieved: Date.now(),
-    ratingUnknown: s.rate === undefined,
     isTv: type === 'tv',
   }));
 
@@ -101,16 +100,25 @@ function names(value: unknown) {
   if (Array.isArray(value)) return value.filter(v => typeof v === 'string' && v.trim()).slice(0,12).join(' / ') || undefined;
 }
 
+// List and subject responses share a scale and explicit missing-score markers.
+// Missing fields, invalid sentinels and malformed payloads are not proof of absence.
+export function readDoubanRating(value: unknown) {
+  const raw = typeof value==='string' ? value.trim() : value;
+  const score = typeof raw==='number' ? raw :
+    typeof raw==='string' && /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : undefined;
+  const rating = score!==undefined && score>0 && score<=10 ? String(score) : undefined;
+  const missing = score===0 || raw==='暂无评分' || raw==='' || raw===null;
+  return { rating, ratingUnknown: !rating && !missing };
+}
+
 export function readSubject(id: string, data: Record<string,unknown>): Subject {
   if (String(data?.id) !== id) throw new Error('资料编号不匹配');
-  const score = Number(data.rate);
-  const rating = score > 0 && score <= 10 ? String(score) : undefined;
   return {
     id, year:yearOf(data.release_year), genre:names(data.types),
     region:typeof data.region === 'string' ? data.region.split(/\s*\/\s*/).join(' / ') || undefined : undefined,
     directors:names(data.directors), cast:names(data.actors),
     isTv:data.subtype === 'TV' ? true : data.subtype === 'Movie' ? false : undefined,
-    rating, ratingUnknown: !rating && ![null, '', 0, '0', '暂无评分'].includes(data.rate as string),
+    ...readDoubanRating(data.rate),
     retrieved: Date.now(),
   };
 }

@@ -1,4 +1,5 @@
-import { canonicalKey, rowEntry, rowKey, playbackState, workKey, type Entry, type Library } from '@/lib/library';
+import { followSource } from '@/lib/follow';
+import { canonicalKey, sourceId, rowEntry, rowKey, playbackState, workKey, type Entry, type Library } from '@/lib/library';
 import type { Viewing } from '@/lib/viewing';
 
 export type Card = Entry & {
@@ -87,6 +88,20 @@ export function libraryCards(rows: Viewing[], data: Library): Card[] {
       ...(batches[0] ?? {latest:current.latest,ignored:current.ignored,updated:current.updated,
       remaining:current.updateOrigins?.length ? 0 : undefined}) }];
   });
+}
+
+// A reminder names one season even if only another season has playback.
+// Keep the series resume separate and never synthesize a viewing for a link.
+export function updateTarget(card:Card,data:Library) {
+  const key=card.batchKey;
+  if(!key || canonicalKey(data,key)!==card.id || !pendingUpdates(card))return;
+  const entry=data.entries[key];
+  if(!entry?.follow || entry.latest!==card.latest || !entry.latest || entry.latest <= (entry.ignored ?? 0))return;
+  const row=card.batchRow;
+  if(row && rowKey(data,row)!==key)return;
+  const previous=card.row;
+  return {key,entry,row,ref:row ? sourceId(row) : followSource(data,key),
+    previous:previous && workKey(previous,data)===card.id && rowKey(data,previous)!==key ? previous : undefined};
 }
 
 export function pendingUpdates(card: Card) {

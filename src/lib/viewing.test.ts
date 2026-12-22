@@ -47,7 +47,7 @@ it('counts unique played ranges, never the skipped gap or duplicate interval', (
   expect(viewingStatus([[0,2520]],2700,2520).watched).toBe(true);
 });
 
-function play(position: number, intent: 'resume' | 'trial' | 'rewatch', media = input) {
+function play(position: number, intent: 'resume' | 'trial' | 'rewatch', media: Parameters<typeof startViewing>[0] = input) {
   const video = Object.assign(new EventTarget(), {
     currentTime: position - 0.2, paused: false, duration: 2700, playbackRate: 1, seeking: false,
   });
@@ -234,4 +234,75 @@ it('commits the eligibility transition on short clips even before pause',async()
   }
   expect(await startViewing(input).restore()).toBe(1.25);
   await detach();
+});
+
+it('isolates a reused media address on both restore and save, retaining both histories',async()=>{
+  const seven={...input,episodeLabel:'S01E07'};
+  const nine={...input,episodeLabel:'S01E09'};
+  await play(960,'rewatch',seven).detach();
+  expect(await startViewing(nine).restore()).toBe(0);
+  await play(0.25,'resume',nine).detach();
+  expect(await startViewing(seven).restore()).toBe(960);
+  await play(1390,'rewatch',nine).detach();
+  expect(await startViewing(nine).restore()).toBe(1390);
+  expect(await startViewing(seven).restore()).toBe(960);
+  expect((await listViewings()).filter(r=>r.main)).toHaveLength(2);
+  expect(await startViewing({...nine,episodeLabel:'S02E09'}).restore()).toBe(0);
+  expect(await startViewing({...nine,title:'另一作品'}).restore()).toBe(0);
+  const backup=await exportViewing();
+  expect(backup.facts).toHaveLength(3);
+  expect(JSON.stringify(backup)).not.toContain('private');
+});
+
+it('preserves provider repairs and isolates changes in director, cut and year',async()=>{
+  const info={...input,episodeLabel:'S01E03',proof:{director:'甲',year:'2020'}};
+  await play(960,'rewatch',info).detach();
+  const original=await viewingOrigin(info);
+  await applyCorrection(await previewCorrection([original],{work:'电影',season:1,episode:8,cut:'原版'}));
+  const repaired={...info,episodeLabel:'S01E08'};
+  expect(await startViewing(repaired).restore()).toBe(960);
+  for(const proof of [{director:'乙'},{year:'2021'},{cut:'导演剪辑版'}]){
+    expect(await startViewing({...repaired,proof}).restore()).toBe(0);
+  }
+  await play(100,'trial',repaired).detach();
+  await play(1300,'rewatch',repaired).detach();
+  expect(await startViewing(info).restore()).toBe(1300);
+  const snapshot=await exportViewing();
+  expect(snapshot.facts).toHaveLength(3);
+  expect(snapshot.facts.every(r=>r.proof?.director==='甲')).toBe(true);
+  await viewingDb.facts.clear();
+  await viewingDb.rules.clear();
+  expect((await restoreViewing(snapshot,false)).invalid).toBe(0);
+  expect(await startViewing(info).restore()).toBe(1300);
+});
+
+it('retains the verified regular release count when a special is present before the first check',async()=>{
+  const media={...input,totalEpisodes:3,episodeLabel:'S03E02',episodeLabels:['S03E02','SP1','S03E01']};
+  await play(1390,'rewatch',media).detach();
+  expect((await exportViewing()).facts[0].regularCount).toBe(2);
+  await play(1300,'rewatch',{...media,episodeLabels:['S03E02','预告片','S03E01']}).detach();
+  expect((await listViewings())[0].regularCount).toBeUndefined();
+});
+
+it('rejects a stale download snapshot after a correction, preserving its previous facts',async()=>{
+  await play(1390,'rewatch').detach();
+  const origin=await viewingOrigin(input);
+  const download={...input,expectedTimeline:origin,expectedOrigin:origin};
+  expect(await startViewing(download).restore()).toBe(1390);
+  const plan=await previewCorrection([origin],{work:'新归属',season:1,episode:4,cut:'另一剪辑'});
+  await applyCorrection(plan);
+  await expect(startViewing(download).restore()).rejects.toThrow('时间线');
+  await undoCorrection(plan.id);
+  expect(await startViewing(download).restore()).toBe(1390);
+});
+
+it('does not guess between directors if the provider later omits the distinguishing evidence',async()=>{
+  const a={...input,proof:{director:'甲'}};
+  const b={...input,proof:{director:'乙'}};
+  await play(960,'rewatch',a).detach();
+  await play(1390,'rewatch',b).detach();
+  expect(await startViewing(input).restore()).toBe(0);
+  await play(0.25,'resume',input).detach();
+  expect(await startViewing(a).restore()).toBe(960);
+  expect(await startViewing(b).restore()).toBe(1390);
 });

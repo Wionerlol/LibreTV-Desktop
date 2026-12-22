@@ -17,6 +17,7 @@ const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) =
 });
 import { EmptyState, LoadingState, Spinner } from '@/components/states';
 import { SwitchSourceModal } from '@/components/switch-source';
+import { verifiedDownloadInput } from '@/lib/download-selection';
 import { db } from '@/lib/db';
 import { LocalPlayer, type SavedDownload } from '@/components/download-local';
 import { getDesktopDownloadBridge } from '@/lib/desktop-download-target';
@@ -25,9 +26,9 @@ import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
 import { readQuality, enabledSource, resolveSource, useAppStore } from '@/lib/store';
 import { qualityKey } from '@/lib/quality';
-import { listViewings, linkEquivalent, startViewing, viewingDb, viewingOrigin, type Viewing } from '@/lib/viewing';
+import { listViewings, linkEquivalent, startViewing, viewingDb, mediaProof, resolveMediaOrigin } from '@/lib/viewing';
 import { readLibrary } from '@/lib/library';
-import { SeasonLink, nextSeasonHref, playbackConflict } from '@/components/season-link';
+import { SeasonLink, compatibleSwitch, episodeHref, inspectEpisodes, nextSeasonHref, playbackConflict, verifyTransition } from '@/components/season-link';
 import { atSeasonEnd, episodeLabel, episodeNavigation } from '@/lib/episode-label';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { decodePreview } from '@/components/player-preview';
@@ -67,13 +68,14 @@ function WatchContent() {
   const [immediate, setImmediate] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [suggestion, suggest] = useState<{origin:string; height:number; url:string}>();
-  const [returnTo, setReturnTo] = useState<{ href: string; position: number; sameCut: boolean }>();
+  const [returnTo, setReturnTo] = useState<{ href: string; position: number; sameCut: boolean; evidence:string }>();
+  const [trialHref,setTrialHref]=useState('');
   const video = useRef<HTMLVideoElement | null>(null);
   const client = useQueryClient();
   const recovery = useRef<AbortController | null>(null);
   const triedRecovery = useRef(false);
   const pending = useRef<AbortController | null>(null);
-  const point = useRef<{ url: string; position?: number; paused: boolean } | null>(null);
+  const point = useRef<{ url: string; origin:string; evidence:string; position?: number; paused: boolean } | null>(null);
   useEffect(() => {
     try { setImmediate(localStorage.getItem('libretv-autoplay') === 'immediate'); }
     catch { setFeedback('未能读取连播偏好'); }
@@ -92,7 +94,7 @@ function WatchContent() {
     enabled: Boolean(source && vodId && verified),
     // An origin link may be reopened after the provider has reused its ID.
     // Wait for fresh evidence before mounting a decoder or restoring seconds.
-    staleTime: origin ? 0 : 5 * 60_000,
+    staleTime: 0,
     refetchOnWindowFocus: false,
   });
 
@@ -102,44 +104,39 @@ function WatchContent() {
   const mode = searchParams.get('mode') || searchParams.get('intent');
   const resumeEvent = searchParams.get('resumeEvent') || undefined;
   const initial = Number(searchParams.get('position'));
+  const historical=searchParams.get('intent')==='trial' && !searchParams.has('mode');
   // An insertion can change every index. Resolve the original identity before mounting a decoder.
-  const identity = useMemo(() => ({ origin, episodes, sourceKey, vodId, title: videoTitle }),
-    [origin, episodes, sourceKey, vodId, videoTitle]);
+  const identity = useMemo(() => ({ origin, detail:detailQuery.data, sourceKey, vodId }),
+    [origin, detailQuery.data, sourceKey, vodId]);
   const [local, setLocal] = useState<{origin:string;task:SavedDownload}>();
   const localTask=local && local.origin===origin ? local.task : undefined;
-  const [resolved, setResolved] = useState<{ identity: typeof identity; index: number; prior?:Pick<Viewing,'title'|'episodeLabel'|'binding'> }>();
-  useEffect(() => {
-    if (!origin || !verified || !episodes.length) return;
-    let live = true;
-    async function locate() {
-      const candidates = [indexParam, ...episodes.map((_, i) => i).filter(i => i !== indexParam)];
-      for (const i of candidates) {
-        if (!live || !episodes[i]) continue;
-        const digest = await viewingOrigin({
-          sourceKey, vodId, title: videoTitle, episodeIndex: i,
-          totalEpisodes: episodes.length, mediaUrl: episodes[i], episodeUrls: episodes,
-        });
-        if (digest === origin) return i;
-      }
-      return -1;
-    }
-    void Promise.all([locate(),listViewings()]).then(([index,rows])=>{
-      const prior=rows.find(row=>row.origin===origin && row.eligible);
-      if(live)setResolved({identity,index,prior});
-    }).catch(()=>{if(live)setResolved({identity,index:-1});});
-    return () => { live = false; };
-  }, [identity, origin, verified, episodes, sourceKey, vodId, videoTitle, indexParam]);
-
-  const currentIndex = origin ? resolved?.identity === identity ? resolved.index : -1 :
-    directUrl && episodes.includes(directUrl) ? episodes.indexOf(directUrl) : indexParam;
-  const checkingOrigin = !!origin && detailQuery.isFetching;
+  const [resolved,setResolved]=useState<{identity:typeof identity;items?:Awaited<ReturnType<typeof inspectEpisodes>>}>();
+  useEffect(()=>{
+    if(!identity.detail || !verified || !episodes.length)return;
+    let live=true;
+    void inspectEpisodes(sourceKey,vodId,identity.detail,undefined,videoTitle).then(items=>{
+      if(live)setResolved({identity,items});
+    }).catch(()=>{if(live)setResolved({identity});});
+    return ()=>{live=false;};
+  },[identity,verified,episodes,sourceKey,vodId,videoTitle]);
+  const items=resolved?.identity===identity ? resolved.items : undefined;
+  const currentIndex=origin ? items?.findIndex(item=>item.origin===origin) ?? -1 :
+    directUrl && episodes[indexParam]!==directUrl ? episodes.indexOf(directUrl) : indexParam;
+  const current=items?.[currentIndex];
+  const checkingOrigin=!!vodId && (detailQuery.isFetching || (episodes.length>0 && resolved?.identity!==identity));
   const conflict = useMemo(() => {
-    if (!origin || currentIndex < 0 || !detailQuery.data || checkingOrigin) return false;
+    if (!episodes.length || checkingOrigin || !detailQuery.data) return false;
+    if (!items) return true;
+    if (!current) return origin ? items.some(item=>item.raw===origin) : !!directUrl;
+    if (origin && point.current?.origin===origin && point.current.evidence!==current.evidence) return true;
+    if (mode==='trial')return false;
     try {
-      return playbackConflict(readLibrary(),sourceKey,vodId,detailQuery.data,currentIndex,resolved?.prior);
+      return current.reused || playbackConflict(readLibrary(),sourceKey,vodId,detailQuery.data,currentIndex,current.prior);
     } catch { return true; }
-  }, [origin,currentIndex,detailQuery.data,checkingOrigin,sourceKey,vodId,resolved?.prior]);
-  const currentUrl = localTask || !source || checkingOrigin || conflict || (origin && detailQuery.isError) ? '' : origin ? episodes[currentIndex] || '' : directUrl || episodes[currentIndex] || '';
+  }, [origin,mode,current,currentIndex,detailQuery.data,checkingOrigin,sourceKey,vodId,items,episodes,directUrl]);
+  const currentUrl = localTask || !source || checkingOrigin || conflict ? '' :
+    vodId ? current && !detailQuery.isError && !detailQuery.isPaused ? episodes[currentIndex] : '' : directUrl;
+  const trialIndex=conflict && !current ? items?.findIndex(item=>item.raw===origin) ?? -1 : currentIndex;
   const unavailable = useLiveQuery(async () => {
     if (!verified || !origin || currentUrl || mode === 'trial' || mode === 'rewatch') return;
     return (await listViewings()).find(row => row.origin === origin &&
@@ -152,24 +149,22 @@ function WatchContent() {
     for (const task of tasks) {
       const record = task.origin;
       if (!record || record.sourceKey!==sourceKey || record.vodId!==vodId || task.desktopRecoveryBlocked) continue;
-      const episodeUrls=Object.assign([], { [record.episodeIndex]: task.url });
-      if (await viewingOrigin({...record,mediaUrl:task.url,episodeUrls})===origin) return {origin,task};
+      const input=await verifiedDownloadInput(task);
+      if (input?.expectedOrigin===origin) return {origin,task};
     }
   },[origin,verified,currentUrl,mode,sourceKey,vodId]);
   const localMatch = completed?.origin===origin ? completed : undefined;
   const mapping = useLiveQuery(async () => {
-    if (!verified || !episodes.length) return;
-    const origins = await Promise.all(episodes.map((mediaUrl, episodeIndex) => viewingOrigin({
-      mediaUrl, episodeIndex, sourceKey, vodId, title: videoTitle, episodeUrls: episodes, totalEpisodes: episodes.length,
-    })));
-    const rules = await viewingDb.rules.bulkGet(origins);
-    return { identity, origins, bindings: rules.map(rule => rule?.revisions.at(-1)?.target) };
-  }, [verified, identity]);
-  const bindings = mapping?.identity === identity ? mapping.bindings : undefined;
+    if (!verified || !items) return;
+    const rules = await viewingDb.rules.bulkGet(items.map(item=>item.origin));
+    return { items, bindings: rules.map(rule => rule?.revisions.at(-1)?.target),
+      revisions:rules.map(rule=>rule?.revisions.at(-1)?.id) };
+  }, [verified,items]);
+  const bindings = mapping?.items === items ? mapping?.bindings : undefined;
   const labelAt = (i: number) => episodeLabel(i, detailQuery.data?.episodeInfo?.[i]?.label, bindings?.[i]);
   const detail = episodes[currentIndex] === currentUrl ? detailQuery.data : undefined;
-  const seasonOrigin = detail && bindings && atSeasonEnd(detail,currentIndex,bindings)
-    ? mapping?.origins[currentIndex] : undefined;
+  const seasonOrigin = mode!=='trial' && detail && bindings && atSeasonEnd(detail,currentIndex,bindings)
+    ? current?.origin : undefined;
   const navigation = bindings && detail && episodeNavigation(detail, currentIndex, bindings);
   const next = navigation?.next;
   const previousEpisode = navigation?.previous;
@@ -181,22 +176,32 @@ function WatchContent() {
   // this exact media, so a delayed projection cannot leak into the next video.
   const input = useMemo<Parameters<typeof startViewing>[0]>(() => ({
     sourceKey, vodId, title: videoTitle, pic: detailQuery.data?.videoInfo.cover,
-    episodeLabel: detail?.episodeInfo?.[currentIndex]?.label,
+    episodeLabels:detail?.episodeInfo?.map(x=>x.label),
+    episodeLabel: detail?.episodeInfo?.[currentIndex]?.label, proof:mediaProof(detail?.videoInfo), expectedOrigin:current?.origin,
     episodeIndex: currentIndex, totalEpisodes: episodes.length, mediaUrl: currentUrl, episodeUrls: episodes,
-  }), [sourceKey, vodId, videoTitle, detail, detailQuery.data, episodes, currentIndex, currentUrl]);
-  useEffect(() => { input.nextIndex = navigation?.nextIndex; }, [input, navigation?.nextIndex]);
+  }), [sourceKey, vodId, videoTitle, detail, detailQuery.data, episodes, currentIndex, currentUrl,current]);
+  useEffect(() => {
+    const i=navigation?.nextIndex;
+    input.nextIndex = i!==undefined && !items?.[i]?.reused ? i : undefined;
+    input.nextLabel = i!==undefined ? detail?.episodeInfo?.[i]?.label : undefined;
+  }, [input,navigation?.nextIndex,items,detail]);
   const viewing = useMemo(() => startViewing(input,
     mode === 'trial' || mode === 'rewatch' ? mode : 'resume', resumeEvent), [input, mode, resumeEvent]);
 
   const getRestorePosition = useCallback(async () => {
-    if (point.current?.url === currentUrl && point.current.position !== undefined) return point.current.position;
     if (mode === 'rewatch') return 0;
+    if (mode==='trial') {
+      if(!historical || !origin || !Number.isFinite(initial) || initial<=0)return 0;
+      const rows=await viewingDb.facts.where('origin').equals(origin).toArray().catch(()=>[]);
+      return rows.some(row=>row.playbackPosition===initial) ? initial : 0;
+    }
+    if (point.current?.url === currentUrl && point.current.origin===origin && point.current.position !== undefined) return point.current.position;
     if (Number.isFinite(initial) && initial > 0) return initial;
     return viewing.restore().catch(() => {
       setFeedback('读取观看记录失败，原有位置已保留');
       return 0;
     });
-  }, [currentUrl, initial, mode, viewing]);
+  }, [currentUrl, initial, mode, viewing,origin,historical]);
 
   const close = useCallback(() => {
     recovery.current?.abort();
@@ -204,82 +209,133 @@ function WatchContent() {
     pending.current?.abort();
     pending.current = null;
     setPanel(null);
+    setTrialHref('');
     setCheckingSeason(false);
     setSeasonHref('');
     setCountdown(null);
   }, []);
 
-  const episodeLink = useCallback((index: number) => {
-    const sp = new URLSearchParams(searchParams.toString());
-    sp.set('index', String(index));
-    sp.set('url', episodes[index]);
-    sp.delete('position');
-    sp.delete('mode');
-    sp.delete('resumeEvent');
-    sp.delete('intent');
-    sp.delete('origin');
-    return '/watch?' + sp;
-  }, [searchParams, episodes]);
-
-  const goEpisode = useCallback((index: number) => {
-    if (conflict) {
-      setFeedback('资料存在冲突，请先核对作品或换源独立播放');
-      return;
-    }
-    if (!episodes[index]) return;
-    close();
-    triedRecovery.current = false;
-    point.current = null;
-    setReturnTo(undefined);
-    setFeedback('');
-    router.replace(episodeLink(index), { scroll: false });
-  }, [close, router, episodes, episodeLink, conflict]);
+  const episodeLink = useCallback((index: number) =>
+    episodeHref(new URLSearchParams(searchParams.toString()),index,episodes[index],items?.[index]?.origin ?? ''),
+  [searchParams,episodes,items]);
 
   const prepare = useCallback(async (href: string, sameCut: boolean, auto = false, previous?: number,
-    verify?: () => Promise<boolean>) => {
-    const target = new URL(href, location.href).searchParams.get('url');
-    if (!target) return false;
+    verify?: () => Promise<boolean>, expectedEvidence?:string, returning=false) => {
+    const params = new URL(href, location.href).searchParams;
+    const target = params.get('url');
+    if (!target || !params.get('origin')) return false;
+    if(mode==='trial' && !returning) {
+      if(auto || sameCut)return false;
+      params.set('mode','trial');
+      href='/watch?'+params;
+    }
+    const inSeries=params.get('source')===sourceKey && params.get('id')===vodId;
+    const targetIndex=Number(params.get('index'));
+    const from=episodeLink(currentIndex);
     pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
     const timeout = setTimeout(() => controller.abort(), 8000);
     const original = video.current;
     try {
+      const changed=()=>{throw new Error('季集或版本有变化，原进度已保留。请核对版本或独立试播。');};
+      const inspect=async()=>{
+        const checked=await verifyTransition(href,controller.signal);
+        if(!checked || (expectedEvidence && checked.evidence!==expectedEvidence))return changed();
+        if(sameCut){
+          const candidate=checked.detail;
+          if(!compatibleSwitch({
+            title:videoTitle,proof:detail ? mediaProof(detail.videoInfo) : saved?.proof,
+            episodeLabel:detail?.episodeInfo?.[currentIndex]?.label ?? saved?.episodeLabel,
+            binding:detail ? bindings?.[currentIndex] : saved?.binding,
+          },{
+            title:candidate.videoInfo.title ?? '',proof:mediaProof(candidate.videoInfo),
+            episodeLabel:candidate.episodeInfo?.[checked.index]?.label,binding:checked.binding,
+          }))return changed();
+        }
+        if(inSeries) {
+          if(checked.evidence!==items?.[targetIndex]?.evidence ||
+            checked.revision!==mapping?.revisions[targetIndex])return changed();
+        }
+        // A failed provider may be unreachable. For a normal cutover, also
+        // verify the playing episode before carrying any of its information.
+        if(current && (inSeries || sameCut && !recovery.current)){
+          const active=await verifyTransition(from,controller.signal,inSeries ? checked.detail : undefined);
+          if(!active || active.evidence!==current.evidence ||
+            active.revision!==mapping?.revisions[currentIndex])return changed();
+          if(auto && inSeries){
+            const step=episodeNavigation(checked.detail,active.index,bindings ?? []).next;
+            if(step?.index!==checked.index)return changed();
+          }
+        }
+        return checked;
+      };
+      if(auto && !inSeries && (!verify || !await verify()))return changed();
+      const before=await inspect();
       // Confirm a frame can be decoded before giving up the current player.
       const resumeAt = sameCut && !original?.currentTime ? previous ?? await getRestorePosition() : undefined;
       if (controller.signal.aborted) return false;
       await decodePreview(target, sameCut ? original?.currentTime || resumeAt || 0 : 0, controller.signal, store.adFilter);
       if (controller.signal.aborted || original !== video.current) return false;
-      if (verify && !await verify()) return false;
+      const after=await inspect();
+      if(after.evidence!==before.evidence || after.revision!==before.revision)return changed();
+      if (controller.signal.aborted || original !== video.current || pending.current!==controller)return false;
+      if (verify && !await verify()) {
+        if(auto)return changed();
+        return false;
+      }
       if (controller.signal.aborted || pending.current !== controller || original !== video.current ||
           (auto && (!original?.ended || !useAppStore.getState().autoplayNext))) return false;
       if (auto) triedRecovery.current = false;
-      point.current = { url: target, position: sameCut ? original?.currentTime || resumeAt : previous,
+      point.current = { url: target, origin:after.origin, evidence:after.evidence, position: sameCut ? original?.currentTime || resumeAt : previous,
         paused: !auto && !!original?.paused && !original.ended && !original.error && original.readyState >= 2 };
-      if (!auto && currentUrl && original?.currentTime) {
+      if (!auto && currentUrl && current && original?.currentTime) {
         const back = new URLSearchParams(searchParams.toString());
         back.set('url', currentUrl);
         back.delete('position');
         back.delete('resumeEvent');
-        back.delete('mode');
-        back.delete('intent');
-        setReturnTo({ href: '/watch?' + back, position: original.currentTime, sameCut });
+        if(current)back.set('origin',current.origin);
+        if(mode!=='trial') {
+          back.delete('mode');
+          back.delete('intent');
+        }
+        setReturnTo({ href: '/watch?' + back, position: original.currentTime, sameCut, evidence:current.evidence });
       }
       setPanel(null);
+      setTrialHref('');
       setSeasonHref('');
       setFeedback('');
       router.replace(href, { scroll: false });
       return true;
-    } catch {
+    } catch (error) {
       if (controller.signal.aborted && pending.current !== controller) return false;
-      if (!auto) throw new Error('新源未能解码，已保留原播放。可重试或选择其他来源。');
+      if (error instanceof Error && error.message.startsWith('季集或版本')) {
+        if(inSeries && mode!=='trial')setTrialHref(href+'&mode=trial');
+        if (!auto)throw error;
+        setFeedback(error.message);
+        return false;
+      }
+      if (!auto) throw new Error('目标未能核验或解码，已保留原播放。可重试或选择其他来源。');
       setFeedback('下集暂时无法播放，请手动选集或换源');
       return false;
     } finally {
       clearTimeout(timeout);
       if (pending.current === controller) pending.current = null;
     }
-  }, [router, searchParams, currentUrl, store.adFilter, getRestorePosition]);
+  }, [router, searchParams, currentUrl, store.adFilter, getRestorePosition,mode,sourceKey,vodId,
+    currentIndex,episodeLink,items,mapping,current,bindings,detail,saved,videoTitle]);
+
+  const goEpisode = useCallback((index: number) => {
+    if(conflict || !current || !items?.[index] || !bindings){
+      setFeedback('资料待核对，请核对作品或换源独立播放');
+      return;
+    }
+    close();
+    setFeedback('');
+    void prepare(episodeLink(index),false).then(changed=>{
+      if(changed) { triedRecovery.current=false; setReturnTo(undefined); }
+    }).catch(error=>setFeedback(error.message));
+  },[close,conflict,current,items,bindings,episodeLink,prepare]);
 
   useEffect(() => () => {
     recovery.current?.abort();
@@ -390,7 +446,7 @@ function WatchContent() {
     const name = (index: number) => episodes.length > 1 ? videoTitle + ' ' + labelAt(index) : videoTitle;
     enqueueDownload({
       url: currentUrl, title: name(currentIndex), format: 'MP4', current: currentIndex,
-      sourceKey, vodId, workTitle: videoTitle, pic: detailQuery.data?.videoInfo.cover,
+      sourceKey, vodId, workTitle: videoTitle, proof:mediaProof(detail?.videoInfo), trial:mode==='trial', pic: detailQuery.data?.videoInfo.cover,
       episodes: episodes.map((url, index) => ({ url, title: name(index), episodeLabel: detail?.episodeInfo?.[index]?.label, binding: bindings?.[index] })),
     });
   }
@@ -427,8 +483,8 @@ function WatchContent() {
       if (!buffering) await new Promise(resolve => setTimeout(resolve, 1200));
       if (!valid()) return;
       if (!buffering) triedRecovery.current = true;
-      const from = saved?.origin ?? await viewingOrigin({ sourceKey, vodId, title: videoTitle, episodeIndex: currentIndex,
-        totalEpisodes: episodes.length, mediaUrl: currentUrl, episodeUrls: episodes });
+      const from = saved?.origin ?? current?.origin;
+      if(!from)return;
       const candidates = failoverCandidates(await listViewings(), from, store.selectedKeys);
       if (!valid()) return;
       const options = accepted ? candidates.filter(c => c.origin === accepted) : candidates;
@@ -442,8 +498,8 @@ function WatchContent() {
           const urls = fresh.episodes;
           for (let i = 0; i < urls.length && valid(); i++) {
             if (urls[i] === currentUrl || !/^https?:\/\//i.test(urls[i])) continue;
-            const digest = await viewingOrigin({ ...candidate, episodeIndex: i, totalEpisodes: urls.length,
-              episodeUrls: urls, mediaUrl: urls[i] });
+            const digest = await resolveMediaOrigin({ ...candidate, episodeIndex: i, totalEpisodes: urls.length,
+              episodeUrls: urls, mediaUrl: urls[i], episodeLabel:fresh.episodeInfo?.[i]?.label, proof:mediaProof(fresh.videoInfo) });
             if (digest !== candidate.origin || !valid() ||
                 playbackConflict(readLibrary(),provider.key,candidate.vodId,fresh,i,candidate)) continue;
             if (buffering && !accepted && height) {
@@ -451,7 +507,7 @@ function WatchContent() {
               return;
             }
             const href = buildWatchUrl({ sourceKey: provider.key, vodId: candidate.vodId,
-              title: candidate.title, index: i, episodeUrl: urls[i] });
+              title: candidate.title, index: i, episodeUrl: urls[i] })+'&origin='+digest;
             changed = await prepare(href, true, false, saved?.playbackPosition, async () => {
               const latest = await listViewings();
               const state = useAppStore.getState();
@@ -461,7 +517,7 @@ function WatchContent() {
                   .some(row => row.origin === digest && row.timeline === candidate.timeline)) return false;
               client.setQueryData(['detail', provider.key, candidate.vodId, provider.url], fresh);
               return true;
-            });
+            },JSON.stringify([mediaProof(fresh.videoInfo),fresh.episodeInfo?.[i]?.label]));
             if (changed) {
               setFeedback(buffering ? '已按选择切换至同版来源' : '原源失效，已临时切换至同版来源');
               return;
@@ -492,19 +548,20 @@ function WatchContent() {
     </div>}
     {panel === 'source' && (
       <SwitchSourceModal currentTitle={videoTitle} currentSourceKey={sourceKey} currentVodId={vodId}
-        currentLabel={saved ? episodeLabel(saved.episodeIndex, saved.episodeLabel, saved.binding) : labelAt(currentIndex)} onClose={close} onSwitch={async (href, sameCut, to) => {
-          if (!sameCut) return prepare(href, false);
+        currentLabel={saved ? episodeLabel(saved.episodeIndex, saved.episodeLabel, saved.binding) : labelAt(currentIndex)} onClose={close} onSwitch={async (href, sameCut, to, evidence) => {
+          href+='&origin='+to;
+          if (!sameCut) return prepare(href+'&mode=trial',false,false,undefined,undefined,evidence);
           if (conflict || (!detail && !saved) || mode === 'trial') throw new Error('当前无法核实记录，请先独立播放');
 
           let linkFailed = false;
           const changed = await prepare(href, true, false, saved?.playbackPosition, async () => {
             const request = pending.current;
-            const from = saved?.origin ?? await viewingOrigin({ sourceKey, vodId, title: videoTitle, episodeIndex: currentIndex,
-              totalEpisodes: episodes.length, mediaUrl: currentUrl, episodeUrls: episodes });
+            const from = saved?.origin ?? current?.origin;
+            if(!from)return false;
             if (!request || request.signal.aborted || pending.current !== request) return false;
             try { await linkEquivalent(from, to); return true; }
             catch { linkFailed = true; return false; }
-          });
+          },evidence);
           if (linkFailed) throw new Error('无法关联当前记录，请检查纠错与解绑状态，或选择独立播放');
           return changed;
         }} />
@@ -525,9 +582,10 @@ function WatchContent() {
     </div>}
     {(returnTo || feedback) && !panel && <div className="absolute right-3 top-3 z-40 bg-black/75 text-white text-sm p-2 rounded-lg">
       {feedback}
+      {trialHref && <button className="ml-3 underline" onClick={()=>void prepare(trialHref,false).catch(e=>setFeedback(e.message))}>独立试播</button>}
       {feedback && <button className="ml-3 underline" onClick={() => open('source')}>手动换源</button>}
-      {returnTo && <button onClick={() => void prepare(returnTo.href, returnTo.sameCut, false, returnTo.position).catch(e => setFeedback(e.message))}>切回原源</button>}
-      <button className="ml-4" onClick={() => { setFeedback(''); setReturnTo(undefined); }}>关闭</button>
+      {returnTo && <button onClick={() => void prepare(returnTo.href, returnTo.sameCut, false, returnTo.position,undefined,returnTo.evidence,true).catch(e => setFeedback(e.message))}>切回原源</button>}
+      <button className="ml-4" onClick={() => { setFeedback(''); setTrialHref(''); setReturnTo(undefined); }}>关闭</button>
     </div>}
   </>;
 
@@ -544,6 +602,7 @@ function WatchContent() {
               {episodes.length > 1 && currentIndex >= 0 && ` · ${labelAt(currentIndex)}`}
             </p>
           </div>
+          {mode==='trial' && <span className="text-sm text-faint">独立试播 · 不更新续播</span>}
           <div className="ml-auto flex items-center gap-2">
             <button
               className="btn-ghost btn-sm"
@@ -568,7 +627,7 @@ function WatchContent() {
                   title={videoTitle}
                   adFilter={store.adFilter}
                   viewing={viewing}
-                  pausedOnLoad={point.current?.url === currentUrl && point.current.paused}
+                  pausedOnLoad={point.current?.url === currentUrl && point.current.origin===origin && point.current.paused}
                   overlay={overlays}
                   onMedia={el => { video.current = el; }}
                   onOpenEpisodes={() => open('episodes')}
@@ -589,8 +648,8 @@ function WatchContent() {
                     } catch { setFeedback('偏好保存失败'); close(); }
                   }}
                   episodeKey={`${sourceKey}:${vodId}:${currentIndex}`}
-                  nextUrl={next && !next.cross ? episodes[next.index] : undefined}
-                  nextEpisodeKey={next && !next.cross ? `${sourceKey}:${vodId}:${next.index}` : undefined}
+                  nextUrl={next && !next.cross && mode!=='trial' && !items?.[next.index]?.reused ? episodes[next.index] : undefined}
+                  nextEpisodeKey={next && !next.cross && mode!=='trial' && !items?.[next.index]?.reused ? `${sourceKey}:${vodId}:${next.index}` : undefined}
                   getRestorePosition={getRestorePosition}
                   onEnded={handleEnded}
                   onQuality={(height) => {
@@ -609,6 +668,13 @@ function WatchContent() {
                     <div className="text-center text-sm text-white/90">
                       <p>{conflict ? '当前资料与已确认的作品或季集冲突，原进度已保留。请核对版本或换源独立播放。' : !source ? '原点播源已移除' : detailQuery.isError ? '视频加载失败' : origin ? '无法核对原分集，位置已保留' : '无可用播放地址'}</p>
                       {saved && <p className="my-2">{saved.totalEpisodes > 1 && episodeLabel(saved.episodeIndex, saved.episodeLabel, saved.binding)} · {formatTime(saved.playbackPosition)}</p>}
+                      {conflict && trialIndex>=0 && items?.[trialIndex] &&
+                        <button className="btn-primary mt-3 mr-3" onClick={()=>{
+                          const params=new URLSearchParams(searchParams.toString());
+                          point.current=null;
+                          params.set('mode','trial');
+                          router.replace(episodeHref(params,trialIndex,episodes[trialIndex],items[trialIndex].origin),{scroll:false});
+                        }}>独立试播</button>}
                       {localMatch && <button className="btn-primary mt-3 mr-3" onClick={()=>{
                         close();
                         setLocal(localMatch);

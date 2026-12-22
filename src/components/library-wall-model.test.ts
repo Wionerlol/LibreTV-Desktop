@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { arrangeCards, libraryCards, pendingUpdates, listCards, matchCard, moveCards, type Card } from './library-wall-model';
+import { updateTarget, arrangeCards, libraryCards, pendingUpdates, listCards, matchCard, moveCards, type Card } from './library-wall-model';
 import type { Viewing } from '@/lib/viewing';
 
 const cards: Card[] = ['a', 'b', 'c'].map((id, i) => ({
@@ -53,4 +53,48 @@ it('preserves new episode counts on open, decreases only on completion, keeps fo
   expect(pendingUpdates(caughtUp)).toBe(0);
   expect(caughtUp.follow).toBe(true);
   expect(pendingUpdates({...read([nine]),ignored:10})).toBe(0);
+});
+
+it('opens the notified season without borrowing a resume, even across reload, ignore and detachment',async()=>{
+  const {associate,sourceId,emptyLibrary,consolidate,editSeries,isLibrary,detachSource}=await import('@/lib/library');
+  const {observeRelease}=await import('@/lib/follow');
+  const refs=[1,2,3].map(n=>({sourceKey:'sample',vodId:String(n),name:'晴空 第'+n+'季'}));
+  const [A,B,C]=refs.map(sourceId),[a,b,c]=refs.map(r=>'豆瓣/'+r.vodId);
+  const initial=refs.reduce((data,r)=>associate(data,{key:'豆瓣/'+r.vodId,title:r.name,isTv:true},r,true),emptyLibrary);
+  initial.entries[a].follow=true;
+  const route={[a]:{fromSource:A,toSource:B,next:b},[b]:{fromSource:B,toSource:C,next:c}};
+  let lib=consolidate({...initial,seasons:route});
+  const row=(i:number):Viewing=>({...refs[i],title:refs[i].name,main:true,sustained:true,timeline:String(i),
+    id:'id'+i,sequence:i,eligible:true,round:'r'+i,intervals:[],intent:'resume',watched:false,
+    episodeIndex:1,totalEpisodes:2,duration:2700,timestamp:42,
+    origin:String(i).repeat(64),episodeLabel:'S0'+(i+1)+'E02',playbackPosition:1390});
+  const first=row(0),third=row(2);
+  const hashes=['a','b','c','d'].map(id=>id.repeat(64));
+  lib.entries[c]=observeRelease(lib.entries[c],hashes.slice(0,2),2);
+  for(const count of [3,4]){
+    lib.entries[c]=observeRelease(lib.entries[c],hashes.slice(0,count),count);
+    lib=JSON.parse(JSON.stringify(lib));
+    expect(isLibrary(lib)).toBe(true);
+    const [card]=libraryCards([first],lib);
+    expect(card.row).toBe(first);
+    expect(pendingUpdates(card)).toBe(1);
+    const target=updateTarget(card,lib);
+    expect(target).toMatchObject({ref:C,key:c,entry:{title:refs[2].name,latest:count,updateOrigins:[hashes[count-1]]}});
+    expect(target?.row).toBeUndefined();
+    expect(target?.previous).toBe(first);
+    const existing=updateTarget(libraryCards([first,third],lib)[0],lib);
+    expect(existing?.row).toBe(third);
+    expect(existing?.previous).toBe(first);
+    const split=consolidate({...lib,seasons:{...route,[b]:null}});
+    expect(updateTarget(card,split)).toBeUndefined();
+    const separate=libraryCards([first],split).find(item=>item.id===c)!;
+    expect(updateTarget(separate,split)?.previous).toBeUndefined();
+    expect(updateTarget(separate,detachSource(split,C))?.ref).toBeUndefined();
+    expect(updateTarget(card,editSeries(lib,b,{follow:false}))).toBeUndefined();
+    lib.entries[c].ignored=count;
+    expect(updateTarget(card,lib)).toBeUndefined();
+    expect(pendingUpdates(libraryCards([first],lib)[0])).toBe(0);
+    expect(lib.entries[c].episodeMarks).toBeUndefined();
+    expect(first.playbackPosition).toBe(1390);
+  }
 });

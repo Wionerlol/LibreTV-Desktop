@@ -8,16 +8,16 @@ import Link from 'next/link';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
-import { viewingOrigin, viewingDb, listViewings, type Viewing } from '@/lib/viewing';
+import { viewingDb, listViewings, type Viewing } from '@/lib/viewing';
 import { libraryCards, pendingUpdates } from './library-wall-model';
 import { atSeasonEnd, episodeLabel, stepEpisode } from '@/lib/episode-label';
 import { rowEntry, rowKey, playbackState, resumeRows, workKey } from '@/lib/library';
 import { buildWatchUrl, formatTime } from '@/lib/utils';
 import { enabledSource, useAppStore, resolveSource } from '@/lib/store';
-import { LibraryWall } from './library-wall';
+import { FollowReminder, LibraryWall } from './library-wall';
 import { LibraryActions, useLibrary, WorkActions } from './library-actions';
 import { SmartImage } from './smart-image';
-import { nextSeasonHref, playbackConflict } from './season-link';
+import { nextSeasonHref, playbackConflict, inspectEpisodes } from './season-link';
 import { DetailModal } from './detail-modal';
 
 export function resumeLink(row: Viewing) {
@@ -55,8 +55,8 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
       const stop = AbortSignal.any([signal,AbortSignal.timeout(8000)]);
       const detail = await api.detail(row.vodId, provider, stop);
       const urls = detail.episodes;
-      const origins = await Promise.all(urls.map((mediaUrl,episodeIndex) =>
-        viewingOrigin({...row,mediaUrl,episodeIndex,episodeUrls:urls,totalEpisodes:urls.length})));
+      const items=await inspectEpisodes(row.sourceKey,row.vodId,detail,undefined,row.title);
+      const origins=items.map(item=>item.origin);
       const index = origins.indexOf(row.origin);
       if (index < 0 || stop.aborted || playbackConflict(library,row.sourceKey,row.vodId,detail,index,row)) return null;
       const bindings = (await viewingDb.rules.bulkGet(origins)).map(rule=>rule?.revisions.at(-1)?.target);
@@ -72,7 +72,7 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
         if(stop.aborted)return null;
         return {href,label:'下一季首集',cross:true};
       }
-      if (!target || playbackConflict(library,row.sourceKey,row.vodId,detail,target.index)) return null;
+      if (!target || items[target.index].reused || playbackConflict(library,row.sourceKey,row.vodId,detail,target.index,items[target.index].prior)) return null;
       const i = target.index;
       if (row.nextOrigin && origins[i] !== row.nextOrigin) return null;
       const { decodePreview } = await import('./player-preview');
@@ -174,24 +174,26 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
   const cover = row?.pic || (pinned && pinned.pic) || feature?.cover;
   const others = ordered(row);
   const cards = (items:Viewing[],mode="全部") => items.filter(r=>mode==='全部' || (mode==='在看' ? playing(r) :
-    !!updates.get(workKey(r,library)))).map(r=>
-    <article key={r.id} className="group min-w-0" onContextMenu={e=>{
+    !!updates.get(workKey(r,library)))).map(r=>{
+    const update=updates.get(workKey(r,library));
+    return <article key={r.id} className="group min-w-0 relative" onContextMenu={e=>{
       e.preventDefault();
       const actions=e.currentTarget.querySelector('details');
       if(actions) actions.open=true;
     }}>
       <Link href={resumeLink(r)} className="relative block aspect-video overflow-hidden rounded-xl bg-chip" aria-label={'继续观看 '+r.title}>
         <Art pic={r.pic}/>
-        {!!updates.get(workKey(r,library)) && <span className="absolute top-2 left-2 rounded bg-sky-700 px-2 text-white">更新至第{updates.get(workKey(r,library))?.latest}集</span>}
         <span className="absolute bottom-2 left-2 rounded bg-black/75 px-2 text-sm text-white">{progress(r)}</span>
         <progress className="absolute inset-x-0 bottom-0 w-full h-1 accent-sky-400" value={r.playbackPosition} max={r.duration}/>
       </Link>
+      {update && <FollowReminder key={update.batchKey} card={update} library={library} badge/>}
       <button className="block truncate max-w-full text-left font-semibold mt-2" onClick={()=>{all.current?.close();select(r);}}>{r.title}</button>
       <div className="text-xs text-muted">剩余 {formatTime(Math.max(0,r.duration-r.playbackPosition))}</div>
       {r.totalEpisodes>1 && <button className="text-sm text-accent group-hover:underline"
         onClick={()=>{all.current?.close();select(r);}}>选集</button>}
       <details><summary className="cursor-pointer text-sm">更多</summary><LibraryActions item={r}/></details>
-    </article>);
+    </article>;
+  });
   return <>
     <section aria-label="今日焦点" className="home-hero">
       {cover && <Art pic={cover}/>}
@@ -210,10 +212,10 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
         {row ? <LibraryActions item={row}/> : pinned && library.pin ? <WorkActions id={library.pin} title={pinned.title} pic={pinned.pic}/> : null}
       </div>
     </section>
-    {Array.from(updates.values()).map(({batchKey:id,title,batchTitle,latest})=>id &&
-      <div key={id} className="flex gap-4 items-center flex-wrap mb-4">
-        <Link href="/?view=library" className="text-accent">{batchTitle ?? title} · 更新至第 {latest} 集</Link>
-        <button onClick={()=>save(data=>({...data,entries:{...data.entries,[id]:{...data.entries[id],ignored:latest}}}),true)}>忽略本次更新</button>
+    {Array.from(updates.values()).map(card=>card.batchKey &&
+      <div key={card.batchKey} className="flex gap-4 items-center flex-wrap mb-4">
+        <FollowReminder card={card} library={library}/>
+        <button onClick={()=>save(data=>({...data,entries:{...data.entries,[card.batchKey!]:{...data.entries[card.batchKey!],ignored:card.latest}}}),true)}>忽略本次更新</button>
       </div>)}
     {current.length>0 && <section className="mb-8">
       <div className="flex items-center gap-4 mb-4">

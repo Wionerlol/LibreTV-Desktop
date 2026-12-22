@@ -94,3 +94,17 @@ it('rechecks the current director and variant even after a manual match',()=>{
     expect(clearMatch(row,item,{...detail,videoInfo:{...detail.videoInfo,...change}},true)).toBe(false);
   }
 });
+
+it('keeps reused addresses out of quick resume until the new episode has independent evidence',async()=>{
+  const episodes=['https://example.invalid/slot'];
+  const origin=await viewingOrigin({...saved,episodeUrls:episodes,mediaUrl:episodes[0],totalEpisodes:1,episodeIndex:0});
+  const old={...saved,origin,eligible:true,episodeLabel:'S02E07',watched:true};
+  const detail={videoInfo:{sourceKey:'s',sourceName:'站点',title:item.name},episodes,episodeInfo:[{label:'S02E09'}]};
+  const result=await resolveEpisodes(item,detail,[old]);
+  expect(result).toMatchObject({reused:[true],watched:[false],index:-1});
+  expect(result!.origins[0]).not.toBe(origin);
+  const recent={...old,watched:false,episodeLabel:'S02E09',address:origin,origin:result!.origins[0]};
+  expect(await resolveEpisodes(item,detail,[recent,old])).toMatchObject({reused:[false],current:recent,index:0});
+  detail.episodeInfo[0].label='S02E07';
+  expect(await resolveEpisodes(item,detail,[recent,old])).toMatchObject({origins:[origin],watched:[true]});
+});

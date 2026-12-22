@@ -1,9 +1,9 @@
 import { adjacentSeasons } from './catalog';
-import { metadataConflict, episodeFits } from './catalog-playback';
+import { metadataConflict, episodeFits, inspectEpisodes } from './catalog-playback';
 import { atSeasonEnd, episodeNumber } from './episode-label';
 import { canonicalKey, seasonKey, type Library } from './library';
 import type { VideoDetail } from './types';
-import { viewingOrigin, type Viewing } from './viewing';
+import { type Viewing } from './viewing';
 
 export type Released = { key:string; title:string; origins:string[] };
 
@@ -30,21 +30,20 @@ export function linkedSources(data:Library,id:string,through=false) {
 // Only unique, contiguous numbered episodes from this edition count.
 // Exclude known specials. Gaps, unknown labels and corrections require review.
 export async function releasedSeason(data:Library,id:string,detail:VideoDetail,
-    bindings:(origins:string[])=>Promise<Viewing['binding'][]>,through?:string):Promise<Released>{
+    bindings:(origins:string[])=>Promise<Viewing['binding'][]>,through?:string, rows?:Viewing[]):Promise<Released>{
   const [sourceKey,vodId]=JSON.parse(id);
   const link=data.sources?.[id];
   const title=detail.videoInfo.title?.trim();
   if(!title || sourceKey!==detail.videoInfo.sourceKey || link && metadataConflict(link.proof ?? link,detail))
     throw Error('片源资料已变化');
-  const origins=await Promise.all(detail.episodes.map((mediaUrl,episodeIndex)=>viewingOrigin({
-    sourceKey,vodId,title,episodeIndex,totalEpisodes:detail.episodes.length,mediaUrl,episodeUrls:detail.episodes,
-  })));
+  const items=await inspectEpisodes(sourceKey,vodId,detail,rows);
+  const origins=items.map(item=>item.origin);
   const rules=await bindings(origins);
   const order=origins.map((origin,i)=>({origin,i,n:episodeNumber(detail.episodeInfo?.[i]?.label)}))
     .filter(item=>item.n?.episode && item.n.season!==0).sort((a,b)=>a.n!.episode-b.n!.episode);
   const end=order.at(-1);
   if(!end || !atSeasonEnd(detail,end.i,rules) || order.some(({i})=>
-      !detail.episodes[i] || link && !episodeFits(link.proof ?? link,detail,i)))throw Error('季集或剪辑待核对');
+      items[i].reused || !detail.episodes[i] || link && !episodeFits(link.proof ?? link,detail,i)))throw Error('季集或剪辑待核对');
   const count=through ? order.findIndex(item=>item.origin===through)+1 : order.length;
   if(!count)throw Error('所选集已变化');
   return {key:seasonKey(data,id),title,origins:order.slice(0,count).map(item=>item.origin)};

@@ -6,9 +6,8 @@ import { useLibrary } from './library-actions';
 import { api } from '@/lib/client-api';
 import { enabledSource } from '@/lib/store';
 import { releasedSeason } from '@/lib/released';
-import { metadataConflict } from '@/lib/catalog-playback';
 import { readLibrary, rowKey, sourceId } from '@/lib/library';
-import { observeRelease, followChange, numberedSeries, updateOrigins } from '@/lib/follow';
+import { followSource, observeRelease, followChange, numberedSeries, updateOrigins } from '@/lib/follow';
 import { followStatus, retryFollow } from '@/lib/follow-status';
 import { listViewings, viewingDb } from '@/lib/viewing';
 
@@ -31,11 +30,14 @@ export function FollowChecks() {
         for (const [key, entry] of Object.entries(readLibrary().entries)) {
           if (entry.follow) failed.add(key);
         }
-        for (const row of await listViewings()) {
+        const rows=await listViewings();
+        const bindings=async (ids:string[])=>
+          (await viewingDb.rules.bulkGet(ids)).map(rule=>rule?.revisions.at(-1)?.target);
+        for (const row of rows) {
           if (controller.signal.aborted) return;
           const snapshot=readLibrary();
           const key = rowKey(snapshot,row);
-          if (!row.main || row.totalEpisodes < 2 || seen.has(key)) continue;
+          if (!row.main || seen.has(key) || row.totalEpisodes<2 && !snapshot.entries[key]?.follow) continue;
           seen.add(key);
           const entry = snapshot.entries[key];
           if (!entry || entry.follow === false || !entry.follow && (!row.sustained || entry.removed)) continue;
@@ -45,10 +47,10 @@ export function FollowChecks() {
             const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
             const detail = await api.detail(row.vodId, source, signal);
             const link=snapshot.sources?.[sourceId(row)];
-            if(link && metadataConflict(link.proof ?? link,detail))continue;
-            const series = await numberedSeries(row, detail);
+            const release=await releasedSeason(snapshot,sourceId(row),detail,bindings,undefined,rows);
+            const series = await numberedSeries(row,detail,release.origins);
             if (signal.aborted || !series || enabledSource(row.sourceKey) !== source) continue;
-            const origins = await updateOrigins(row, entry, detail.episodes, series.reversed);
+            const origins = await updateOrigins(row, entry, detail.episodes, series.reversed, release.origins);
             if (signal.aborted || enabledSource(row.sourceKey) !== source) continue;
             const revision=(await viewingDb.rules.get(row.origin))?.revisions.at(-1);
             if(revision?.target!==row.binding || revision?.shared?.work!==row.sharedWork || signal.aborted)continue;
@@ -56,8 +58,8 @@ export function FollowChecks() {
             const fresh = current.entries[key];
             if (rowKey(current,row)!==key || JSON.stringify(current.seasons)!==JSON.stringify(snapshot.seasons) ||
                 JSON.stringify(current.sources?.[sourceId(row)])!==JSON.stringify(link) ||
-                !fresh || fresh.added !== entry.added || fresh.follow !== entry.follow ||
-                fresh.ignored !== entry.ignored || fresh.latest !== entry.latest || series.count < (fresh.latest ?? 0)) continue;
+                !fresh || JSON.stringify(fresh)!==JSON.stringify(entry) ||
+                series.count < Math.max(fresh.observed ?? 0,fresh.latest ?? 0,fresh.ignored ?? 0)) continue;
             const next = followChange(fresh, row, series, Date.now());
             const updated = origins && next.latest === series.count ? { ...next, updateOrigins: origins } : next;
             if (updated !== fresh && !save(data => ({ ...data, entries: { ...data.entries, [key]: updated } }))) break;
@@ -70,9 +72,7 @@ export function FollowChecks() {
           const snapshot=readLibrary();
           const entry=snapshot.entries[key];
           if(!entry?.follow)continue;
-          const ref=Object.values(snapshot.seasons ?? {}).find(route=>route?.next===key)?.toSource ??
-            snapshot.seasons?.[key]?.fromSource ??
-            Object.keys(snapshot.sources ?? {}).find(id=>snapshot.sources?.[id]?.subject===key);
+          const ref=followSource(snapshot,key);
           if(!ref)continue;
           try {
             const [sourceKey,vodId]=JSON.parse(ref);
@@ -80,8 +80,7 @@ export function FollowChecks() {
             if(!source)continue;
             const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(8000)]);
             const detail=await api.detail(vodId,source,signal);
-            const {origins}=await releasedSeason(snapshot,ref,detail,async ids=>
-              (await viewingDb.rules.bulkGet(ids)).map(rule=>rule?.revisions.at(-1)?.target));
+            const {origins}=await releasedSeason(snapshot,ref,detail,bindings,undefined,rows);
             const current=readLibrary();
             if(signal.aborted || enabledSource(sourceKey)!==source ||
                JSON.stringify(snapshot.seasons)!==JSON.stringify(current.seasons) ||

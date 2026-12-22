@@ -27,6 +27,9 @@ export function DownloadSelection({ payload, existing, onStart, onClose }: {
   return <section className="space-y-4 text-content">
     <h3>{payload.workTitle ?? payload.title}</h3>
     <p className="text-xs text-muted">{payload.sourceKey || '当前片源'} · {payload.format ?? 'MP4'} · {active && active !== 'auto' ? active.cut : '当前版本'} · 画质、大小未知</p>
+    {plan.some(row => row.episode.origin?.independent) && <p className="text-xs text-muted">
+      {payload.trial ? '试播版本' : '与原记录的对应关系无法确认，相关文件'}下载后单独保存进度。
+    </p>}
     {episodes.length > 1 && <fieldset disabled={busy} className="space-y-3">
       <div className="flex flex-wrap gap-2">
         {[3, 5, 10].map(n => {
@@ -56,7 +59,7 @@ export function DownloadSelection({ payload, existing, onStart, onClose }: {
               anchor.current = i;
               select(selected.includes(i) ? selected.filter(n => n !== i) : [...selected, i]);
             }
-          }}>{describe(i)}{ep.released===false?' · 未发布':!ep.url?' · 缺源':existing.has(ep.url)?' · 已有':
+          }}>{describe(i)}{ep.released===false?' · 未发布':!ep.url?' · 缺源':existing.has(ep.origin?.expectedOrigin ?? ep.url)?' · 已有':
             !season.includes(i)?' · 单独选择':ep.inProgress?' · 在看':ep.watched?' · 已看':''}</button>)}
       </div>
     </fieldset>}

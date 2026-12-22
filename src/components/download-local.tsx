@@ -4,21 +4,16 @@ import { useEffect, useRef, useState } from 'react';
 import type { DownloadTaskEntry } from '@/lib/db';
 import { getDesktopDownloadBridge } from '@/lib/desktop-download-target';
 import { startViewing } from '@/lib/viewing';
+import { verifiedDownloadInput, type DownloadOrigin } from '@/lib/download-selection';
 
-export interface DownloadOrigin {
-  sourceKey: string;
-  vodId: string;
-  title: string;
-  episodeIndex: number;
-  episodeLabel?: string;
-  totalEpisodes: number;
-}
+export type { DownloadOrigin } from '@/lib/download-selection';
 
 export type SavedDownload = DownloadTaskEntry & { origin?: DownloadOrigin };
 
 export function LocalPlayer({ task, onBack }: { task: SavedDownload; onBack: () => void }) {
   const video = useRef<HTMLVideoElement>(null);
   const [error, setError] = useState('');
+  const [independent, setIndependent] = useState(false);
   const [ready, setReady] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -37,9 +32,12 @@ export function LocalPlayer({ task, onBack }: { task: SavedDownload; onBack: () 
         return;
       }
       if (stopped) return bridge.release?.(id);
-      const session = startViewing(task.origin
-        ? { ...task.origin, mediaUrl: task.url, episodeUrls: Object.assign([], { [task.origin.episodeIndex]: task.url }) }
-        : { sourceKey: 'local', vodId: task.id, title: task.title, mediaUrl: task.id, episodeIndex: 0, totalEpisodes: 1 });
+      const input = await verifiedDownloadInput(task);
+      if (stopped) return;
+      setIndependent(!input);
+      const session = startViewing(input ?? {
+        sourceKey: 'local', vodId: task.id, title: task.title, mediaUrl: task.id, episodeIndex: 0, totalEpisodes: 1,
+      });
       const position = await session.restore();
       if (stopped) return;
       document.querySelectorAll('video').forEach(item => { if (item !== element) item.pause(); });
@@ -74,6 +72,7 @@ export function LocalPlayer({ task, onBack }: { task: SavedDownload; onBack: () 
   return <section className="space-y-3">
     <button className="btn-ghost" onClick={onBack}>返回下载</button>
     <h3 className="text-content">{task.title}</h3>
+    {independent && <p className="text-xs text-muted">无法确认与在线版本的对应关系，本地进度单独保存。</p>}
     <video controls ref={video} className="w-full aspect-video bg-black rounded-xl" />
     {!ready && !error && <p role="status">正在核对本地文件…</p>}
     {error && <p role="alert" className="text-sm">{error}</p>}

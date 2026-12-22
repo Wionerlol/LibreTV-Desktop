@@ -37,17 +37,19 @@ export function subjectToItem(subject: BangumiSubject): DoubanItem | undefined {
   const title = subject.name_cn || subject.name;
   const cover = subject.images?.large || subject.images?.common || subject.images?.medium;
   if (!subject.id || !title || !cover) return undefined;
-  const score = subject.rating?.score ?? 0;
+  const score = subject.rating?.score;
+  const rating = typeof score==='number' && score>0 && score<=10 ? score.toFixed(1) : undefined;
   const year = Number(subject.air_date?.slice(0,4));
   const votes = subject.rating?.total;
   return {
     ...(Number.isInteger(year) && year > 1800 && year < 3000 ? { year } : {}),
-    ...(score > 0 && votes && Number.isSafeInteger(votes) && votes > 0 ? { votes } : {}),
+    ...(rating && votes && Number.isSafeInteger(votes) && votes > 0 ? { votes } : {}),
     ...(typeof subject.summary === 'string' && subject.summary ? { summary: subject.summary.slice(0,2000) } : {}),
     id: String(subject.id),
     title,
     cover,
-    rating: score > 0 ? score.toFixed(1) : undefined,
+    rating,
+    ...(!rating && (score!==0 || !!votes) ? {ratingUnknown:true} : {}),
     isTv: true,
   };
 }
@@ -79,6 +81,8 @@ export async function fetchBangumiCalendar(signal?: AbortSignal): Promise<Record
   const days = groupCalendarByWeekday(Array.isArray(raw) ? raw : []);
   if (Object.keys(days).length === 0) throw new Error('Bangumi 放送表数据为空');
 
+  const retrieved = Date.now();
+  for (const items of Object.values(days)) for (const item of items) item.retrieved = retrieved;
   setCache(BANGUMI_API, days, CACHE_TTL);
   return days;
 }

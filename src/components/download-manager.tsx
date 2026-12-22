@@ -5,8 +5,8 @@ import { DownloadSelection } from './download-selection';
 import { LocalPlayer, type SavedDownload } from './download-local';
 import { episodeLabel } from '@/lib/episode-label';
 import { readLibrary, seasonEntry } from '@/lib/library';
-import { listViewings, timeline, viewingDb, viewingOrigin } from '@/lib/viewing';
-import { downloadProgress, type DownloadEpisode } from '@/lib/download-selection';
+import { projectViewings, mediaMatches, resolveMediaOrigin, timeline, viewingDb, type MediaProof } from '@/lib/viewing';
+import { downloadProgress, sameDownload, verifiedDownloadInput, type DownloadEpisode } from '@/lib/download-selection';
 import { Drawer } from './drawer';
 import { Icon } from './icon';
 import { useToast } from './toast';
@@ -40,6 +40,8 @@ export const DOWNLOADS_UPDATED_EVENT = 'libretv:downloads-updated';
 
 export interface AddDownloadPayload extends DownloadEpisode {
   episodes?: DownloadEpisode[];
+  proof?: MediaProof;
+  trial?: boolean;
   current?: number;
   sourceKey?: string;
   vodId?: string;
@@ -65,7 +67,7 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
   const [filter, setFilter] = useState('全部');
   const [saving, setSaving] = useState(new Set<string>());
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const pending = useRef(new Set<string>());
+  const pending = useRef(new Set<SavedDownload>());
   const selectionVersion = useRef(0);
   const close = useCallback(() => {
     selectionVersion.current++;
@@ -220,26 +222,34 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
   const add = useCallback(async (detail: AddDownloadPayload, index: number) => {
     const episode = detail.episodes?.[index] ?? detail;
     const format = detail.format ?? 'MP4';
-    if (pending.current.has(episode.url)) return;
-    pending.current.add(episode.url);
     const id = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const unique = detail.episodes?.filter(item => item.url === episode.url).length === 1;
+    const desktop = !!getDesktopDownloadBridge();
+    // Browser save pickers require the original click stack.
+    const webOrigin = !desktop && detail.sourceKey && detail.vodId &&
+      detail.episodes?.filter(item => item.url === episode.url).length === 1 ? {
+        sourceKey: detail.sourceKey, vodId: detail.vodId, title: detail.workTitle ?? detail.title,
+        episodeIndex: index, episodeLabel: episode.episodeLabel, totalEpisodes: detail.episodes.length,
+        proof: detail.proof, independent: detail.trial,
+      } : undefined;
     const entry: SavedDownload = {
       id, url: episode.url, title: episode.title, format,
       status: 'waiting', finished: 0, total: 0, errorNum: 0,
       createdAt: Date.now(), updatedAt: Date.now(),
-      origin: unique && detail.sourceKey && detail.vodId ? {
-        sourceKey: detail.sourceKey, vodId: detail.vodId, title: detail.workTitle ?? detail.title,
-        episodeIndex: index, episodeLabel: episode.episodeLabel, totalEpisodes: detail.episodes!.length,
-      } : undefined,
+      origin: episode.origin ?? webOrigin,
     };
+    if ([...pending.current].some(task => entry.origin ? sameDownload(task,entry) :
+      !task.origin && task.url === entry.url)) return;
+    pending.current.add(entry);
     let target: SaveTarget | undefined;
     try {
-      if (getDesktopDownloadBridge() && await db.downloads.filter(t => t.url === entry.url).first()) {
+      if (desktop && await db.downloads.filter(t => sameDownload(t,entry)).first()) {
         toast('此版本已有下载记录，请在下载管理中查看', 'info');
         return;
       }
       target = await pickSaveTarget(`${entry.title}.${format.toLowerCase()}`, { taskId: id });
+      if (desktop && entry.origin && !entry.origin.independent && !await verifiedDownloadInput(entry)) {
+        throw new Error('版本或关联已变化，请重新核对下载范围');
+      }
       await db.downloads.add(entry);
       queuedTargets.current.set(id, target);
       refresh();
@@ -250,7 +260,7 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
       if (err instanceof UserCancelledError) toast('已取消下载', 'info');
       else toast(err instanceof Error ? err.message : '无法加入下载队列，请检查保存位置和本地存储', 'error');
     } finally {
-      pending.current.delete(episode.url);
+      pending.current.delete(entry);
     }
   }, [refresh, scheduleNext, toast]);
 
@@ -267,24 +277,38 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
       const prepare = async () => {
         if (!detail.sourceKey || !detail.vodId || !detail.episodes?.length) return detail;
         const episodeUrls = detail.episodes.map(item => item.url);
-        const origins = await Promise.all(detail.episodes.map((ep, i) => viewingOrigin({
-          sourceKey: detail.sourceKey!, vodId: detail.vodId!, title: detail.title,
-          episodeIndex: i, totalEpisodes: episodeUrls.length, mediaUrl: ep.url, episodeUrls,
-        })));
-        // All entry points use the same committed facts, including corrected
-        // labels, aligned providers and playback that began in an older session.
-        const [rows,rules] = await viewingDb.transaction('r', viewingDb.facts, viewingDb.rules,
-          () => Promise.all([listViewings(), viewingDb.rules.bulkGet(origins)]));
+        const [facts, rules] = await viewingDb.transaction('r', viewingDb.facts, viewingDb.rules,
+          () => Promise.all([viewingDb.facts.toArray(), viewingDb.rules.toArray()]));
+        const rows = projectViewings(facts,rules);
+        const revisions = new Map(rules.map(rule => [rule.origin, rule.revisions.at(-1)]));
+        const inputs = detail.episodes.map((ep, i) => ({
+          sourceKey: detail.sourceKey!, vodId: detail.vodId!, title: detail.workTitle ?? detail.title,
+          episodeIndex: i, totalEpisodes: episodeUrls.length, episodeLabel: ep.episodeLabel, proof: detail.proof,
+        }));
+        const origins = await Promise.all(inputs.map((input, i) => resolveMediaOrigin({
+          ...input, mediaUrl: episodeUrls[i], episodeUrls,
+        }, rows)));
         const library = readLibrary();
-        const source = seasonEntry(library,JSON.stringify([detail.sourceKey,detail.vodId]));
+        const sourceId = JSON.stringify([detail.sourceKey,detail.vodId]);
+        const source = seasonEntry(library,sourceId);
+        // Legacy progress may predate per-playback evidence. A confirmed
+        // catalog association can still rule out a recycled provider ID.
+        const known = library.sources?.[sourceId]?.proof;
+        const conflict = known && !mediaMatches({
+          title: known.title, proof: { year: known.year?.toString(), director: known.directors },
+        }, { title: detail.workTitle ?? detail.title, proof: detail.proof });
         const progress = downloadProgress(rows,library);
         const episodes = detail.episodes.map((ep, i) => {
-          const revision = rules[i]?.revisions.at(-1);
+          const independent = !!detail.trial || !!conflict || episodeUrls.indexOf(ep.url) !== episodeUrls.lastIndexOf(ep.url);
+          const revision = independent ? undefined : revisions.get(origins[i]);
           const binding = revision?.target;
           const key = revision?.shared?.key ?? timeline(origins[i],binding);
           const title = detail.workTitle && episodeUrls.length > 1
             ? detail.workTitle + ' ' + episodeLabel(i, ep.episodeLabel, binding) : ep.title;
-          return { ...ep, binding, title, ...progress(key,origins[i],binding === null ? undefined : source) };
+          const origin = { ...inputs[i], binding, expectedOrigin: origins[i], expectedTimeline: key, independent };
+          const current = independent ? { watched: false, inProgress: false } :
+            progress(key,origins[i],binding === null ? undefined : source);
+          return { ...ep, binding, title, origin, ...current };
         });
         return { ...detail, episodes };
       };
@@ -410,10 +434,14 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
     const key = task.origin ? JSON.stringify([task.origin.sourceKey, task.origin.vodId]) : task.id;
     groups.set(key, [...groups.get(key) ?? [], task]);
   }
+  const existing = new Set<string>();
+  for (const ep of selection?.episodes ?? []) {
+    if (tasks.some(task => sameDownload(task,ep))) existing.add(ep.origin?.expectedOrigin ?? ep.url);
+  }
   return (
     <Drawer open={isOpen} onClose={close} title={selection ? '确认下载' : local ? '本地播放' : '下载管理'}
       width={local ? 'max-w-5xl' : 'max-w-lg'}>
-      {selection ? <DownloadSelection key={selectionVersion.current} payload={selection} existing={new Set(tasks.map(t => t.url))}
+      {selection ? <DownloadSelection key={selectionVersion.current} payload={selection} existing={existing}
         onClose={close} onStart={async indices => {
           for (const index of indices) await add(selection, index);
           setSelection(undefined);

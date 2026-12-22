@@ -1,11 +1,19 @@
+import { episodeNumber } from './episode-label';
+import type { VideoInfo } from './types';
 import Dexie, { type EntityTable } from 'dexie';
 import type { HistoryEntry } from './db';
 
 export type Binding = { work: string; season: number; episode: number; cut: string };
 type Target = Binding | null | 'auto';
 type Intent = 'resume' | 'rewatch' | 'trial';
-type Input = Pick<HistoryEntry, 'sourceKey' | 'vodId' | 'title' | 'pic' | 'episodeIndex' | 'totalEpisodes'> & {
+export type MediaProof = {title?:string; year?:string; director?:string; cut?:string};
+export type Input = Pick<HistoryEntry, 'sourceKey' | 'vodId' | 'title' | 'pic' | 'episodeIndex' | 'totalEpisodes'> & {
   episodeLabel?: string;
+  proof?: MediaProof;
+  expectedOrigin?: string;
+  expectedTimeline?: string;
+  nextLabel?: string;
+  episodeLabels?: (string|undefined)[];
   nextIndex?: number;
   mediaUrl: string;
   episodeUrls?: string[];
@@ -13,6 +21,9 @@ type Input = Pick<HistoryEntry, 'sourceKey' | 'vodId' | 'title' | 'pic' | 'episo
 type Interval = [number, number];
 type Facts = HistoryEntry & {
   origin: string;
+  address?: string;
+  regularCount?: number;
+  proof?: MediaProof;
   episodeLabel?: string;
   nextOrigin?: string;
   rewatchRound?: boolean;
@@ -64,6 +75,82 @@ export function viewingOrigin(input: Input) {
     urls.indexOf(input.mediaUrl) === urls.lastIndexOf(input.mediaUrl);
   return digest([input.sourceKey, input.vodId, input.mediaUrl,
     unique ? null : [urls, input.episodeIndex, input.totalEpisodes]]);
+}
+
+const edition = /导演剪辑版?|加长版|删减版|特别版|完整版|剧场版|预告片?|解说|花絮|片段|抢先|枪版|精编|番外|特辑|trailer|teaser|extended cut|director['’]s cut/ig;
+function cuts(...parts:(string|undefined)[]) {
+  return [...new Set(parts.join(' ').toLowerCase().match(edition))].sort().join(' ');
+}
+
+// Keep descriptive evidence only. Never store an upstream response, URL or credentials.
+export function mediaProof(info?:Partial<VideoInfo>):MediaProof {
+  const text=(value?:string)=>safeText(value) ? value.trim() || undefined : undefined;
+  return {title:text(info?.title),year:text(info?.year),director:text(info?.director),
+    cut:cuts(info?.typeName,info?.remarks) || undefined};
+}
+
+type Evidence = Pick<Viewing,'title'|'episodeLabel'|'proof'|'binding'>;
+export function mediaMatches(saved:Evidence,target:Evidence) {
+  const title=(item:Evidence)=>(item.proof?.title || item.title).trim();
+  if(title(saved)!==title(target))return false;
+  const a=saved.proof,b=target.proof;
+  if(a?.year && b?.year && a.year!==b.year)return false;
+  const directors=(v:string)=>v.split(/[、,，/|\s]+/).filter(Boolean);
+  if(a?.director && b?.director && !directors(a.director).some(name=>directors(b.director!).includes(name)))return false;
+  if((a?.cut ?? '')!==(b?.cut ?? '') || cuts(saved.episodeLabel)!==cuts(target.episodeLabel))return false;
+  const label=(item:Evidence)=>item.episodeLabel?.trim().replace(/^正片$/,'') ?? '';
+  if(label(saved)===label(target))return true;
+  const before=episodeNumber(saved.episodeLabel);
+  const after=episodeNumber(target.episodeLabel);
+  if(!after)return false;
+  if(before && before.episode===after.episode && before.season===after.season)return true;
+  const correction=saved.binding;
+  return !!correction && correction!=='auto' && correction.episode===after.episode && correction.season===after.season;
+}
+
+// Keep the original digest for compatible history and corrections. A reused
+// address gets a separate identity without rewriting existing facts or rules.
+export async function resolveMediaOrigin(input:Input,rows?:Viewing[]) {
+  const address=await viewingOrigin(input);
+  const records=(rows ?? await listViewings()).filter(r=>r.origin===address || r.address===address);
+  const groups=new Map<string,Viewing[]>();
+  for(const row of records){
+    const group=groups.get(row.origin) ?? [];
+    group.push(row);
+    groups.set(row.origin,group);
+  }
+  const compatible:string[]=[];
+  const confirmed:string[]=[];
+  let original=false;
+  for(const [origin,group] of groups){
+    const active=group.filter(r=>r.eligible || r.main);
+    const anchors=active.length ? active : group.filter(r=>r.intent!=='trial' || r.binding && r.binding!=='auto');
+    if(!anchors.length)continue;
+    if(origin===address)original=true;
+    if(!matchesHistory(anchors,input))continue;
+    compatible.push(origin);
+    // A short play during a metadata outage must not shadow either known edition.
+    if(anchors.some(r=>(!input.proof?.director || r.proof?.director) &&
+        (!input.proof?.year || r.proof?.year)))confirmed.push(origin);
+  }
+  if(confirmed.length===1)return confirmed[0];
+  if(compatible.length===1)return compatible[0];
+  if(!original && !compatible.length)return address;
+  // More than one edition fits a partial response. Never fall back to
+  // whichever edition happened to claim the original address first.
+  const n=episodeNumber(input.episodeLabel);
+  const proof=input.proof;
+  return digest(['media-v2',address,(proof?.title || input.title).trim(),
+    n ? [n.season,n.episode] : input.episodeLabel?.trim(),proof?.year,proof?.director,cuts(input.episodeLabel,proof?.cut)]);
+}
+
+// After a provider repairs a label, both its original label and the confirmed
+// target are valid. Always retain the first label as evidence across sessions.
+function matchesHistory(records:Viewing[],input:Input) {
+  if(!records.length)return true;
+  const first=records.reduce((a,b)=>a.sequence<b.sequence?a:b);
+  return mediaMatches(first,input) && records.every(row=>mediaMatches(
+    first.binding && first.binding!=='auto' ? {...row,episodeLabel:first.episodeLabel} : row,input));
 }
 
 export function timeline(origin: string, binding?: Target) {
@@ -250,12 +337,29 @@ export function viewingStatus(intervals: Interval[], duration: number, position:
   return { watched, sustained };
 }
 
+// A provider list can contain specials. Only persist a regular-season
+// baseline when every slot can be classified without guessing.
+function regularCount(input:Input) {
+  const labels=input.episodeLabels;
+  const current=episodeNumber(input.episodeLabel);
+  if(!labels || labels.length!==input.totalEpisodes || !current?.episode || current.season===0)return;
+  const episodes=new Set<number>();
+  for(const label of labels){
+    const n=episodeNumber(label);
+    if(n?.season===0 || !n && /^(?:特别篇|番外|剧场版|SP)\s*\d*$/i.test(label?.trim() ?? ''))continue;
+    if(!n?.episode || n.season!==current.season || episodes.has(n.episode))return;
+    episodes.add(n.episode);
+  }
+  if(episodes.has(current.episode) && episodes.size===Math.max(...episodes))return episodes.size;
+}
+
 let current: symbol | undefined;
 // Serialize snapshots across player replacements, including delayed origin hashes.
 let pendingWrites = Promise.resolve();
 export function startViewing(input: Input, intent: Intent = 'resume', resumeEvent?: string) {
   // Sessions may be created before a decoder exists. Start the async work
   // only when a caller is ready to handle failures.
+  const count=regularCount(input);
   let originPromise: Promise<string> | undefined;
   let nextPromise: Promise<string> | undefined;
   let cachedIndex: number | undefined;
@@ -263,15 +367,23 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
     const i = input.nextIndex;
     if (i === undefined || !input.episodeUrls?.[i] || i === input.episodeIndex) return;
     if (i !== cachedIndex) { cachedIndex=i; nextPromise=undefined; }
-    return nextPromise ??= viewingOrigin({...input, episodeIndex:i, mediaUrl:input.episodeUrls[i]});
+    return nextPromise ??= resolveMediaOrigin({...input, episodeLabel:input.nextLabel, episodeIndex:i, mediaUrl:input.episodeUrls[i]});
   }
-  const readOrigin = () => originPromise ??= viewingOrigin(input);
+  const readOrigin = () => originPromise ??= resolveMediaOrigin(input);
+  function verify(origin:string,key:string,rows:Viewing[]) {
+    if(input.expectedOrigin && input.expectedOrigin!==origin ||
+       input.expectedTimeline && input.expectedTimeline!==key ||
+       !matchesHistory(rows.filter(r=>r.origin===origin && r.eligible),input))
+      throw Error('媒体归属或时间线已变化，请重新核对');
+  }
   async function previous() {
     await pendingWrites;
     const origin = await readOrigin();
     const rule = await viewingDb.rules.get(origin);
     const key = rule?.revisions.at(-1)?.shared?.key ?? timeline(origin, rule?.revisions.at(-1)?.target);
-    return (await listViewings()).find(r => r.timeline === key &&
+    const rows=await listViewings();
+    verify(origin,key,rows);
+    return rows.find(r => r.timeline === key &&
       (resumeEvent ? r.id === resumeEvent && r.origin === origin && r.eligible : r.main));
   }
   return {
@@ -302,11 +414,13 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
         dirty = false;
         queue = pendingWrites = pendingWrites.then(async () => {
           const origin = await readOrigin();
+          const address=await viewingOrigin(input);
           const successor = await nextOrigin();
           await viewingDb.transaction('rw', viewingDb.facts, viewingDb.rules, async () => {
             const rows = await listViewings();
             const rule = await viewingDb.rules.get(origin);
             const key = rule?.revisions.at(-1)?.shared?.key ?? timeline(origin, rule?.revisions.at(-1)?.target);
+            verify(origin,key,rows);
             const selected = intent === 'resume' && resumeEvent && !seeking
               ? rows.find(r => r.id === resumeEvent && r.origin === origin && r.timeline === key && r.eligible)
               : undefined;
@@ -325,6 +439,9 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
             const { sourceKey, vodId, title, pic, episodeIndex, totalEpisodes } = input;
             await viewingDb.facts.put({
               id: eventId, origin, sourceKey, vodId, title, pic, episodeIndex, totalEpisodes,
+              regularCount:count,
+              address:origin!==address ? address : undefined,
+              proof:input.proof,
               nextOrigin: successor ?? (prior?.origin === origin ? prior.nextOrigin : undefined),
               episodeLabel: safeText(input.episodeLabel) ? input.episodeLabel : undefined,
               rewatchRound: !trial && (same?.rewatchRound || (intent === 'rewatch' && !seeking) ||
@@ -400,7 +517,11 @@ const validRule = (rule: Rule) => validOrigin(rule?.origin) && only(rule, ['orig
       only(r.target, ['work', 'season', 'episode', 'cut']) && safeText(r.target.work) && safeText(r.target.cut)));
 const validFact = (row: Facts) => validOrigin(row?.origin) && uuid(row.id) && uuid(row.round) &&
   only(row, ['id','origin','sourceKey','vodId','title','pic','sourceUrl','episodeIndex','totalEpisodes',
-    'episodeLabel','nextOrigin','rewatchRound','sequence','timestamp','duration','playbackPosition','round','intent','intervals','eligible','sustained','watched']) &&
+    'address','regularCount','proof','episodeLabel','nextOrigin','rewatchRound','sequence','timestamp','duration','playbackPosition','round','intent','intervals','eligible','sustained','watched']) &&
+  (row.regularCount===undefined || Number.isSafeInteger(row.regularCount) && row.regularCount>0 && row.regularCount<=row.totalEpisodes) &&
+  (row.address===undefined || validOrigin(row.address)) &&
+  (row.proof===undefined || !!row.proof && typeof row.proof==='object' && !Array.isArray(row.proof) &&
+    only(row.proof,['title','year','director','cut']) && Object.values(row.proof).every(v=>v===undefined || safeText(v))) &&
   (row.nextOrigin === undefined || validOrigin(row.nextOrigin)) &&
   (row.episodeLabel === undefined || safeText(row.episodeLabel)) &&
   (row.rewatchRound === undefined || typeof row.rewatchRound === 'boolean') &&

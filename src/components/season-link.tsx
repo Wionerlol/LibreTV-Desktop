@@ -3,13 +3,13 @@
 import { useRouter } from 'next/navigation';
 import { useState, useEffect, useRef } from 'react';
 import { adjacentSeasons, seasonNumber } from '@/lib/catalog';
-import { metadataConflict, episodeFits } from '@/lib/catalog-playback';
+import { metadataConflict, episodeFits, inspectEpisodes } from '@/lib/catalog-playback';
 import { api } from '@/lib/client-api';
 import { atSeasonEnd, episodeNumber } from '@/lib/episode-label';
 import { readLibrary, sourceId, type Library } from '@/lib/library';
 import { enabledSource } from '@/lib/store';
 import { buildWatchUrl } from '@/lib/utils';
-import { viewingDb, viewingOrigin, type Viewing } from '@/lib/viewing';
+import { listViewings, mediaMatches, viewingDb, type Viewing } from '@/lib/viewing';
 import type { VideoDetail } from '@/lib/types';
 import { useLibrary } from './library-actions';
 
@@ -59,11 +59,54 @@ export function playbackConflict(data:Library,sourceKey:string,vodId:string,deta
   return metadataConflict(proof,detail) || !episodeFits(proof,detail,index);
 }
 
-function episodeOrigins(sourceKey:string, vodId:string, detail:VideoDetail) {
-  return Promise.all(detail.episodes.map((mediaUrl,episodeIndex) => viewingOrigin({
-    sourceKey,vodId,title:detail.videoInfo.title ?? '',episodeIndex,mediaUrl,
-    episodeUrls:detail.episodes,totalEpisodes:detail.episodes.length,
-  })));
+export { inspectEpisodes } from '@/lib/catalog-playback';
+
+type SwitchEvidence=Pick<Viewing,'title'|'episodeLabel'|'proof'|'binding'>;
+
+// A confirmed same-cut switch may reconcile different numbering formats,
+// never conflicting episode numbers, detached media, or different editions.
+export function compatibleSwitch(from:SwitchEvidence,to:SwitchEvidence) {
+  if(from.binding===null || to.binding===null)return false;
+  const a=episodeNumber(from.episodeLabel,from.binding);
+  const b=episodeNumber(to.episodeLabel,to.binding);
+  if(!a || !b)return !a && !b && mediaMatches(from,to);
+  if(a.episode!==b.episode || a.season!==undefined && b.season!==undefined && a.season!==b.season)return false;
+  // Only normalize numbered labels. Special-edition text remains evidence.
+  const normalize=(item:SwitchEvidence)=>episodeNumber(item.episodeLabel)
+    ? {...item,episodeLabel:String(a.episode)} : item;
+  return mediaMatches(normalize(from),normalize(to));
+}
+
+export function episodeHref(params:URLSearchParams,index:number,url:string,origin:string) {
+  const sp=new URLSearchParams(params);
+  const trial=(sp.get('mode') || sp.get('intent'))==='trial';
+  for (const key of ['position','mode','resumeEvent','intent'])sp.delete(key);
+  if(trial)sp.set('mode','trial');
+  sp.set('index',String(index));
+  sp.set('url',url);
+  sp.set('origin',origin);
+  return '/watch?'+sp;
+}
+
+// Called on both sides of preview decoding. Never let a stale provider
+// snapshot, correction, or origin-less transition supply a resume position.
+export async function verifyTransition(href:string,signal:AbortSignal,snapshot?:VideoDetail) {
+  const sp=new URLSearchParams(href.slice(href.indexOf('?')+1));
+  const sourceKey=sp.get('source'),vodId=sp.get('id'),origin=sp.get('origin');
+  if(!sourceKey || !vodId || !origin || signal.aborted)return;
+  const source=enabledSource(sourceKey);
+  if(!source)return;
+  const detail=snapshot ?? await api.detail(vodId,source,signal);
+  if(signal.aborted || detail.videoInfo.sourceKey!==sourceKey)return;
+  const items=await inspectEpisodes(sourceKey,vodId,detail);
+  const index=items.findIndex(item=>item.origin===origin);
+  if(index<0 || !detail.episodes[index] || detail.episodes[index]!==sp.get('url'))return;
+  const item=items[index];
+  const rule=await viewingDb.rules.get(origin);
+  if(signal.aborted || enabledSource(sourceKey)!==source)return;
+  if(sp.get('mode')!=='trial' && (item.reused ||
+    playbackConflict(readLibrary(),sourceKey,vodId,detail,index,item.prior)))return;
+  return {detail,index,origin,evidence:item.evidence,revision:rule?.revisions.at(-1)?.id,binding:rule?.revisions.at(-1)?.target};
 }
 
 export async function nextSeasonHref(sourceKey:string,vodId:string,signal:AbortSignal,currentOrigin?:string) {
@@ -83,9 +126,12 @@ export async function nextSeasonHref(sourceKey:string,vodId:string,signal:AbortS
   ]);
   if(signal.aborted || original.videoInfo.sourceKey!==sourceKey || original.videoInfo.title?.trim()!==from.title.trim() ||
      detail.videoInfo.sourceKey!==dest.sourceKey || detail.videoInfo.title?.trim()!==dest.title.trim())return;
-  const [before,after]=await Promise.all([
-    episodeOrigins(sourceKey,vodId,original),episodeOrigins(dest.sourceKey,dest.vodId,detail),
+  const rows=await listViewings();
+  const [beforeItems,afterItems]=await Promise.all([
+    inspectEpisodes(sourceKey,vodId,original,rows),inspectEpisodes(dest.sourceKey,dest.vodId,detail,rows),
   ]);
+  if([...beforeItems,...afterItems].some(item=>item.reused))return;
+  const before=beforeItems.map(item=>item.origin),after=afterItems.map(item=>item.origin);
   const rules=await viewingDb.rules.bulkGet([...before,...after]);
   if(signal.aborted || enabledSource(sourceKey)!==source || enabledSource(dest.sourceKey)!==target)return;
   const fresh=readLibrary();
@@ -99,7 +145,7 @@ export async function nextSeasonHref(sourceKey:string,vodId:string,signal:AbortS
   const last=numbers?.reduce((max,n)=>Math.max(max,n?.season===0 ? 0 : n?.episode ?? 0),0);
   const end=currentOrigin!==undefined ? before.indexOf(currentOrigin) :
     numbers?.findIndex(n=>n && n.season!==0 && n.episode===last) ?? -1;
-  if(end<0 || !atSeasonEnd(original,end,sourceBindings) || playbackConflict(fresh,sourceKey,vodId,original,end))return;
+  if(end<0 || !atSeasonEnd(original,end,sourceBindings) || playbackConflict(fresh,sourceKey,vodId,original,end,beforeItems[end].prior))return;
   const originalSeason=numbers?.[end]?.season;
   if(originalSeason!==undefined && fromSeason!==undefined && originalSeason!==fromSeason)return;
   const season=seasonNumber(dest.title);
@@ -112,7 +158,7 @@ export async function nextSeasonHref(sourceKey:string,vodId:string,signal:AbortS
   if(starts.length!==1)return;
   const index=starts[0];
   const url=detail.episodes[index];
-  if(detail.episodes.lastIndexOf(url)!==detail.episodes.indexOf(url) || playbackConflict(fresh,dest.sourceKey,dest.vodId,detail,index))return;
+  if(detail.episodes.lastIndexOf(url)!==detail.episodes.indexOf(url) || playbackConflict(fresh,dest.sourceKey,dest.vodId,detail,index,afterItems[index].prior))return;
   return buildWatchUrl({...dest,index,episodeUrl:url})+'&origin='+after[index];
 }
 

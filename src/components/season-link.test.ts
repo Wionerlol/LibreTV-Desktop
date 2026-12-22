@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from 'vitest';
-import { nextSeasonHref, playbackConflict } from './season-link';
+import { compatibleSwitch, episodeHref, inspectEpisodes, nextSeasonHref, playbackConflict, verifyTransition } from './season-link';
 import { atSeasonEnd } from '@/lib/episode-label';
 import { viewingOrigin, type Viewing } from '@/lib/viewing';
 
@@ -11,6 +11,7 @@ const fixture = vi.hoisted(() => ({
   },
   source:{key:'a',name:'A',url:'https://example.invalid'},
   rules:new Map<string,unknown>(),
+  rows:[] as Viewing[],
   detail:vi.fn(),
 }));
 vi.mock('@/lib/client-api',()=>({api:{detail:fixture.detail}}));
@@ -18,7 +19,7 @@ vi.mock('@/lib/store',()=>({enabledSource:()=>fixture.source}));
 vi.mock('@/lib/library',async (load)=>({...await load<typeof import('@/lib/library')>(),readLibrary:()=>fixture.library}));
 vi.mock('./library-actions',()=>({useLibrary:()=>({library:fixture.library})}));
 vi.mock('@/lib/viewing', async (load)=>({...await load<typeof import('@/lib/viewing')>(),
-  viewingDb:{rules:{bulkGet:async (keys:string[])=>keys.map(k=>fixture.rules.get(k))}}}));
+  listViewings:async()=>fixture.rows,viewingDb:{rules:{get:async(key:string)=>fixture.rules.get(key),bulkGet:async (keys:string[])=>keys.map(k=>fixture.rules.get(k))}}}));
 
 function detail(id:string) {
   return {videoInfo:{sourceKey:'a',sourceName:'A',title:'剧集 第'+id+'季'},
@@ -39,6 +40,7 @@ async function attempt(bindings:Viewing['binding'][]) {
 }
 beforeEach(()=>{
   fixture.rules.clear();
+  fixture.rows=[];
   fixture.detail.mockReset().mockImplementation(async id=>detail(id));
 });
 it('continues the original confirmed route',async()=>{
@@ -159,4 +161,75 @@ it('accepts a provider label repaired to the explicit episode, but rejects unrel
   expect(check('S01E09')).toBe(true);
   expect(check('S02E08')).toBe(true);
   expect(check('预告片')).toBe(true);
+});
+
+async function watchFixture(priorLabel?:string,binding?:Viewing['binding']){
+  const d=detail('1');
+  d.episodeInfo=[{label:'S01E08'},{label:'S01E09'}];
+  const original=await media('1',1);
+  if(priorLabel)fixture.rows=[{origin:original,episodeLabel:priorLabel,episodeIndex:1,
+    eligible:true,main:true,sourceKey:'a',vodId:'1',title:d.videoInfo.title,playbackPosition:960,binding} as Viewing];
+  fixture.detail.mockResolvedValue(d);
+  const params=new URLSearchParams({source:'a',id:'1',origin:'old',position:'1390',resumeEvent:'old'});
+  const target=(await inspectEpisodes('a','1',d))[1];
+  const href=()=>episodeHref(params,1,d.episodes[1],target.origin);
+  const inspect=()=>verifyTransition(href(),new AbortController().signal);
+  return {target,href,params,inspect,d,original};
+}
+
+it('does not resume episode seven on a manual or automatic jump to nine on a reused URL',async()=>{
+  const {target,href,inspect,original}=await watchFixture('S01E07');
+  expect(target.reused).toBe(true);
+  expect(target.origin).not.toBe(original);
+  expect(href()).toContain('origin='+target.origin);
+  expect(await inspect()).toBeUndefined();
+});
+
+it('preserves matching and newly confirmed identities but never transfers the previous episode offset',async()=>{
+  for(const {label,binding} of [{label:'S01E09',binding:undefined},
+    {label:'S01E07',binding:{...correction,episode:9}},{label:undefined,binding:undefined}]) {
+    fixture.rows=[];
+    const {target,href,inspect,original}=await watchFixture(label,binding);
+    expect(target.origin).toBe(original);
+    expect(target.reused).toBe(false);
+    expect(href()).not.toMatch(/position|resumeEvent/);
+    expect((await inspect())?.origin).toBe(original);
+  }
+});
+
+it('retains independent trial on a director conflict and resets the previous position',async()=>{
+  const {params,href,inspect,d}=await watchFixture('S01E09');
+  Object.assign(fixture.library.sources['["a","1"]'],{proof:{title:d.videoInfo.title,directors:'甲'}});
+  Object.assign(d.videoInfo,{director:'乙'});
+  try {
+    expect(await inspect()).toBeUndefined();
+    for(const flag of ['mode','intent']){
+      params.set(flag,'trial');
+      expect(href()).toContain('mode=trial');
+      expect(href()).not.toMatch(/position|resumeEvent/);
+      expect(await inspect()).toBeDefined();
+      params.delete(flag);
+    }
+  } finally { Reflect.deleteProperty(fixture.library.sources['["a","1"]'],'proof'); }
+});
+
+it('checks the latest label and source after preview decoding, including the next season',async()=>{
+  const {inspect,d}=await watchFixture('S01E09');
+  expect(await inspect()).toBeDefined();
+  d.episodeInfo[1].label='S01E10';
+  expect(await inspect()).toBeUndefined();
+  fixture.detail.mockImplementation(async id=>detail(id));
+  fixture.rows=[{...fixture.rows[0],origin:await media('2',0),title:detail('2').videoInfo.title,vodId:'2',episodeLabel:'S02E07'}];
+  expect(await nextSeasonHref('a','1',new AbortController().signal)).toBeUndefined();
+});
+
+it('rechecks both sides before carrying a position or returning to a previous version',()=>{
+  const from={title:'剧集',episodeLabel:'S01E09',proof:{director:'甲',year:'2020'}};
+  expect(compatibleSwitch(from,{...from,episodeLabel:'第9集'})).toBe(true);
+  expect(compatibleSwitch(from,{...from,episodeLabel:'S02E09'})).toBe(false);
+  expect(compatibleSwitch(from,{...from,episodeLabel:'S01E07'})).toBe(false);
+  expect(compatibleSwitch(from,{...from,episodeLabel:'预告片'})).toBe(false);
+  expect(compatibleSwitch(from,{...from,proof:{director:'乙'}})).toBe(false);
+  expect(compatibleSwitch(from,{...from,proof:{cut:'导演剪辑版'}})).toBe(false);
+  expect(compatibleSwitch(from,{...from,binding:null})).toBe(false);
 });

@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { viewingOrigin } from '@/lib/viewing';
+import { resolveMediaOrigin, mediaProof } from '@/lib/viewing';
 import { episodeLabelAt } from '@/lib/episode-label';
 import { api } from '@/lib/client-api';
 import type { SourceConfig, SearchResultItem, VideoDetail } from '@/lib/types';
@@ -51,7 +51,7 @@ export function SwitchSourceModal({
   currentVodId: string;
   currentLabel: string;
   onClose: () => void;
-  onSwitch: (href: string, sameCut: boolean, origin: string) => Promise<boolean>;
+  onSwitch: (href: string, sameCut: boolean, origin: string, evidence: string) => Promise<boolean>;
 }) {
   const store = useAppStore();
   const client = useQueryClient();
@@ -274,14 +274,15 @@ export function SwitchSourceModal({
     setBusy(true);
     setProblem('');
     try {
-      const origin = await viewingOrigin({ sourceKey: c.source.key, vodId: c.result.vodId, title: c.result.name,
+      const origin = await resolveMediaOrigin({ sourceKey: c.source.key, vodId: c.result.vodId, title: c.result.name,
+        proof:mediaProof(c.detail.videoInfo), episodeLabel:c.detail.episodeInfo?.[targetIndex]?.label,
         mediaUrl: url, episodeIndex: targetIndex, totalEpisodes: c.detail.episodes.length, episodeUrls: c.detail.episodes });
       if (!panelRef.current) return;
       const changed = await onSwitch(buildWatchUrl({
         sourceKey: c.source.key, vodId: c.result.vodId, index: targetIndex,
         episodeUrl: url, title: c.result.name || currentTitle,
         sourceUrl: c.source.url, detail: c.source.detail,
-      }), sameCut, origin);
+      }), sameCut, origin, JSON.stringify([mediaProof(c.detail.videoInfo),c.detail.episodeInfo?.[targetIndex]?.label]));
       if (changed && sameCut) {
         try {
           const key = candidateKey(c);

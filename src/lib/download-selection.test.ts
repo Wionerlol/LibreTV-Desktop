@@ -1,7 +1,7 @@
 import { episodeLabel, episodeNavigation } from './episode-label';
 import { expect, it } from 'vitest';
 import type { Viewing } from './viewing';
-import { downloadProgress, nextSelection, planDownloads, seasonSelection } from './download-selection';
+import { sameDownload, downloadProgress, nextSelection, planDownloads, seasonSelection } from './download-selection';
 
 it('uses a fixed range even if a member is already saved or missing', () => {
   const episodes = Array.from({ length: 12 }, (_, i) => ({ title: String(i + 1), url: 'media-' + i }));
@@ -95,4 +95,35 @@ it('keeps the active replay in a fixed range after resume, despite an earlier co
   expect(progress('cut','aligned')).toEqual({watched:false,inProgress:true});
   expect(progress('other','aligned')).toEqual({watched:false,inProgress:false});
   expect(progress('other','eight',source)).toEqual({watched:true,inProgress:false});
+});
+
+it('deduplicates by verified edition and timeline, never by a recycled address', () => {
+  const origin = {sourceKey:'site',vodId:'title',title:'Series',episodeLabel:'S01E09',episodeIndex:1,totalEpisodes:3,
+    proof:{title:'Series',year:'2020',director:'甲'},expectedOrigin:'nine',expectedTimeline:'nine'};
+  const candidate = {url:'same',origin};
+  expect(sameDownload(candidate,candidate)).toBe(true);
+  expect(sameDownload({url:'same'},candidate)).toBe(false);
+  for(const change of [{episodeLabel:'S01E07'},{episodeLabel:'S02E09'},{episodeLabel:'SP9'},
+    {expectedTimeline:'cut-two'},{expectedOrigin:'seven'},{sourceKey:'another'},{vodId:'different'},
+    {proof:{director:'乙'}},{proof:{title:'Other'}},{proof:{year:'2021'}},{proof:{cut:'导演剪辑版'}},
+    {binding:null},{independent:true}]) {
+    const old = {...candidate,origin:{...origin,...change}};
+    expect(sameDownload(old,candidate)).toBe(false);
+  }
+  const legacy = {...origin,expectedOrigin:undefined,expectedTimeline:undefined};
+  expect(sameDownload({...candidate,origin:legacy},candidate)).toBe(true);
+  expect(sameDownload({...candidate,origin:{...legacy,episodeLabel:'S01E07'}},candidate)).toBe(false);
+  expect(sameDownload({...candidate,origin:{...origin,episodeIndex:2}},candidate)).toBe(true);
+  expect(planDownloads([{...candidate,title:'9'}],[0],new Set(['same','seven']))[0].reason).toBe('');
+  expect(planDownloads([{...candidate,title:'9'}],[0],new Set(['nine']))[0].reason).toBe('已有文件或任务');
+});
+
+it('respects a confirmed repair within its original cut and no other season', () => {
+  const origin = {sourceKey:'site',vodId:'title',title:'Series',episodeLabel:'S01E07',episodeIndex:1,totalEpisodes:3,
+    binding:{work:'show',season:1,episode:9,cut:'A'},expectedOrigin:'seven',expectedTimeline:'cut-A'};
+  const previous = {url:'same',origin};
+  const fixed = {...previous,origin:{...origin,episodeLabel:'S01E09'}};
+  expect(sameDownload(previous,fixed)).toBe(true);
+  expect(sameDownload(previous,{...fixed,origin:{...fixed.origin,episodeLabel:'S02E09'}})).toBe(false);
+  expect(sameDownload(previous,{...fixed,origin:{...fixed.origin,expectedTimeline:'cut-B'}})).toBe(false);
 });

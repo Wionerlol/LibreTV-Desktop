@@ -17,15 +17,15 @@ const auto=async()=>[];
 it('snapshots released numbered episodes, including previous seasons and excluding future releases',async()=>{
   expect([...linkedSources(linked,a,true).values()]).toEqual([a]);
   expect([...linkedSources(linked,b,true).values()]).toEqual([a,b]);
-  const one=await releasedSeason(linked,a,detail(1,2),auto);
-  const two=await releasedSeason(linked,b,detail(2,10),auto);
-  const next=await releasedSeason(linked,b,detail(2,11),auto);
+  const one=await releasedSeason(linked,a,detail(1,2),auto,undefined,[]);
+  const two=await releasedSeason(linked,b,detail(2,10),auto,undefined,[]);
+  const next=await releasedSeason(linked,b,detail(2,11),auto,undefined,[]);
   const data=markReleased(linked,[one,two],true);
   expect(Object.keys(data.entries['豆瓣/1'].episodeMarks!)).toHaveLength(2);
   expect(Object.keys(data.entries['豆瓣/2'].episodeMarks!)).toEqual(next.origins.slice(0,10));
   expect(data.entries['豆瓣/2'].episodeMarks![next.origins[10]]).toBeUndefined();
   expect(data.entries['豆瓣/2'].watched).toBeUndefined();
-  const partial=await releasedSeason(linked,b,detail(2,11),auto,two.origins[3]);
+  const partial=await releasedSeason(linked,b,detail(2,11),auto,two.origins[3],[]);
   expect(partial.origins).toEqual(two.origins.slice(0,4));
   const undo=markReleased(data,[partial],false);
   expect(undo.entries['豆瓣/2'].episodeMarks![two.origins[3]]).toBe(false);
@@ -37,7 +37,14 @@ it('rejects changed identity, ambiguous order and detached media without changin
   wrong.videoInfo.title=refs[1].name;
   const gap=detail(2,3);
   gap.episodeInfo[2].label='SP2';
-  for(const input of [wrong,gap])await expect(releasedSeason(linked,b,input,auto)).rejects.toThrow();
-  await expect(releasedSeason(linked,b,detail(2,2),async()=>[undefined,null])).rejects.toThrow();
+  for(const input of [wrong,gap])await expect(releasedSeason(linked,b,input,auto,undefined,[])).rejects.toThrow();
+  await expect(releasedSeason(linked,b,detail(2,2),async()=>[undefined,null],undefined,[])).rejects.toThrow();
   expect(linked.entries['豆瓣/2'].episodeMarks).toBeUndefined();
+});
+
+it('does not include an unconfirmed reused slot in series-wide marks or reminders',async()=>{
+  const input=detail(2,3);
+  const season=await releasedSeason(linked,b,input,auto,undefined,[]);
+  const prior={origin:season.origins[2],eligible:true,title:refs[1].name,episodeLabel:'S02E07'} as import('./viewing').Viewing;
+  await expect(releasedSeason(linked,b,input,auto,undefined,[prior])).rejects.toThrow('季集或剪辑待核对');
 });

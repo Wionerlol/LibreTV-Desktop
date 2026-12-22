@@ -1,34 +1,64 @@
 import { episodeNumber } from './episode-label';
-import type { Entry } from './library';
+import { emptyLibrary, sourceId, type Entry, type Library } from './library';
+import { releasedSeason } from './released';
 import type { VideoDetail } from './types';
-import { viewingOrigin, type Viewing } from './viewing';
+import { mediaMatches, mediaProof, viewingOrigin, type Viewing } from './viewing';
 
-// A changed ordering, special, trailer or duplicated link is not evidence of
-// another numbered episode. Playback availability is checked separately.
-export async function numberedSeries(row: Viewing, detail: VideoDetail) {
+export function followSource(data:Library,key:string) {
+  return Object.values(data.seasons ?? {}).find(route=>route?.next===key)?.toSource ??
+    data.seasons?.[key]?.fromSource ??
+    Object.keys(data.sources ?? {}).find(id=>data.sources?.[id]?.subject===key);
+}
+
+type Series = { count:number; ended:boolean; reversed?:boolean };
+
+// Resolve both played and unplayed seasons against the same ordered set of
+// regular episodes. The saved media still has to match its original number.
+export async function numberedSeries(row:Viewing, detail:VideoDetail, regularOrigins?:string[]):Promise<Series|undefined> {
   const { episodes, episodeInfo, videoInfo } = detail;
   if (row.binding !== undefined && row.binding !== 'auto' ||
       videoInfo.sourceKey !== row.sourceKey || videoInfo.title?.trim() !== row.title.trim() ||
-      episodes.length < Math.max(2, row.totalEpisodes) ||
-      new Set(episodes).size !== episodes.length || episodeInfo?.length !== episodes.length) return;
+      episodeInfo?.length !== episodes.length) return;
   const saved = episodeNumber(row.episodeLabel);
   const labels = episodeInfo.map(ep=>episodeNumber(ep.label));
-  const reversed = labels[0]?.episode === episodes.length;
-  if (reversed && !saved || labels.some((n,i)=>!n || n.season !== saved?.season ||
-      n.episode !== (reversed ? episodes.length-i : i+1))) return;
-  const index = saved ? labels.findIndex(n=>n?.episode === saved.episode) : row.episodeIndex;
-  if (!episodes[index]) return;
-  const origin = await viewingOrigin({ ...row, episodeIndex:index, episodeUrls: episodes,
-    totalEpisodes: episodes.length, mediaUrl: episodes[index] });
-  if (origin !== row.origin) return;
-  if (reversed) return { count:episodes.length, reversed:true, ended:/完结|已完|全\s*\d+\s*集/.test(videoInfo.remarks ?? '') };
-  return { count: episodes.length, ended: /完结|已完|全\s*\d+\s*集/.test(videoInfo.remarks ?? '') };
+  const regular = labels.filter(n=>n && n.season!==0);
+  const reversed = regular[0]?.episode === regular.length && regular.length>1;
+  // A truncated first response cannot lower an existing playback baseline.
+  if (row.regularCount ? regular.length < row.regularCount : episodes.length < row.totalEpisodes) return;
+  if (!regular.length || reversed && !saved || regular.some((n,i)=>!n || n.season !== saved?.season ||
+      n.episode !== (reversed ? regular.length-i : i+1))) return;
+  const number = saved?.episode ?? labels[row.episodeIndex]?.episode;
+  if (!number || !saved && regular.length!==episodes.length) return;
+  const origins=regularOrigins ?? (await releasedSeason(emptyLibrary,sourceId(row),detail,
+    async()=>[],undefined,[row]).catch(()=>undefined))?.origins;
+  if(!origins || origins.length!==regular.length)return;
+  if(saved){
+    if(origins[number-1]!==row.origin)return;
+  }else{
+    // A legacy unlabelled anchor can confirm the release count in a strict
+    // forward list. It never licenses a resume or changes a media identity.
+    if(row.episodeLabel || !mediaMatches(row,{title:row.title,proof:mediaProof(videoInfo)}) ||
+       await viewingOrigin({...row,episodeUrls:episodes,mediaUrl:episodes[row.episodeIndex]})!==row.origin)return;
+  }
+  return {count:origins.length, ...(reversed ? {reversed:true} : {}),
+    ended:/完结|已完|全\s*\d+\s*集/.test(videoInfo.remarks ?? '')};
 }
 
-export function followChange(entry: Entry, row: Viewing, series: {count:number; ended:boolean}, now: number) {
-  if (entry.follow === false || !entry.follow && (!row.sustained || series.ended || entry.removed)) return entry;
+// Historical totalEpisodes counts raw slots (including SP). Once a regular
+// count is known, never let the raw slot count hide the next regular release.
+function previousCount(entry:Entry,row:Viewing) {
+  return Math.max(entry.observed ?? entry.latest ?? row.regularCount ?? row.totalEpisodes,entry.latest ?? 0,entry.ignored ?? 0);
+}
+
+export function followChange(entry: Entry, row: Viewing, series: Series, now: number) {
+  if (entry.follow === false || !entry.follow && (!row.sustained || series.ended || entry.removed || series.count<2)) return entry;
   const next = entry.follow ? entry : { ...entry, follow: true };
-  if (series.count <= Math.max(row.totalEpisodes, entry.latest ?? 0, entry.observed ?? 0, entry.ignored ?? 0)) return next;
+  const previous=previousCount(entry,row);
+  if (series.count <= previous) {
+    if(entry.observed===undefined && !entry.latest && !entry.ignored)
+      return {...next,observed:series.count};
+    return next;
+  }
   return { ...next, latest: series.count, updated: now };
 }
 
@@ -38,10 +68,11 @@ export function hasUpdate(entry?: Entry) {
 
 // Persist only the identity of the newly released episodes. Starting one of
 // them changes row.totalEpisodes, so it cannot serve as the batch boundary.
-export async function updateOrigins(row: Viewing, entry: Entry, episodes: string[], reversed = false) {
-  const start = Math.max(row.totalEpisodes, entry.latest ?? 0, entry.observed ?? 0, entry.ignored ?? 0);
-  if (episodes.length <= start) return;
+export async function updateOrigins(row: Viewing, entry: Entry, episodes: string[], reversed = false, regular?:string[]) {
+  const start = previousCount(entry,row);
+  if ((regular ?? episodes).length <= start) return;
   const origins = hasUpdate(entry) ? [...entry.updateOrigins ?? []] : [];
+  if(regular)return [...origins,...regular.slice(start)];
   for (let order = start; order < episodes.length; order++) {
     const index = reversed ? episodes.length-1-order : order;
     origins.push(await viewingOrigin({ ...row, episodeIndex: index, totalEpisodes: episodes.length,

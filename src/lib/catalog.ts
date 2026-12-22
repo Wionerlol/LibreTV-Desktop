@@ -5,7 +5,7 @@ export type Platform = typeof platforms[number];
 // null is a confirmed absence, undefined means we do not know.
 export type Scores = Partial<Record<Platform, number | null>>;
 export type Filter = { platform: Platform; min: number; rule: 'default' | 'strict' | 'any' };
-export type Work = DoubanItem & { extra?:Supplement; heat?:number; key: string; provider: Platform; scores: Scores; rank?: number };
+export type Work = DoubanItem & { cachedRating?:boolean; extra?:Supplement; heat?:number; key: string; provider: Platform; scores: Scores; rank?: number };
 export const charts = [
   { label: '近期口碑', name: '豆瓣电影周榜', type: 'weekly', tag: 'douban_movie_weekly' },
   { label: '实时热门', name: '豆瓣热门电影', type: 'movie', tag: '热门' },
@@ -24,9 +24,40 @@ export const channels: Record<string, Feed> = {
 export function asWork(item: DoubanItem, feed: Feed): Work {
   const provider = feed.type === 'calendar' ? 'Bangumi' : '豆瓣';
   const score = Number(item.rating);
-  return { ...item, key: provider + '/' + item.id, provider, scores: {
+  return { ...item, rank:feed.type==='calendar' ? undefined : item.rank, key: provider + '/' + item.id, provider, scores: {
     [provider]: score > 0 && score <= 10 ? score : !item.ratingUnknown && item.rating === undefined ? null : undefined,
   } };
+}
+
+type SubjectInfo = Pick<DoubanItem,'id'|'rating'|'ratingUnknown'|'retrieved'|'directors'|'cast'|'year'|'region'|'genre'|'isTv'>;
+
+// The two endpoints have different cache lifetimes. Merge metadata separately
+// from the score, its observation time and votes. Never copy a list position
+// or an older confirmed absence from a different response into the current row.
+export function mergeSubject(row:Work, info?:SubjectInfo, failed=false):Work {
+  if (!info || row.provider!=='豆瓣' || info.id!==row.id) return row;
+  const merged = {...row,year:info.year ?? row.year,region:info.region ?? row.region,
+    genre:info.genre ?? row.genre,isTv:info.isTv ?? row.isTv,
+    directors:info.directors ?? row.directors,cast:info.cast ?? row.cast};
+  if (failed && (!info.rating || !info.retrieved)) return merged;
+  const latestDetail = (info.retrieved ?? 0) > (row.retrieved ?? 0) || row.retrieved===undefined;
+  const newest = latestDetail ? info : row;
+  const previous = latestDetail ? row : info;
+  const fallback = newest.ratingUnknown && !!previous.rating;
+  const source = fallback ? previous : newest;
+  const value = source.rating===undefined ? (source.ratingUnknown ? undefined : null) : Number(source.rating);
+  return {...merged,rating:source.rating,ratingUnknown:source.ratingUnknown,retrieved:source.retrieved,
+    cachedRating:fallback || (source===row ? row.cachedRating : failed),
+    votes:source===row ? row.votes : undefined,scores:{...row.scores,豆瓣:value}};
+}
+
+// React Query keeps the prior result on refetch failure. A historical numeric
+// score remains useful with its original date, a stale absence cannot authorize
+// substituting another platform's score.
+export function cachedWork(row:Work):Work {
+  const score=row.scores[row.provider];
+  if (typeof score==='number' && row.retrieved) return {...row,cachedRating:true};
+  return {...row,rating:undefined,ratingUnknown:true,votes:undefined,scores:{...row.scores,[row.provider]:undefined}};
 }
 
 export function selectScore(scores: Scores, platform: Platform, order: readonly Platform[] = platforms) {
@@ -44,7 +75,7 @@ export function matchRating(scores: Scores, filter: Filter, order: readonly Plat
   for (const p of candidates) {
     const value = scores[p];
     if (typeof value === 'number' && value >= min) return { status: 'included', score: { platform: p, value } };
-    if (rule === 'default' && typeof value === 'number') break;
+    if (rule === 'default' && typeof value === 'number') return { status:'excluded' };
   }
   const unknown = candidates.some(p => scores[p] === undefined);
   return { status: unknown ? 'pending' : 'excluded' };
@@ -110,13 +141,13 @@ export function ratingBatches(rows:Pick<Work,'provider'|'id'>[]) {
   return Array.from({length:Math.ceil(ids.length/50)},(_,i)=>ids.slice(i*50,i*50+50).sort().join(','));
 }
 
-export function withRatings(row:Work, batch:RatingBatch|undefined): Work {
+export function withRatings(row:Work, batch:RatingBatch|undefined, failed=false): Work {
   const extra = row.provider==='豆瓣' && /^\d+$/.test(row.id) && batch?.items?.[row.id];
   if (!extra) return row;
   const scores = {...row.scores};
   for (const key of ['Bangumi','IMDb'] as const) {
     const n = extra[key]?.value;
-    if (n===null || typeof n==='number' && n>0 && n<=10) scores[key]=n;
+    if ((!failed && n===null) || typeof n==='number' && n>0 && n<=10) scores[key]=n;
   }
   return {...row,scores,extra};
 }

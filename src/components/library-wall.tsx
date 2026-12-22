@@ -3,15 +3,15 @@
 import Link from 'next/link';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { episodeLabel, episodeLabelAt } from '@/lib/episode-label';
-import { viewingOrigin, type Viewing } from '@/lib/viewing';
+import { resolveMediaOrigin, mediaProof, viewingDb, type Viewing } from '@/lib/viewing';
 import { buildWatchUrl, formatTime } from '@/lib/utils';
 import { api } from '@/lib/client-api';
-import { resolveSource, useAppStore } from '@/lib/store';
+import { enabledSource, resolveSource, useAppStore } from '@/lib/store';
 import { LibraryActions, WorkActions, useLibrary } from './library-actions';
-import { arrangeCards, libraryCards, pendingUpdates, listCards, matchCard, moveCards, tabs, type Filter, type Card } from './library-wall-model';
-import { markReleased, type Released } from '@/lib/released';
+import { updateTarget, arrangeCards, libraryCards, pendingUpdates, listCards, matchCard, moveCards, tabs, type Filter, type Card } from './library-wall-model';
+import { releasedSeason, markReleased, type Released } from '@/lib/released';
 import { releasedSeries } from './released-series';
-import { canonicalKey, editSeries, sourceId } from '@/lib/library';
+import { canonicalKey, editSeries, sourceId, type Library } from '@/lib/library';
 import { followStatus, retryFollow } from '@/lib/follow-status';
 import { SmartImage } from './smart-image';
 import { enqueueDownload, requestShowDownloadManager } from './download-manager';
@@ -50,7 +50,6 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
   const [over, setOver] = useState('');
   const [after, setAfter] = useState(false);
   const [pinned, setPinned] = useState(false);
-  const [batchDetail, setBatchDetail] = useState(false);
   const [detail, setDetail] = useState('');
   const [name, setName] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
@@ -66,9 +65,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
   const sorted = arrangeCards(matching, library.orders?.[scope] ?? [], sort);
   const ids = sorted.map(card => card.id);
   const chosen = sorted.filter(card => selected.includes(card.id));
-  const selectedCard = cards.find(card => card.id === detail);
-  const current = batchDetail && selectedCard?.batchRow ?
-    {...selectedCard,row:selectedCard.batchRow,title:selectedCard.batchTitle ?? selectedCard.title} : selectedCard;
+  const current = cards.find(card => card.id === detail);
   const updates = cards.filter(card => pendingUpdates(card) > 0);
   const report = useSyncExternalStore(followStatus.subscribe, followStatus.get, followStatus.initial);
   const unavailable = [...new Set(report.failed.filter(key => library.entries[key]?.follow).map(key=>canonicalKey(library,key)))];
@@ -193,12 +190,13 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
       const info = await api.detail(row.vodId, source, controller.signal);
       const { episodes } = info;
       const origins = await Promise.all(episodes.map((mediaUrl, episodeIndex) =>
-        viewingOrigin({ ...row, mediaUrl, episodeIndex, totalEpisodes: episodes.length, episodeUrls: episodes })));
+        resolveMediaOrigin({ ...row, mediaUrl, episodeIndex, totalEpisodes: episodes.length, episodeUrls: episodes,
+          episodeLabel:info.episodeInfo?.[episodeIndex]?.label, proof:mediaProof(info.videoInfo) },rows)));
       if (controller.signal.aborted) return;
       const current = origins.indexOf(row.origin);
       if (current < 0) return setIssue('分集或版本已变化，请在详情中核对');
       enqueueDownload({
-        sourceKey: row.sourceKey, vodId: row.vodId, title: row.title, workTitle: row.title, current,
+        sourceKey: row.sourceKey, vodId: row.vodId, title: row.title, proof:mediaProof(info.videoInfo), workTitle: row.title, current,
         url: episodes[current], episodes: episodes.map((url, index) => ({
           url,
           episodeLabel: info.episodeInfo?.[index]?.label,
@@ -232,8 +230,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
       return { ...data, orders: { ...data.orders, [scope]: all.map(id => ids.includes(id) ? moved[index++] : id) } };
     });
   }
-  function inspect(card: Card, update=false) {
-    setBatchDetail(update);
+  function inspect(card: Card) {
     setDetail(card.id);
     dialog.current?.showModal();
   }
@@ -287,9 +284,9 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
         <h3 className="font-semibold">追更动态</h3>
         <div className="flex gap-3 overflow-x-auto">{updates.map(card =>
           <div key={card.id} className="shrink-0 bg-chip p-3 rounded-xl text-sm">
-            <button onClick={() => inspect(card,true)}>{card.batchTitle ?? card.title} · 更新至第 {card.latest} 集</button>
+            <FollowReminder key={card.batchKey} card={card} library={library}/>
             <p className="mt-1 text-accent">还有 {pendingUpdates(card)} 集新内容未看</p>
-            {card.row && <p className="text-xs mt-1">上次观看 · {position(card)}</p>}
+            {card.row && <p className="text-xs mt-1">上次观看 · {card.row.title} · {position(card)}</p>}
             {card.updated && <p className="text-xs mt-1 text-muted">发现更新 · {new Date(card.updated).toLocaleString()}</p>}
             <button className="block text-muted text-xs mt-2" onClick={() => save(data => ({ ...data,
               entries: { ...data.entries, [card.batchKey ?? card.id]: { ...data.entries[card.batchKey ?? card.id], ignored: card.latest } } }), true)}>忽略本次更新</button>
@@ -445,4 +442,74 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
       </div>}
     </dialog>
   </section>;
+}
+
+export function FollowReminder({card,library,badge=false}:{card:Card;library:Library;badge?:boolean}) {
+  const [open,setOpen]=useState(false);
+  const target=updateTarget(card,library);
+  if(!target)return null;
+  return <>
+    <button className={badge ? 'absolute inset-x-2 top-2 truncate rounded bg-sky-700 px-2 text-sm text-white' : 'text-accent'}
+      onClick={()=>setOpen(true)}>{target.entry.title} · 更新至第 {target.entry.latest} 集</button>
+    {open && <UpdateDetail key={target.ref} target={target} library={library} close={()=>setOpen(false)}/>}
+  </>;
+}
+
+function UpdateDetail({target,library,close}:{
+  target:NonNullable<ReturnType<typeof updateTarget>>; library:Library; close:()=>void;
+}) {
+  const dialog=useRef<HTMLDialogElement>(null);
+  const {entry,key,ref,row,previous}=target;
+  const [episodes,setEpisodes]=useState<{label:string;href:string;origin:string}[]>();
+  const [retry,setRetry]=useState(0);
+  useEffect(()=>{dialog.current?.showModal();},[]);
+  useEffect(()=>{
+    const controller=new AbortController();
+    const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(8000)]);
+    setEpisodes(undefined);
+    async function load() {
+      if(!ref)return [];
+      const [sourceKey,vodId]=JSON.parse(ref);
+      const source=enabledSource(sourceKey);
+      if(!source)return [];
+      const detail=await api.detail(vodId,source,signal);
+      let ids:string[]=[];
+      const release=await releasedSeason(library,ref,detail,async origins=>{
+        ids=origins;
+        return (await viewingDb.rules.bulkGet(origins)).map(rule=>rule?.revisions.at(-1)?.target);
+      });
+      if(signal.aborted || enabledSource(sourceKey)!==source || release.key!==key ||
+         release.title.trim()!==entry.title.trim() || entry.updateOrigins?.some(id=>!release.origins.includes(id)))return [];
+      return release.origins.map(origin=>{
+        const index=ids.indexOf(origin);
+        const href=buildWatchUrl({sourceKey,vodId,title:release.title,index})+'&origin='+origin;
+        return {label:episodeLabelAt(detail,index),origin,href};
+      });
+    }
+    void load().catch(()=>[]).then(items=>{if(!controller.signal.aborted)setEpisodes(items);});
+    return ()=>controller.abort();
+  },[ref,library,entry,key,retry]);
+
+  function resume(item:Viewing) {
+    if(item.sourceKey==='local')return <button className={control} onClick={()=>{
+      dialog.current?.close();requestShowDownloadManager();
+    }}>打开下载 · {item.title}</button>;
+    const href=buildWatchUrl({sourceKey:item.sourceKey,vodId:item.vodId,title:item.title,index:item.episodeIndex})+'&origin='+item.origin+'&intent=resume';
+    return <Link className="block text-accent" href={href}>继续观看 · {item.title} · {episodeLabel(item.episodeIndex,item.episodeLabel,item.binding)} · {formatTime(item.playbackPosition)}</Link>;
+  }
+  return <dialog ref={dialog} onClose={close} className="w-full max-w-lg p-6 bg-surface-raised rounded-2xl text-content backdrop:bg-black/60">
+    <div className="space-y-4">
+      <button className="float-right" onClick={()=>dialog.current?.close()}>关闭</button>
+      <h3 className="text-xl font-semibold">{entry.title}</h3>
+      <p>更新至第 {entry.latest} 集</p>
+      {row && resume(row)}
+      {!episodes ? <p role="status">正在核对本季选集…</p> : episodes.length ?
+        <div className="flex flex-wrap gap-2">{episodes.map(ep=>
+          <Link prefetch={false} className={control} key={ep.origin} href={ep.href}>{ep.label}</Link>)}</div> :
+        <div>暂时无法核对本季选集。<button className={control} onClick={()=>setRetry(n=>n+1)}>重试</button>
+          <Link className="text-accent" href={'/?view=sources&s='+encodeURIComponent(entry.title)}>搜片源</Link></div>}
+      <WorkActions id={key} title={entry.title} pic={entry.pic} series/>
+      {previous && <section className="border-t border-line pt-3"><p>其他季的原进度</p>{resume(previous)}</section>}
+    </div>
+  </dialog>;
 }

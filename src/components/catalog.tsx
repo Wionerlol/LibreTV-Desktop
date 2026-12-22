@@ -12,7 +12,7 @@ import { api } from '@/lib/client-api';
 import { readQuality, useAppStore, isSourceDisabled, isInDisabledSubscription, resolveSource } from '@/lib/store';
 import { buildWatchUrl, formatTime, validateSourceUrl } from '@/lib/utils';
 import {
-  charts, channels, withRatings, ratingBatches, type RatingBatch, restoreChart, seriesTitle, sortDiscovery, type Bookmark, type Sort, matchRating, selectScore, platforms, asWork,
+  charts, channels, mergeSubject, cachedWork, withRatings, ratingBatches, type RatingBatch, restoreChart, seriesTitle, sortDiscovery, type Bookmark, type Sort, matchRating, selectScore, platforms, asWork,
   type Feed, type Filter, type Platform, type Work,
 } from '@/lib/catalog';
 import { seasonEntry, catalogSource, rememberMatch } from '@/lib/library';
@@ -59,8 +59,7 @@ async function findWorks(query:string,signal:AbortSignal) {
 async function enrich(row:Work,signal:AbortSignal) {
   const info = await api.subject(row.id,signal);
   if (info.id !== row.id) throw Error('资料对应失败');
-  const item = { ...row, rating:info.rating, ...Object.fromEntries(Object.entries(info).filter(([,v])=>v!==undefined)) };
-  return {...item,scores:asWork(item,charts[1]).scores};
+  return {...info,key:row.key};
 }
 
 export function Catalog(props: Props) {
@@ -112,14 +111,14 @@ function Browse({ view, query, onSearch }: Props) {
     queryKey:['works',query],queryFn:({signal})=>findWorks(query,signal),
     enabled: enabled && view==='search' && !!query.trim(),retry:false, staleTime:600_000,
   });
-  const data = view==='search' ? works.data ?? [] : results.flatMap(r=>r.data ?? []);
+  const data = view==='search' ? works.data ?? [] : results.flatMap(r=>r.isError ? r.data?.map(cachedWork) ?? [] : r.data ?? []);
   const raw = [...new Map(data.map(r=>[r.key,r])).values()];
   const incomplete = overview ? [] : raw.filter(r=>r.provider==='豆瓣' && (!r.genre || !r.region || !r.year));
   const subjects = useQueries({queries:incomplete.slice(0,limit).map(row=>({
     queryKey:['subject',row.key,row.retrieved],queryFn:({signal}:{signal:AbortSignal})=>enrich(row,signal),
     enabled,staleTime:3600_000,retry:false,refetchOnMount:false,
   }))});
-  const details = new Map(subjects.flatMap(q=>q.data ? [[q.data.key,q.data] as const] : []));
+  const details = new Map(subjects.flatMap(q=>q.data ? [[q.data.key,{info:q.data,failed:q.isError}] as const] : []));
   const [additional,setAdditional] = useState(false);
   const batches = ratingBatches(raw);
   const ratings=useQueries({queries:additional && enabled && !overview ? batches.map(ids=>({
@@ -131,11 +130,13 @@ function Browse({ view, query, onSearch }: Props) {
       return response.json();
     },
   })):[]});
-  const extra = ratings.flatMap(q=>q.data ? [q.data] : []);
-  const all = raw.map((r,i)=>{
-    const item=withRatings(details.get(r.key) ?? r,extra.find(b=>b.items?.[r.id]));
-    return isChart && !overview ? {...item,rank:r.rank ?? i+1} : item;
+  const extra = ratings.flatMap(q=>q.data ? [{batch:q.data,failed:q.isError}] : []);
+  const all = raw.map(r=>{
+    const detail=details.get(r.key);
+    const additional=extra.find(b=>b.batch.items?.[r.id]);
+    return withRatings(mergeSubject(r,detail?.info,detail?.failed),additional?.batch,additional?.failed);
   });
+  const cached = all.some(row=>row.cachedRating);
   const matched = all.filter(row =>
     (!year || row.year === +year) && (!genre || row.genre?.split(' / ').includes(genre)) &&
     (!region || row.region?.split(' / ').includes(region)));
@@ -308,11 +309,11 @@ function Browse({ view, query, onSearch }: Props) {
       {sorted && <button className={chip} onClick={() => setAsc(!asc)}>{asc ? '升序 ↑' : '降序 ↓'}</button>}
       <button className={chip} onClick={() => {setFilter({...initial,platform:order[0]});setSorted('');setYear('');setRegion('');setGenre('');setChannel('推荐');}}>清空条件</button>
     </div>}
-    {(errors.length > 0 || pending > 0) && <div className="text-sm text-muted" role="status">
+    {(errors.length > 0 || pending > 0 || cached) && <div className="text-sm text-muted" role="status">
       {errors.length > 0 && '部分资料暂时不可用。'}
-      {errors.some(r=>r.data) && '最近获取于 '+new Date(Math.max(...errors.map(r=>r.dataUpdatedAt))).toLocaleString()}
+      {(cached || ratings.some(q=>q.data && (q.isError || q.data.partial))) && '部分评分可能来自过期缓存，悬停或打开详情可查看获取时间。'}
       {pending > 0 && ` ${pending} 部评分待核实，暂未计入筛选。`}
-      {!!errors.length && <button className="text-accent ml-3" onClick={() => errors.forEach(r => void r.refetch())}>重试</button>}
+      {!!errors.length && <button className="text-accent ml-3" onClick={() => { if(isChart && !overview) anchor.current=sessionChart; errors.forEach(r => void r.refetch()); }}>重试</button>}
     </div>}
     {enabled && incomplete.length>limit && <button className={chip} disabled={loading} onClick={()=>setLimit(limit+6)}>
       继续补充年份、地区与类型 · 还有 {incomplete.length-limit} 部
@@ -343,7 +344,7 @@ function Browse({ view, query, onSearch }: Props) {
         <span>{pages>=maxPages?'达到本次浏览上限':'来源未提供更多不重复的作品'} · 已展示 {items.length} 部</span>}
     </div>}
     {!overview && enabled && !loading && !errors.length && !items.length && <p>当前资料中没有符合条件的作品。</p>}
-    {detail && <CatalogDetail row={detail} focusEpisodes={showEpisodes} close={() => setDetail(undefined)} onSearch={onSearch}/>}
+    {detail && <CatalogDetail row={all.find(row=>row.key===detail.key) ?? detail} focusEpisodes={showEpisodes} close={() => setDetail(undefined)} onSearch={onSearch}/>}
   </section>;
 }
 
@@ -355,7 +356,8 @@ function Cover({ row, className }: { row: Work; className: string }) {
 
 function RatingSource({row,platform}:{row:Work;platform:string}) {
   const info = platform==='IMDb' || platform==='Bangumi' ? row.extra?.[platform] : undefined;
-  if(!info) return null;
+  if(!info) return platform===row.provider && row.retrieved ?
+    <span className="text-xs text-muted"> · {row.cachedRating?'过期缓存':'获取'} {new Date(row.retrieved).toLocaleString()}</span> : null;
   return <span className="text-xs text-muted"> · {platform==='IMDb'?'Wikidata 快照':'Bangumi 获取'} {new Date(info.at).toLocaleDateString()}
     {info.votes>0 && ' · '+info.votes+' 人评价'}</span>;
 }
@@ -484,7 +486,7 @@ function useCatalogPlayback(row:Work, checking=false) {
   // Unconfirmed manual playback is a trial so the player will not restore
   // the existing source's saved position or advance its main round.
   const trusted = (index:number) => !checking && !!verified && !!validMatch && !!detail.data &&
-    !detail.isFetching && !detail.isError && episodeFits(row,detail.data,index,validMatch.bindings[index]);
+    !detail.isFetching && !detail.isError && !validMatch.reused[index] && episodeFits(row,detail.data,index,validMatch.bindings[index]);
   const entry=seasonEntry(library,row.key);
   function watched(index:number) {
     const origin=trusted(index) && validMatch?.origins[index];
@@ -506,7 +508,7 @@ function useCatalogPlayback(row:Work, checking=false) {
     const base=buildWatchUrl({sourceKey:chosen.sourceKey,vodId:chosen.vodId,title:chosen.name,index,
       episodeUrl:active===index ? undefined : episodes[index]});
     if (!trusted(index)) return base+'&mode=trial';
-    return active===index && current ? base+'&origin='+current.origin : base;
+    return base+'&origin='+validMatch!.origins[index];
   }
   return { candidates,chosen,detail,source,sources,search,selectionKey,choice,setChoice,current,active,
     watched,validMatch,label,episodes,remember,href,trusted,failedCandidate,rejected,retry:()=>reject([]),
@@ -542,13 +544,13 @@ export function CatalogDetail(props:DetailProps) {
   const seasons = useQuery({queryKey:['works',title],queryFn:({signal})=>findWorks(title,signal),
     enabled:!!props.row.isTv && !!title && props.row.provider==='豆瓣',retry:false,staleTime:600_000});
   const related = (seasons.data ?? []).filter(r=>r.isTv && r.title!==props.row.title && seriesTitle(r.title)===title && r.key!==props.row.key);
-  return <WorkSheet {...props} key={selected.key} row={selected} seasons={[props.row,...related]} select={select}/>;
+  return <WorkSheet {...props} key={selected.key} row={selected.key===props.row.key ? props.row : selected} seasons={[props.row,...related]} select={select}/>;
 }
 
 function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: DetailProps & {seasons:Work[];select:(row:Work)=>void}) {
   const extraInfo = useQuery({queryKey:['subject',base.key,base.retrieved],queryFn:({signal})=>enrich(base,signal),
     enabled:base.provider==='豆瓣' && !base.cast,retry:false,staleTime:3600_000});
-  const row = extraInfo.data ? withRatings(extraInfo.data,base.extra ? {items:{[base.id]:base.extra},partial:false} : undefined) : base;
+  const row = mergeSubject(base,extraInfo.data,extraInfo.isError);
   const selection = useRef<HTMLDivElement>(null);
   const modal = useRef<HTMLDialogElement>(null);
   const [selectedGroup, setGroup] = useState<number>();
@@ -583,7 +585,6 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
           {row.summary && <p className="text-sm">{row.summary}</p>}
           {row.directors && <p className="text-sm">导演 · {row.directors}</p>}
           {row.cast && <p className="text-sm">主演 · {row.cast}</p>}
-          {row.retrieved && <p className="text-xs text-muted">{row.provider} · {new Date(row.retrieved).toLocaleString()} 获取</p>}
           {extraInfo.isError && <button className={chip} onClick={()=>void extraInfo.refetch()}>资料不完整，重试</button>}
           {seasons.length>1 && <div className="flex gap-2 flex-wrap">
             <span>相关季候选 · 请核对年份</span>

@@ -1,8 +1,58 @@
 import { playbackState, rowEntry, type Library, type Entry } from './library';
-import type { Viewing } from './viewing';
+import { mediaMatches, resolveMediaOrigin, timeline, viewingDb, type MediaProof, type Viewing } from './viewing';
 import { episodeNumber } from './episode-label';
 
+export interface DownloadOrigin {
+  sourceKey: string;
+  vodId: string;
+  title: string;
+  episodeIndex: number;
+  episodeLabel?: string;
+  totalEpisodes: number;
+  proof?: MediaProof;
+  binding?: Viewing['binding'];
+  expectedOrigin?: string;
+  expectedTimeline?: string;
+  independent?: boolean;
+}
+
+type DownloadRef = { url: string; origin?: DownloadOrigin };
+
+// The network location alone is neither a work nor an episode identifier.
+// Legacy entries lack the immutable snapshot; only use compatible evidence
+// from the same provider, never the current list ordinal or a bare URL.
+export function sameDownload(saved: DownloadRef, candidate: DownloadRef) {
+  const a = saved.origin, b = candidate.origin;
+  if (!a || !b || !saved.url || saved.url !== candidate.url ||
+      a.sourceKey !== b.sourceKey || a.vodId !== b.vodId ||
+      !!a.independent !== !!b.independent || (a.binding === null) !== (b.binding === null) ||
+      !mediaMatches(a,b)) return false;
+  if (a.expectedOrigin && a.expectedOrigin !== b.expectedOrigin) return false;
+  if (a.expectedTimeline && a.expectedTimeline !== b.expectedTimeline) return false;
+  if (!a.expectedTimeline && b.expectedTimeline !== b.expectedOrigin) return false;
+  if (!a.expectedOrigin && Math.max(a.totalEpisodes,b.totalEpisodes)>1 &&
+      (!a.episodeLabel || !b.episodeLabel)) return false;
+  return true;
+}
+
+export async function verifiedDownloadInput(task: DownloadRef) {
+  const origin = task.origin;
+  if (!origin || origin.independent || !task.url || !Number.isSafeInteger(origin.episodeIndex) ||
+      origin.episodeIndex < 0 || origin.episodeIndex >= origin.totalEpisodes ||
+      (!origin.expectedOrigin && origin.totalEpisodes > 1 && !origin.episodeLabel)) return;
+  const input = { ...origin, mediaUrl: task.url,
+    episodeUrls: Object.assign([], { [origin.episodeIndex]: task.url }) };
+  const expectedOrigin = await resolveMediaOrigin(input);
+  if (origin.expectedOrigin && expectedOrigin !== origin.expectedOrigin) return;
+  const revision = (await viewingDb.rules.get(expectedOrigin))?.revisions.at(-1);
+  if ((origin.binding === null) !== (revision?.target === null)) return;
+  const expectedTimeline = revision?.shared?.key ?? timeline(expectedOrigin, revision?.target);
+  if (origin.expectedTimeline ? origin.expectedTimeline !== expectedTimeline : expectedTimeline !== expectedOrigin) return;
+  return { ...input, expectedOrigin, expectedTimeline };
+}
+
 export interface DownloadEpisode {
+  origin?: DownloadOrigin;
   title: string;
   episodeLabel?: string;
   /** Projection for the picker only. Never persist a correction over the original label. */
@@ -81,12 +131,12 @@ export function nextSelection(episodes: DownloadEpisode[], current: number, coun
 }
 
 export function planDownloads(episodes: DownloadEpisode[], selected: number[], existing: Set<string>) {
-  const seen = new Set(existing);
+  const seen = new Set<string>();
   return [...new Set(selected)].flatMap(index => {
     const episode = episodes[index];
     if (!episode) return [];
     const reason = episode.released === false ? '未发布' : !episode.url ? '缺少片源' :
-      seen.has(episode.url) ? '已有文件或任务' : '';
+      existing.has(episode.origin?.expectedOrigin ?? episode.url) || seen.has(episode.url) ? '已有文件或任务' : '';
     seen.add(episode.url);
     return [{ episode, index, reason }];
   });
