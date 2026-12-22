@@ -50,6 +50,7 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
       const target = stepEpisode(detail,index,1,bindings);
       if (!target || target.cross || stop.aborted) return null;
       const i = target.index;
+      if (row.nextOrigin && origins[i] !== row.nextOrigin) return null;
       const { decodePreview } = await import('./player-preview');
       await decodePreview(urls[i],0,stop,filter);
       if (stop.aborted || enabledSource(row.sourceKey) !== provider) return null;
@@ -63,10 +64,10 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
     <Link className={primary} href={next.data.href}>播放{next.data.label}</Link>
     <Link href={resumeLink(row)}>继续上集 · {formatTime(row.playbackPosition)}</Link>
   </>;
-  if (!playing) return <button className={primary} disabled={next.isFetching}
+  if (!playing) return <><button className={primary} disabled={next.isFetching}
     onClick={()=>next.isError ? void next.refetch() : select()}>
     {next.isFetching ? '正在核对片源' : next.isError ? '重试查找片源' : '查找下一集片源'}
-  </button>;
+  </button><Link href={resumeLink(row)}>继续上集 · {formatTime(row.playbackPosition)}</Link></>;
   return <Link className={primary} href={resumeLink(row)}>▶　{row.totalEpisodes>1 ?
     '继续'+episodeLabel(row.episodeIndex,row.episodeLabel,row.binding) : '继续观看'}</Link>;
 }

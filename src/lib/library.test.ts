@@ -47,3 +47,12 @@ it('reselects the latest unfinished title after changing the hero and orders the
   expect(result.ordered(rows[0]).map(x=>x.title)).toEqual(['D','B','C']);
   expect(result.ordered(rows[1]).map(x=>x.title)).toEqual(['A','C','D']);
 });
+
+it('retains the end-of-episode handoff until the real next episode is finished or marked',()=>{
+  const episode={...first,watched:true,totalEpisodes:4,nextOrigin:'next',episodeLabel:'第8集'};
+  const data={entries:{},lists:[]};
+  expect(resumeRows([episode],data).hero).toBe(episode);
+  expect(resumeRows([{...episode,binding:null}],data).hero).toBeUndefined();
+  expect(resumeRows([{...episode,nextOrigin:undefined}],data).hero).toBeUndefined();
+  expect(check([episode],{watched:false,episodeMarks:{next:true}}).result.hero).toBeUndefined();
+});

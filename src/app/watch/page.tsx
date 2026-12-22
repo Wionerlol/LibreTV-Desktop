@@ -139,12 +139,17 @@ function WatchContent() {
   const previousEpisode = bindings && detail && stepEpisode(detail, currentIndex, -1, bindings);
   const nextIndex = next?.index;
   const prevIndex = previousEpisode?.index;
+  // Save the identity of the next entry, not a promise that it is playable.
+  // Home rechecks the live list, corrections and actual decoding on return.
+  const successor = detail && stepEpisode(detail, currentIndex, 1);
+  const candidateIndex = successor && !successor.cross ? successor.index : undefined;
   const viewing = useMemo(() => startViewing({
+    nextIndex:candidateIndex,
     sourceKey, vodId, title: videoTitle, pic: detailQuery.data?.videoInfo.cover,
     episodeLabel: detail?.episodeInfo?.[currentIndex]?.label,
     episodeIndex: currentIndex, totalEpisodes: episodes.length, mediaUrl: currentUrl, episodeUrls: episodes,
   }, mode === 'trial' || mode === 'rewatch' ? mode : 'resume', resumeEvent),
-  [sourceKey, vodId, videoTitle, detail, detailQuery.data, episodes, currentIndex, currentUrl, mode, resumeEvent]);
+  [sourceKey, vodId, videoTitle, detail, detailQuery.data, episodes, currentIndex, currentUrl, mode, resumeEvent, candidateIndex]);
 
   const getRestorePosition = useCallback(async () => {
     if (point.current?.url === currentUrl && point.current.position !== undefined) return point.current.position;
@@ -419,7 +424,7 @@ function WatchContent() {
         }} />
     )}
     {panel === 'episodes' && (
-      <div className="absolute inset-0 z-50 flex items-end justify-end p-3 pb-16" onClick={close}>
+      <div className="absolute inset-0 z-[100] flex items-end justify-end p-3 pb-16" onClick={close}>
         <section role="dialog" aria-label="选集" className="w-80 max-w-full max-h-full overflow-auto rounded-xl bg-black/85 p-4 text-white" onClick={e => e.stopPropagation()}>
           <div className="flex justify-between mb-3">选集<button onClick={close}>关闭</button></div>
           <div className="grid grid-cols-3 gap-2">
@@ -428,7 +433,7 @@ function WatchContent() {
         </section>
       </div>
     )}
-    {countdown !== null && <div className="absolute bottom-16 right-3 z-40 rounded-xl bg-black/80 p-3 text-sm text-white">
+    {countdown !== null && <div className="absolute bottom-16 right-3 z-[90] rounded-xl bg-black/80 p-3 text-sm text-white">
       {next?.cross && '即将跨季 · '}{next && labelAt(next.index)} · {countdown ? countdown + ' 秒后播放' : '正在准备'}
       <button className="ml-4 underline" onClick={close}>取消</button>
     </div>}

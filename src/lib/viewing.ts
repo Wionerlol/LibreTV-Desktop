@@ -6,6 +6,7 @@ type Target = Binding | null | 'auto';
 type Intent = 'resume' | 'rewatch' | 'trial';
 type Input = Pick<HistoryEntry, 'sourceKey' | 'vodId' | 'title' | 'pic' | 'episodeIndex' | 'totalEpisodes'> & {
   episodeLabel?: string;
+  nextIndex?: number;
   mediaUrl: string;
   episodeUrls?: string[];
 };
@@ -13,6 +14,7 @@ type Interval = [number, number];
 type Facts = HistoryEntry & {
   origin: string;
   episodeLabel?: string;
+  nextOrigin?: string;
   rewatchRound?: boolean;
   round: string;
   sequence: number;
@@ -239,6 +241,12 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
   // Sessions may be created before a decoder exists. Start the async work
   // only when a caller is ready to handle failures.
   let originPromise: Promise<string> | undefined;
+  let nextPromise: Promise<string> | undefined;
+  function nextOrigin() {
+    const i = input.nextIndex;
+    if (i === undefined || !input.episodeUrls?.[i] || i === input.episodeIndex) return;
+    return nextPromise ??= viewingOrigin({...input, episodeIndex:i, mediaUrl:input.episodeUrls[i]});
+  }
   const readOrigin = () => originPromise ??= viewingOrigin(input);
   async function previous() {
     await pendingWrites;
@@ -275,6 +283,7 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
         dirty = false;
         queue = pendingWrites = pendingWrites.then(async () => {
           const origin = await readOrigin();
+          const successor = await nextOrigin();
           await viewingDb.transaction('rw', viewingDb.facts, viewingDb.rules, async () => {
             const rows = await listViewings();
             const rule = await viewingDb.rules.get(origin);
@@ -297,6 +306,7 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
             const { sourceKey, vodId, title, pic, episodeIndex, totalEpisodes } = input;
             await viewingDb.facts.put({
               id: eventId, origin, sourceKey, vodId, title, pic, episodeIndex, totalEpisodes,
+              nextOrigin: successor ?? (prior?.origin === origin ? prior.nextOrigin : undefined),
               episodeLabel: safeText(input.episodeLabel) ? input.episodeLabel : undefined,
               rewatchRound: !trial && (same?.rewatchRound || (intent === 'rewatch' && !seeking) ||
                 history.some(r => r.rewatchRound || r.intent === 'rewatch')),
@@ -366,7 +376,8 @@ const validRule = (rule: Rule) => validOrigin(rule?.origin) && only(rule, ['orig
       only(r.target, ['work', 'season', 'episode', 'cut']) && safeText(r.target.work) && safeText(r.target.cut)));
 const validFact = (row: Facts) => validOrigin(row?.origin) && uuid(row.id) && uuid(row.round) &&
   only(row, ['id','origin','sourceKey','vodId','title','pic','sourceUrl','episodeIndex','totalEpisodes',
-    'episodeLabel','rewatchRound','sequence','timestamp','duration','playbackPosition','round','intent','intervals','eligible','sustained','watched']) &&
+    'episodeLabel','nextOrigin','rewatchRound','sequence','timestamp','duration','playbackPosition','round','intent','intervals','eligible','sustained','watched']) &&
+  (row.nextOrigin === undefined || validOrigin(row.nextOrigin)) &&
   (row.episodeLabel === undefined || safeText(row.episodeLabel)) &&
   (row.rewatchRound === undefined || typeof row.rewatchRound === 'boolean') &&
   [row.title, row.sourceKey, row.vodId].every(safeText) &&

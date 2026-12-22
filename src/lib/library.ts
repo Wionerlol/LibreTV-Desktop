@@ -57,6 +57,7 @@ export function playbackState(rows: Viewing[]) {
 export function resumeRows(rows: Viewing[], library: Library) {
   const seen = new Set<string>();
   const state = playbackState(rows);
+  const finished = new Set(rows.filter(row=>row.main && row.watched).map(row=>row.origin));
   const current = rows.filter(row => {
     const key = workKey(row);
     if (!row.main || seen.has(key)) return false;
@@ -64,8 +65,10 @@ export function resumeRows(rows: Viewing[], library: Library) {
     const entry = library.entries[key];
     const hidden = entry?.hidden && !(row.sustained && row.timestamp > (entry.hiddenAt ?? Infinity));
     const { playing } = state(row, entry);
-    return (!hidden || key === library.pin) && (playing || !entry?.watched && !!entry?.follow &&
-      !!entry.latest && entry.latest > Math.max(entry.ignored ?? 0, row.totalEpisodes));
+    const next = row.nextOrigin && row.binding !== null && row.totalEpisodes > 1 &&
+      !(entry?.episodeMarks?.[row.nextOrigin] ?? finished.has(row.nextOrigin));
+    const release = !!entry?.follow && !!entry.latest && entry.latest > Math.max(entry.ignored ?? 0, row.totalEpisodes);
+    return (!hidden || key === library.pin) && (playing || !entry?.watched && (next || release));
   });
   // The latest unfinished title keeps the first slot. New episodes affect
   // ordering only, never the saved position or playback availability.

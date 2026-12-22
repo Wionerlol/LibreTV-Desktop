@@ -647,7 +647,7 @@ export function PlayerShell({
       <div ref={containerRef} className="w-full h-full" style={{ WebkitTouchCallout: 'none' }} />
       {surface && createPortal(<>
       {overlay}
-      {showSettings && <div className="absolute inset-0 z-50 flex items-end justify-end p-3 pb-14" onClick={onCloseSettings}>
+      {showSettings && <div className="absolute inset-0 z-[100] flex items-end justify-end p-3 pb-14" onClick={onCloseSettings}>
         <section role="dialog" aria-label="播放设置" className="grid gap-3 text-sm text-white rounded-xl max-h-full overflow-auto bg-black/85 p-4 w-64" onClick={e => e.stopPropagation()}>
           <div className="flex justify-between">播放设置<button onClick={onCloseSettings}>关闭</button></div>
           <label className="flex justify-between">倍速
