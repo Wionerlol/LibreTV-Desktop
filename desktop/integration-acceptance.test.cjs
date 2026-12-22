@@ -1,0 +1,61 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const vm = require('node:vm');
+const { observeCanary } = require('./canary-acceptance.cjs');
+const { verifyPackagedRoutes } = require('./integration-acceptance.cjs');
+
+function checkRoutes(fetch) {
+  return vm.runInNewContext('(' + verifyPackagedRoutes.toString() + ')()', { fetch, AbortSignal, performance });
+}
+
+test('packaged route controls require all three distinct validation replies', async () => {
+  const paths = [];
+  const expected = ['无效的订阅地址', '请至少选择一个点播源', '无效的点播源配置'];
+  const result = await checkRoutes(async (path, options) => {
+    if (path === '/api/search') {
+      assert.equal(options.method, 'POST');
+      assert.deepEqual(JSON.parse(options.body).sources, []);
+    }
+    paths.push(path);
+    return Response.json({ error: expected.shift() }, { status: 400 });
+  });
+  assert.deepEqual(paths, ['/api/source-list', '/api/search', '/api/detail?id=123']);
+  assert.equal(result.status, 'PASS');
+  assert.equal(result.metrics.searchStatus, 400);
+  for (const status of [200, 400, 403]) {
+    const invalid = await checkRoutes(async () => Response.json({ error: 'other' }, { status }));
+    assert.equal(invalid.status, 'FAIL');
+  }
+});
+
+async function checkPort(fetch) {
+  const checks = {};
+  const webContents = {
+    executeJavaScript: (source) => vm.runInNewContext(source, { fetch, AbortSignal }),
+  };
+  await observeCanary({ webContents }, (stage, result) => {
+    assert.equal(stage, 'integration-check');
+    checks[result.name] = result;
+  });
+  return checks;
+}
+
+test('explicit denial is distinct from general network failure and aggregate coverage', async () => {
+  const denied = await checkPort(async () => new Response(null, { status: 403 }));
+  assert.equal(denied['credential-cross-port'].status, 'PASS');
+  assert.equal(denied['credential-canary'].status, 'PARTIAL');
+  const unavailable = await checkPort(async () => { throw new Error('unavailable'); });
+  assert.equal(unavailable['credential-cross-port'].status, 'PARTIAL');
+  const timeout = await checkPort(async () => { throw new DOMException('timeout', 'TimeoutError'); });
+  assert.equal(timeout['credential-cross-port'].status, 'FAIL');
+});
+
+test('an unexpected request to the ephemeral test listener cannot pass a claimed denial', async () => {
+  const result = await checkPort(async (url) => {
+    await fetch(url);
+    return new Response(null, { status: 403 });
+  });
+  assert.equal(result['credential-cross-port'].metrics.rendererRequests, 1);
+  assert.equal(result['credential-cross-port'].status, 'FAIL');
+  assert.equal(result['credential-canary'].status, 'FAIL');
+});

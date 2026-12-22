@@ -61,8 +61,18 @@ async function observeCanary(window, log) {
       });
     }
   }
+  // A network exception alone does not prove our policy issued the denial.
+  // Recheck the final counters after closing the listener, including late arrivals.
+  if (metrics.credentialHeaders || metrics.rendererRequests || metrics.controlRequests > 1) {
+    status = 'FAIL';
+    code = 'CANARY_PRIVATE_PORT_REACHED';
+  }
+  const explicitDenial = status === 'PARTIAL' && metrics.controlRequests === 1 && metrics.rendererHttpStatus === 403;
+  log('integration-check', { name: 'credential-cross-port', status: explicitDenial ? 'PASS' : status, code, metrics,
+    detail: '独立端口对照请求可达，必须明确返回禁止且接收端无渲染器请求和凭据头。' });
   // This sample covers a private alternate port. Public redirects and post-crash takeover require separate evidence.
-  log('integration-check', { name: 'credential-canary', status, code, metrics });
+  log('integration-check', { name: 'credential-canary', status, code, metrics,
+    detail: '仅测本机异端口。跨域重定向、子框架和强退后接管待测。' });
 }
 
 module.exports = { observeCanary };

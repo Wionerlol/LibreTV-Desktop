@@ -33,7 +33,11 @@ $profileStorageRoot = Join-Path $runtimeTemp 'LibreTVDesktop-smoke'
 New-Item -ItemType Directory -Path $profileStorageRoot | Out-Null
 Write-Output "Smoke evidence directory: $runRoot"
 Write-Output "Smoke profile data directory: $profileStorageRoot"
+$buildStamp = Join-Path (Split-Path -Parent $exe) 'resources\libretv-runtime\desktop-build.json'
 ([pscustomobject]@{
+    BuildStampSha256 = if (Test-Path -LiteralPath $buildStamp -PathType Leaf) {
+        (Get-FileHash -LiteralPath $buildStamp -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
     Executable = $exe
     Sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     Windows = [Environment]::OSVersion.VersionString

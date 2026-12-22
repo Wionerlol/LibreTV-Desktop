@@ -101,6 +101,32 @@ async function inspectDownload(profile) {
   return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
 }
 
+// Execute before installing the renderer fixture shim. These requests must reach
+// the packaged routes and return the specific validation response. No external
+// endpoint or historical subscription is needed for this negative control.
+async function verifyPackagedRoutes() {
+  const metrics = {};
+  const cases = [
+    ['subscription', '/api/source-list', '无效的订阅地址'],
+    ['search', '/api/search', '请至少选择一个点播源', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ wd: 'Desktop smoke', sources: [] }),
+    }],
+    ['detail', '/api/detail?id=123', '无效的点播源配置'],
+  ];
+  for (const [name, path, expected, options] of cases) {
+    const start = performance.now();
+    const response = await fetch(path, { ...options, cache: 'no-store', signal: AbortSignal.timeout(4000) });
+    const payload = await response.json();
+    metrics[name + 'Ms'] = Math.round(performance.now() - start);
+    metrics[name + 'Status'] = response.status;
+    if (response.status !== 400 || payload?.error !== expected) {
+      return { status: 'FAIL', code: 'PACKAGED_ROUTE_' + name.toUpperCase(), metrics };
+    }
+  }
+  return { status: 'PASS', detail: '真实订阅、搜索、详情接口均返回预期的参数校验结果，未连接上游。', metrics };
+}
+
 // This routine runs inside the existing smoke profile only. It exercises the
 // real renderer with bounded local fixture replies; production routes keep their
 // normal networking, provenance, and private-address checks.
@@ -160,6 +186,38 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       };
     });
   };
+  // Only in the isolated smoke profile. Old-format rows deliberately have
+  // no derived replay flag, as would be the case when upgrading an existing library.
+  const movie = '跨会话续播样本';
+  const movieKey = JSON.stringify(['sample', 'movie']);
+  const libraryKey = 'libretv-library-v1';
+  const seedReplay = async () => {
+    const rows = await readDatabase('facts','libretv-viewing');
+    const base = Math.max(0,...rows.map(row=>row.sequence));
+    const old = crypto.randomUUID(), current = crypto.randomUUID();
+    const facts = [2300,120,180,900].map((position,i)=>({
+      sourceKey:'sample',vodId:'movie',title:movie,totalEpisodes:1,episodeIndex:0,
+      id:crypto.randomUUID(),origin:'a'.repeat(64),round:i===0 ? old : current,
+      intent:['resume','rewatch','resume','trial'][i],duration:5400,
+      playbackPosition:position,intervals:[[i===2 ? 120 : i===3 ? 899 : 0,position]],
+      timestamp:Date.now(),sequence:base+i+1,eligible:i!==3,sustained:i===0,watched:false,
+    }));
+    await new Promise((resolve,reject)=>{
+      const open = indexedDB.open('libretv-viewing');
+      open.onerror = () => reject(new Error('无法打开观看记录'));
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction('facts','readwrite');
+        tx.oncomplete = () => {db.close();resolve();};
+        tx.onabort = () => {db.close();reject(new Error('合成记录写入失败'));};
+        for (const row of facts) tx.objectStore('facts').add(row);
+      };
+    });
+    const library = JSON.parse(localStorage.getItem(libraryKey) || '{"entries":{},"lists":[]}');
+    library.entries[movieKey] = {title:movie,added:Date.now(),watched:true,follow:false};
+    localStorage.setItem(libraryKey, JSON.stringify(library));
+    return { rows:facts.length };
+  };
   const getDownload = async () => (await readDatabase('downloads')).find((item) => item.title === title);
   const getRecords = async () => {
     const download = await getDownload();
@@ -212,6 +270,26 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       return { history: observed.history, progress: observed.progress, download: Boolean(observed.download) };
     }, previous.history && previous.progress && previous.downloadSha256 && previous.sources ? 'PASS' : 'PARTIAL',
     '复查上一轮实际写入的观看、进度、源设置和下载状态');
+    if (previous.replay) await run('rewatch-restart',async()=>{
+      const hero = await eventually(()=>document.querySelector('.home-hero')?.textContent.includes(movie)
+        && document.querySelector('.home-hero'));
+      if (!hero.textContent.includes('03:00') || !hero.querySelector('a[href*="origin="]'))
+        throw new Error('首页重看位置异常');
+      const records = (await readDatabase('facts','libretv-viewing')).filter(row=>row.title===movie);
+      if (records.length!==4 || !records.some(row=>row.playbackPosition===2300) ||
+        !records.some(row=>row.intent==='trial' && row.playbackPosition===900)) throw new Error('历史丢失');
+      const entry = JSON.parse(localStorage.getItem(libraryKey)).entries[movieKey];
+      if (entry.watched!==true || entry.follow!==false) throw new Error('个人标记变化');
+      (await eventually(()=>document.querySelector('a[href="/?view=library"]'))).click();
+      const wall = await eventually(()=>document.querySelector('section[aria-label="我的片库"]'));
+      for (const tab of ['在看','已看']) {
+        button(tab,wall).click();
+        await eventually(()=>button(tab,wall)?.getAttribute('aria-pressed')==='true' &&
+          Array.from(wall.querySelectorAll('article')).some(el=>el.textContent.includes(movie) &&
+            (tab==='已看' || el.textContent.includes('03:00'))));
+      }
+      return { records:records.length, positionSeconds:180 };
+    },'PASS','合成旧格式轮次重启后，首页与片库在看保留三分钟位置，已看和历史并存。');
     if (previous.download) {
       await run('local-playback', async () => {
         if ((await fetch('/api/detail?id=offline-check')).status !== 503)
@@ -274,10 +352,11 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
   const sourceRows = [...(!presets && sourceList?.sources || []), source];
   const nativeFetch = window.fetch;
   const cover = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
-  const hits = { search: 0, detail: 0 };
+  const hits = { subscription: 0, search: 0, detail: 0 };
   window.fetch = async function (input, init) {
     const url = new URL(input instanceof Request ? input.url : input, origin);
     if (url.origin === origin && url.pathname === '/api/source-list' && url.searchParams.get('url') === subscriptionURL) {
+      hits.subscription++;
       return Response.json({ name: '集成验收', version: 2, sources: sourceRows, liveSources: [] });
     }
     if (url.origin === origin && url.pathname === '/api/search') {
@@ -296,14 +375,14 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       const params = JSON.parse(url.searchParams.get('source') || '{}');
       if (params.url !== source.url) throw new Error('详情源身份不符');
       hits.detail += 1;
-      return Response.json({ episodes: [playlistURL], episodeNames: ['合成第一集'],
+      return Response.json({ episodes: [playlistURL], episodeInfo: [{ label: '第1集' }],
         videoInfo: { title, cover, desc: '合成测试画面', sourceKey: params.key, sourceName: source.name } });
     }
     return nativeFetch.call(this, input, init);
   };
 
   try {
-    const imported = await run('source-import', async () => {
+    const imported = await run('source-import-ui', async () => {
       (await eventually(() => button('设置') || button('打开设置'))).click();
       const section = await eventually(() => button('数据源订阅') || button('片源与直播'));
       if (section === button('片源与直播')) {
@@ -336,8 +415,11 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       const close = button('关闭设置') || button('关闭', subscription.closest('[role="dialog"]') || document);
       if (close) close.click();
       else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      return { historicalImported: sourceRows.length - 1, historicalAlreadySeeded: presets?.count || 0, syntheticSources: 1 };
-    }, 'PARTIAL', '打包设置界面导入经校验的本地清单，订阅 HTTP 返回由隔离夹具提供');
+      if (!hits.subscription) throw new Error('未观察到订阅请求');
+      return { subscriptions: hits.subscription, historicalImported: sourceRows.length - 1, historicalAlreadySeeded: presets?.count || 0, syntheticSources: 1 };
+    }, 'PASS', '订阅夹具经过设置界面导入，已检查字段、数量与去重。');
+    note('source-import', imported ? 'PARTIAL' : 'FAIL',
+      '订阅上游 HTTP 使用夹具。实际远端订阅和生产解析链路仍需独立验证。');
 
     if (imported && presets) {
       // Use the ordinary settings operations and preserve their results for restart.
@@ -358,7 +440,7 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
         throw new Error(stage + '超时（合成搜索请求 ' + hits.search + '，合成详情请求 ' + hits.detail + '）');
       }
     };
-    const searched = await run('vod-search', async () => {
+    const searched = await run('vod-search-ui', async () => {
       const field = await searchWait('等待搜索框', () => document.querySelector('input[aria-label="搜索影片"]'));
       setText(field, title);
       await sleep(150);
@@ -379,7 +461,9 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       episode.click();
       await searchWait('等待进入播放页', () => location.pathname === '/watch');
       return { searches: hits.search, details: hits.detail };
-    }, 'PARTIAL', '真实搜索卡片、详情剧集和进入播放页，应用 API 返回由隔离夹具提供');
+    }, 'PASS', '搜索夹具经过结果卡片和详情选集进入播放页，已核对请求。');
+    note('vod-search', searched ? 'PARTIAL' : 'FAIL',
+      '应用搜索和详情响应使用夹具。真实上游、换源和续播仍需独立验证。');
 
     if (searched) {
       const fault = (code) => Object.assign(new Error(code), { code });
@@ -469,6 +553,7 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       note('native-download', 'NOT RUN', '未进入合成播放页面');
     }
     const observed = { ...(await getRecords()), sources: imported, presets };
+    if (observed.history) observed.replay = await run('rewatch-seed',seedReplay,'PASS','隔离配置写入已看、重看、续播和试播样本。');
     return { checks, observed };
   } finally {
     window.fetch = nativeFetch;
@@ -722,6 +807,14 @@ async function observeBusiness(window, log, { profile, phase, origin, fixture })
   } catch {
     log('integration-check', { name: 'indexeddb', status: 'FAIL', code: 'INDEXEDDB_PROBE_EXECUTION' });
   }
+  if (phase === 'initial') {
+    try {
+      const routes = await window.webContents.executeJavaScript('(' + verifyPackagedRoutes.toString() + ')()');
+      log('integration-check', { name: 'packaged-route-controls', ...routes });
+    } catch {
+      log('integration-check', { name: 'packaged-route-controls', status: 'FAIL', code: 'ROUTE_CONTROL_EXECUTION' });
+    }
+  }
   const names = phase === 'initial' ? ['preset-initial', 'source-import', 'vod-search', 'media-playback', 'native-download', 'downloaded-file-chromium']
     : ['business-persistence', 'preset-restart', 'local-playback'];
   let args;
@@ -782,4 +875,4 @@ async function observeBusiness(window, log, { profile, phase, origin, fixture })
   for (const check of observed.checks) log('integration-check', check);
 }
 
-module.exports = { createIntegrationSaveDialog, observeBusiness, prepareIntegrationFixtures, serveIntegrationMedia };
+module.exports = { verifyPackagedRoutes, createIntegrationSaveDialog, observeBusiness, prepareIntegrationFixtures, serveIntegrationMedia };
