@@ -56,3 +56,12 @@ it('quick pick uses real nearby episode labels, preserves reversed order mapping
   expect(nearby(detail,2,[undefined,null])).toEqual([4,3,2]);
   expect(nearby(detail,5)).toEqual([5]);
 });
+
+it('starts with the corrected first episode instead of the first source label',()=>{
+  const detail={videoInfo:{sourceKey:'s',sourceName:'站点'},
+    episodes:['https://video.invalid/a','https://video.invalid/b'],
+    episodeInfo:[{label:'S01E01'},{label:'S01E02'}]};
+  const bindings=[2,1].map(episode=>({work:'样本',season:2,cut:'main',episode}));
+  expect(firstPlayable(work,detail,bindings)).toBe(1);
+  expect(firstPlayable(work,detail,[bindings[0],null])).toBe(-1);
+});

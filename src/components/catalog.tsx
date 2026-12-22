@@ -15,7 +15,7 @@ import {
   charts, channels, withRatings, type RatingBatch, restoreChart, seriesTitle, sortDiscovery, type Bookmark, type Sort, matchRating, selectScore, platforms, asWork,
   type Feed, type Filter, type Platform, type Work,
 } from '@/lib/catalog';
-import { catalogSource, rememberMatch } from '@/lib/library';
+import { canonicalKey, catalogSource, rememberMatch } from '@/lib/library';
 import { WorkAssociation } from './work-association';
 import { useLibrary, WorkActions } from './library-actions';
 import { SmartImage } from './smart-image';
@@ -50,6 +50,7 @@ async function fetchFeed(feed: Feed, signal: AbortSignal, pages=1) {
 
 // Same session tab switches retain position. A fresh app opens the overview.
 let sessionChart: Bookmark | undefined;
+let sessionFacets: {chart:number;year:string;region:string;genre:string;filter:Filter;limit:number} | undefined;
 
 async function findWorks(query:string,signal:AbortSignal) {
   return (await api.searchWorks(query,signal)).items.map(item=>asWork(item,charts[1]));
@@ -131,7 +132,10 @@ function Browse({ view, query, onSearch }: Props) {
     },
   })):[]});
   const extra = ratings.flatMap(q=>q.data ? [q.data] : []);
-  const all = raw.map(r=>withRatings(details.get(r.key) ?? r,extra.find(b=>b.items?.[r.id])));
+  const all = raw.map((r,i)=>{
+    const item=withRatings(details.get(r.key) ?? r,extra.find(b=>b.items?.[r.id]));
+    return isChart && !overview ? {...item,rank:r.rank ?? i+1} : item;
+  });
   const matched = all.filter(row =>
     (!year || row.year === +year) && (!genre || row.genre?.split(' / ').includes(genre)) &&
     (!region || row.region?.split(' / ').includes(region)));
@@ -151,6 +155,13 @@ function Browse({ view, query, onSearch }: Props) {
         anchor.current=sessionChart;
         setChart(sessionChart.chart);
         setPages(pageCount(sessionChart));
+        if(sessionFacets?.chart===sessionChart.chart){
+          setYear(sessionFacets.year);
+          setRegion(sessionFacets.region);
+          setGenre(sessionFacets.genre);
+          setFilter(sessionFacets.filter);
+          setLimit(sessionFacets.limit);
+        }
       }
       const prefs = JSON.parse(localStorage.getItem('catalog-prefs') ?? '{}');
       const indices = (raw: unknown) => Array.isArray(raw) ? raw.filter(i => Number.isInteger(i) && charts[i]) : [];
@@ -160,6 +171,10 @@ function Browse({ view, query, onSearch }: Props) {
       if (Number.isInteger(bookmark?.chart) && charts[bookmark.chart] && typeof bookmark.index === 'string') setLast(bookmark);
     } catch { setNotice('未能读取榜单偏好'); }
   }, [isChart]);
+
+  useEffect(()=>{
+    if(isChart && chart>=0)sessionFacets={chart,year,region,genre,filter,limit};
+  },[isChart,chart,year,region,genre,filter,limit]);
 
   function save(p: number[], l: number[]) {
     try {
@@ -171,6 +186,7 @@ function Browse({ view, query, onSearch }: Props) {
   function open(index: number, key?:Bookmark) {
     if (overview) previous.current = window.scrollY;
     setNotice('');
+    sessionFacets=undefined;
     setAdditional(false);
     setFilter({...initial,platform:order[0]}); setRegion(''); setGenre(''); setYear('');
     anchor.current = key;
@@ -370,6 +386,7 @@ function Poster({ row, show, score, list, chart }: {
       <div className="mt-2 min-w-0">
         <div className="truncate text-sm font-medium">{row.title}</div>
         <p className="truncate text-xs text-muted">{[row.year,row.region,row.genre].filter(Boolean).join(' · ')}</p>
+        {list && row.summary && <p className="text-xs text-muted mt-2 line-clamp-3">{row.summary}</p>}
         {list && <p className="text-xs text-muted mt-2">{row.provider} · {row.isTv===undefined ? '影视作品' : row.isTv ? '剧集 / 节目' : '电影'} · {score ?? '暂无评分'}</p>}
       </div>
     </button>
@@ -432,18 +449,18 @@ function useCatalogPlayback(row:Work) {
     (library.sources?.[candidateId(chosen)]?.manual && assigned(chosen)===row.key &&
       detail.data.videoInfo.title?.trim()===chosen.name.trim() &&
       (!detail.data.videoInfo.year || detail.data.videoInfo.year.trim()===String(row.year))));
-  const first=detail.data ? firstPlayable(row,detail.data) : -1;
-  const failedCandidate = !choice && !previous && !!chosen && !detail.isFetching &&
-    (detail.isError || !!detail.data && (!verified || first<0));
-  useEffect(()=>{
-    if(failedCandidate && selectionKey) reject(ids=>ids.includes(selectionKey)?ids:[...ids,selectionKey]);
-  },[failedCandidate,selectionKey]);
   const matches = useLiveQuery(async()=>{
     if (!chosen || !detail.data || !history) return null;
     const resolved = await resolveEpisodes(chosen,detail.data,history).catch(()=>null);
     return resolved ? {...resolved,candidate:candidateId(chosen),detail:detail.data} : null;
   },[chosen,detail.data,history]);
   const validMatch = matches?.candidate === selectionKey && matches?.detail === detail.data ? matches : undefined;
+  const first=detail.data && validMatch ? firstPlayable(row,detail.data,validMatch.bindings) : -1;
+  const failedCandidate = !choice && !previous && !!chosen && !detail.isFetching &&
+    (detail.isError || !!detail.data && (!verified || !!validMatch && first<0));
+  useEffect(()=>{
+    if(failedCandidate && selectionKey) reject(ids=>ids.includes(selectionKey)?ids:[...ids,selectionKey]);
+  },[failedCandidate,selectionKey]);
   const current = validMatch?.current;
   const active = validMatch?.index ?? -1;
   const label = (index:number)=>episodeLabel(index,detail.data?.episodeInfo?.[index]?.label,validMatch?.bindings[index]);
@@ -507,7 +524,9 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
   const [spoilers, setSpoilers] = useState('strict');
   const [shown, reveal] = useState<number>();
   const {sources,search,candidates,chosen,selectionKey,choice,setChoice,current,active,detail,label,
-    episodes,href,remember,failedCandidate,rejected,retry,start}=useCatalogPlayback(row);
+    episodes,href,remember,failedCandidate,rejected,retry,start,validMatch}=useCatalogPlayback(row);
+  const {library}=useLibrary();
+  const store=useAppStore();
   const group = selectedGroup ?? (active>=0 ? Math.floor(active/50) : 0);
   const info = detail.data?.videoInfo;
   useEffect(() => {
@@ -589,6 +608,10 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
                 const index = group*50+i;
                 const extra = detail.data?.episodeInfo?.[index];
                 const expanded = shown === index;
+                const origin=validMatch?.origins[index];
+                const entry=library.entries[canonicalKey(library,candidateId(chosen))];
+                const seen=origin && (entry?.episodeMarks?.[origin] ?? validMatch?.watched[index]);
+                const show=seen || expanded || spoilers==='off';
                 return <div key={index} className="flex items-center gap-2 flex-wrap">
                   <Link prefetch={false} className={chip} aria-current={active===index?'true':undefined}
                   onClick={remember} href={href(index)}>
@@ -596,9 +619,11 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
                   {list && ' · '+chosen.sourceName}{active===index && ' · 在看'}
                 </Link>
                 {list && extra && <>
-                  {(expanded || spoilers === 'off' || spoilers === 'light') && <span>{extra.label}</span>}
-                  {(expanded || spoilers === 'off') && extra.description && <p>{extra.description}</p>}
-                  {spoilers !== 'off' && <button className="text-accent" onClick={() => reveal(expanded ? undefined : index)}>
+                  {extra.image && <SmartImage url={extra.image} mode={store.imageProxyMode} customProxy={store.customImageProxy}
+                    alt="" className={'w-20 aspect-video object-cover '+(!show && spoilers==='strict'?'blur-md':'')}/>}
+                  {(show || spoilers === 'light') && <span>{extra.label}</span>}
+                  {show && <p>{extra.description || '暂无单集简介'}</p>}
+                  {!seen && spoilers !== 'off' && <button className="text-accent" onClick={() => reveal(expanded ? undefined : index)}>
                     {expanded ? '收起' : '查看本集资料'}
                   </button>}
                 </>}

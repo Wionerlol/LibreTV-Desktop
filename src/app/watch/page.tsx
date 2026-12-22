@@ -519,7 +519,7 @@ function WatchContent() {
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-4">
         <div className={cn('grid grid-cols-1 gap-4', episodes.length !== 1 && 'lg:grid-cols-[1fr_300px]')}>
           <div>
-            <div className="aspect-video bg-black rounded-lg overflow-hidden">
+            <div className="isolate aspect-video bg-black rounded-lg overflow-hidden">
               {currentUrl ? (
                 <PlayerShell
                   url={currentUrl}

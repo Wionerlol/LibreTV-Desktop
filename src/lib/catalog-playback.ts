@@ -31,7 +31,6 @@ export async function resolveEpisodes(item:SearchResultItem, detail:VideoDetail,
   const {episodes,videoInfo} = detail;
   if (videoInfo.sourceKey!==item.sourceKey) return;
   const rows = history.filter(r=>r.sourceKey===item.sourceKey && r.vodId===item.vodId);
-  if (!rows.length) return;
   const origins=await Promise.all(episodes.map((mediaUrl,episodeIndex)=>viewingOrigin({
     sourceKey:item.sourceKey,vodId:item.vodId,title:item.name,mediaUrl,episodeIndex,
     episodeUrls:episodes,totalEpisodes:episodes.length,
@@ -63,7 +62,7 @@ export function clearMatch(row:Work,item:SearchResultItem,detail:VideoDetail) {
     (overlap(row.region,region) && (genreMatch || alignedType));
 }
 
-export function firstPlayable(row:Work,detail:VideoDetail) {
+export function firstPlayable(row:Work,detail:VideoDetail,bindings:Viewing['binding'][]=[]) {
   const valid=(index:number)=>/^https?:\/\//i.test(detail.episodes[index] ?? '') &&
     detail.episodes.indexOf(detail.episodes[index])===detail.episodes.lastIndexOf(detail.episodes[index]);
   if (row.isTv===false && detail.episodes.length===1 && !variant.test(detail.episodeInfo?.[0]?.label ?? '')) {
@@ -71,7 +70,8 @@ export function firstPlayable(row:Work,detail:VideoDetail) {
   }
   if (!row.isTv) return -1;
   const first=detail.episodes.flatMap((_,index)=>{
-    const n=episodeNumber(detail.episodeInfo?.[index]?.label);
+    if(bindings[index]===null)return [];
+    const n=episodeNumber(detail.episodeInfo?.[index]?.label,bindings[index]);
     return n?.episode===1 && n.season!==0 ? [index] : [];
   });
   return first.length===1 && valid(first[0]) ? first[0] : -1;
