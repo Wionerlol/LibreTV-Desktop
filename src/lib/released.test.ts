@@ -1,0 +1,43 @@
+import {expect,it} from 'vitest';
+import {linkedSources,markReleased,releasedSeason} from './released';
+import {associate,consolidate,emptyLibrary,sourceId} from './library';
+
+const refs=[1,2].map(n=>({sourceKey:'a',vodId:String(n),name:'星球 第'+n+'季'}));
+const [a,b]=refs.map(sourceId);
+const linked=consolidate({...refs.reduce((data,ref)=>associate(data,
+  {key:'豆瓣/'+ref.vodId,title:ref.name,isTv:true},ref,true),emptyLibrary),
+  seasons:{'豆瓣/1':{fromSource:a,toSource:b,next:'豆瓣/2'}}});
+const detail=(n:number,count:number)=>{
+  const labels=['SP1',...Array.from({length:count},(_,i)=>'S0'+n+'E'+(count-i))];
+  return {videoInfo:{sourceKey:'a',sourceName:'站',title:refs[n-1].name},
+    episodes:labels.map(label=>'https://example.invalid/'+label),episodeInfo:labels.map(label=>({label}))};
+};
+const auto=async()=>[];
+
+it('snapshots released numbered episodes, including previous seasons and excluding future releases',async()=>{
+  expect([...linkedSources(linked,a,true).values()]).toEqual([a]);
+  expect([...linkedSources(linked,b,true).values()]).toEqual([a,b]);
+  const one=await releasedSeason(linked,a,detail(1,2),auto);
+  const two=await releasedSeason(linked,b,detail(2,10),auto);
+  const next=await releasedSeason(linked,b,detail(2,11),auto);
+  const data=markReleased(linked,[one,two],true);
+  expect(Object.keys(data.entries['豆瓣/1'].episodeMarks!)).toHaveLength(2);
+  expect(Object.keys(data.entries['豆瓣/2'].episodeMarks!)).toEqual(next.origins.slice(0,10));
+  expect(data.entries['豆瓣/2'].episodeMarks![next.origins[10]]).toBeUndefined();
+  expect(data.entries['豆瓣/2'].watched).toBeUndefined();
+  const partial=await releasedSeason(linked,b,detail(2,11),auto,two.origins[3]);
+  expect(partial.origins).toEqual(two.origins.slice(0,4));
+  const undo=markReleased(data,[partial],false);
+  expect(undo.entries['豆瓣/2'].episodeMarks![two.origins[3]]).toBe(false);
+  expect(undo.entries['豆瓣/2'].episodeMarks![two.origins[4]]).toBe(true);
+});
+
+it('rejects changed identity, ambiguous order and detached media without changing the library',async()=>{
+  const wrong=detail(1,2);
+  wrong.videoInfo.title=refs[1].name;
+  const gap=detail(2,3);
+  gap.episodeInfo[2].label='SP2';
+  for(const input of [wrong,gap])await expect(releasedSeason(linked,b,input,auto)).rejects.toThrow();
+  await expect(releasedSeason(linked,b,detail(2,2),async()=>[undefined,null])).rejects.toThrow();
+  expect(linked.entries['豆瓣/2'].episodeMarks).toBeUndefined();
+});

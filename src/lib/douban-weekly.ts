@@ -77,12 +77,14 @@ export function doubanWeeklyToItem(raw: DoubanWeeklyRaw, isTv: boolean): DoubanI
   if (!raw.id || !raw.title || !cover) return undefined;
   const fields = raw.card_subtitle?.split(' / ') ?? [];
   const knownLayout = fields.length >= 3 && /^\d{4}$/.test(fields[0]);
+  // Missing fields and invalid sentinel values are not confirmed absences.
+  const rating = typeof raw.rating==='number' && raw.rating>0 && raw.rating<=10 ? raw.rating : undefined;
   const year = Number(raw.year ?? (knownLayout ? fields[0] : undefined));
   const genre = Array.isArray(raw.genres) && raw.genres.filter(g => typeof g === 'string').join(' / ');
   const region = Array.isArray(raw.regions) && raw.regions.filter(g => typeof g === 'string').join(' / ');
   return {
     ...(Number.isInteger(year) && year > 1800 && year < 3000 ? { year } : {}),
-    ...(raw.rating_count && Number.isSafeInteger(raw.rating_count) && raw.rating_count > 0 && raw.rating ? { votes: raw.rating_count } : {}),
+    ...(raw.rating_count && Number.isSafeInteger(raw.rating_count) && raw.rating_count > 0 && rating ? { votes: raw.rating_count } : {}),
     ...(raw.rank && Number.isSafeInteger(raw.rank) && raw.rank > 0 ? { rank: raw.rank } : {}),
     ...(knownLayout && fields[1] && fields[2] ? {
       region: fields[1].split(/\s+/).join(' / '), genre: fields[2].split(/\s+/).join(' / '),
@@ -92,7 +94,8 @@ export function doubanWeeklyToItem(raw: DoubanWeeklyRaw, isTv: boolean): DoubanI
     id: String(raw.id),
     title: raw.title,
     cover,
-    rating: raw.rating && raw.rating > 0 ? String(raw.rating) : undefined,
+    rating: rating ? String(rating) : undefined,
+    ...(!rating && raw.rating!==0 ? {ratingUnknown:true} : {}),
     isTv,
   };
 }

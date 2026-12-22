@@ -58,7 +58,7 @@ export function compareScores(a: Scores, b: Scores, platform: Platform, asc: boo
     (x.value - y.value) * (asc ? 1 : -1);
 }
 
-export type Bookmark = { chart:number; index:string; offset?:number; period?:string; neighbor?:string };
+export type Bookmark = { chart:number; index:string; top?:number; offset?:number; period?:string; neighbor?:string };
 
 export function restoreChart(rows:Work[], bookmark:Bookmark) {
   const period = rows[0]?.period;
@@ -103,6 +103,12 @@ export function seriesTitle(title:string) {
 export type ExternalRating = {value:number|null;votes:number;at:number;id:string};
 export type Supplement = Partial<Record<'Bangumi'|'IMDb',ExternalRating>>;
 export type RatingBatch = {items:Record<string,Supplement>;partial:boolean};
+
+export function ratingBatches(rows:Pick<Work,'provider'|'id'>[]) {
+  const ids = [...new Set(rows.filter(r=>r.provider==='豆瓣' && /^[1-9]\d{0,10}$/.test(r.id)).map(r=>r.id))];
+  // Preserve full batches when pages are appended, canonicalize each query key.
+  return Array.from({length:Math.ceil(ids.length/50)},(_,i)=>ids.slice(i*50,i*50+50).sort().join(','));
+}
 
 export function withRatings(row:Work, batch:RatingBatch|undefined): Work {
   const extra = row.provider==='豆瓣' && /^\d+$/.test(row.id) && batch?.items?.[row.id];

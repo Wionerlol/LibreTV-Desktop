@@ -1,4 +1,4 @@
-import { playbackState, workKey, type Entry, type Library } from '@/lib/library';
+import { canonicalKey, rowEntry, rowKey, playbackState, workKey, type Entry, type Library } from '@/lib/library';
 import type { Viewing } from '@/lib/viewing';
 
 export type Card = Entry & {
@@ -8,6 +8,9 @@ export type Card = Entry & {
   completed: boolean;
   watchedCount: number;
   remaining?: number;
+  batchKey?: string;
+  batchTitle?: string;
+  batchRow?: Viewing;
 };
 export const tabs = ['全部', '想看', '在看', '追更', '收藏', '已看'] as const;
 export type Filter = {
@@ -20,7 +23,16 @@ export type Filter = {
 };
 
 export function libraryCards(rows: Viewing[], data: Library): Card[] {
-  const entries = new Map(Object.entries(data.entries));
+  const entries = new Map<string,Entry>();
+  const seasons = new Map<string,string[]>();
+  const bySeason = new Map<string,Viewing>();
+  for(const [key,entry] of Object.entries(data.entries)){
+    const root=canonicalKey(data,key);
+    const group=seasons.get(root) ?? [];
+    group.push(key);
+    seasons.set(root,group);
+    entries.set(root,data.entries[root] ?? entry);
+  }
   const state = playbackState(rows);
   const active = new Map<string, Viewing>();
   const timelines = new Map<string, string>();
@@ -28,9 +40,11 @@ export function libraryCards(rows: Viewing[], data: Library): Card[] {
   const members = new Set(data.lists.filter(list => !list.rule).flatMap(list => list.members));
   for (const row of rows) {
     const id = workKey(row,data);
+    const key=rowKey(data,row);
+    if(row.main && !bySeason.has(key))bySeason.set(key,row);
     timelines.set(row.origin, row.timeline);
     if (row.main && !active.has(id)) active.set(id, row);
-    if (data.entries[id]?.episodeMarks?.[row.origin] ?? row.watched) {
+    if (rowEntry(data,row)?.episodeMarks?.[row.origin] ?? row.watched) {
       const seen = watched.get(id) ?? new Set<string>();
       seen.add(row.timeline);
       watched.set(id, seen);
@@ -45,17 +59,33 @@ export function libraryCards(rows: Viewing[], data: Library): Card[] {
   return Array.from(entries).flatMap(([id, entry]) => {
     const row = active.get(id);
     const seen = new Set(watched.get(id));
-    for (const [key, value] of Object.entries(entry.episodeMarks ?? {})) {
-      if (value) seen.add(timelines.get(key) ?? key);
+    const group=seasons.get(id) ?? [];
+    for (const key of group) {
+      for(const [origin,value] of Object.entries(data.entries[key].episodeMarks ?? {})){
+        if(value)seen.add(timelines.get(origin) ?? origin);
+      }
     }
-    const completed = entry.watched ?? !!seen.size;
+    const completed = group.some(key=>data.entries[key].watched) ||
+      ((row && rowEntry(data,row)?.watched) ?? entry.watched ?? !!seen.size);
     if (!entry.want && !entry.star && !entry.follow && !completed && !members.has(id) &&
         !row?.sustained && !(row && state(row).rewatch) && !watched.has(id) && data.pin !== id) return [];
-    const playing = !!row && state(row, entry).playing;
-    const batch = entry.updateOrigins?.map(origin => timelines.get(origin) ?? origin);
-    const remaining = batch?.length ? [...new Set(batch)].filter(key => !seen.has(key)).length : undefined;
+    const playing = !!row && state(row, rowEntry(data,row)).playing;
+    // A series has one reminder. Dismissing it advances only the displayed
+    // season, so another outstanding batch can then surface independently.
+    const batches=group.flatMap(key=>{
+      const season=data.entries[key];
+      if(!season.follow || !season.latest || season.latest <= (season.ignored ?? 0))return [];
+      const batch=season.updateOrigins?.map(origin=>timelines.get(origin) ?? origin);
+      const remaining=batch?.length ? [...new Set(batch)].filter(origin=>!seen.has(origin)).length : undefined;
+      if(remaining===0)return [];
+      return [{batchKey:key,batchTitle:season.title,batchRow:bySeason.get(key),remaining,
+        latest:season.latest,updated:season.updated,ignored:season.ignored}];
+    }).sort((a,b)=>(b.updated ?? 0)-(a.updated ?? 0));
     const title = row && data.seasons?.[id] ? row.title : entry.title;
-    return [{ ...entry, title, id, row, playing, completed, watchedCount: seen.size, remaining }];
+    const current=row && rowEntry(data,row) || entry;
+    return [{ ...entry, title, id, row, playing, completed, watchedCount: seen.size,
+      ...(batches[0] ?? {latest:current.latest,ignored:current.ignored,updated:current.updated,
+      remaining:current.updateOrigins?.length ? 0 : undefined}) }];
   });
 }
 

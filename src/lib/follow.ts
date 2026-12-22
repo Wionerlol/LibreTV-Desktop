@@ -28,7 +28,7 @@ export async function numberedSeries(row: Viewing, detail: VideoDetail) {
 export function followChange(entry: Entry, row: Viewing, series: {count:number; ended:boolean}, now: number) {
   if (entry.follow === false || !entry.follow && (!row.sustained || series.ended || entry.removed)) return entry;
   const next = entry.follow ? entry : { ...entry, follow: true };
-  if (series.count <= Math.max(row.totalEpisodes, entry.latest ?? 0, entry.ignored ?? 0)) return next;
+  if (series.count <= Math.max(row.totalEpisodes, entry.latest ?? 0, entry.observed ?? 0, entry.ignored ?? 0)) return next;
   return { ...next, latest: series.count, updated: now };
 }
 
@@ -39,7 +39,7 @@ export function hasUpdate(entry?: Entry) {
 // Persist only the identity of the newly released episodes. Starting one of
 // them changes row.totalEpisodes, so it cannot serve as the batch boundary.
 export async function updateOrigins(row: Viewing, entry: Entry, episodes: string[], reversed = false) {
-  const start = Math.max(row.totalEpisodes, entry.latest ?? 0, entry.ignored ?? 0);
+  const start = Math.max(row.totalEpisodes, entry.latest ?? 0, entry.observed ?? 0, entry.ignored ?? 0);
   if (episodes.length <= start) return;
   const origins = hasUpdate(entry) ? [...entry.updateOrigins ?? []] : [];
   for (let order = start; order < episodes.length; order++) {
@@ -48,4 +48,16 @@ export async function updateOrigins(row: Viewing, entry: Entry, episodes: string
       mediaUrl: episodes[index], episodeUrls: episodes }));
   }
   return origins;
+}
+
+// A confirmed later season may not have been played yet. Establish the
+// released baseline without inventing a play or treating old episodes as new.
+export function observeRelease(entry:Entry,origins:string[],now:number) {
+  if(!entry.follow || !origins.length)return entry;
+  const previous=Math.max(entry.observed ?? 0,entry.latest ?? 0,entry.ignored ?? 0);
+  if(!previous)return {...entry,observed:origins.length};
+  if(origins.length<=previous)return entry;
+  return {...entry,latest:origins.length,updated:now,updateOrigins:[
+    ...hasUpdate(entry) ? entry.updateOrigins ?? [] : [],...origins.slice(previous),
+  ]};
 }

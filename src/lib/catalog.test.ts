@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { asWork, charts, compareScores, matchRating, type Scores } from './catalog';
+import { asWork, charts, compareScores, ratingBatches, matchRating, type Scores } from './catalog';
 
 it('keeps equally numbered works and their ratings separate across providers', () => {
   const item = { id: '1', title: 'A', cover: '', rating: '8.2' };
@@ -82,4 +82,23 @@ it('guards explicit season order when linking different source IDs',()=>{
   expect(adjacentSeasons('样本 第三季','样本 第二季')).toBe(false);
   expect(adjacentSeasons('样本 S1','样本 S3')).toBe(false);
   expect(adjacentSeasons('样本 S0','样本 S1')).toBe(false);
+});
+
+it.each([
+  [undefined,'pending','pending'],[-1,'pending','pending'],[7.8,'excluded','excluded'],[8.4,'included','included'],
+  [0,'included','excluded'],
+] as const)('distinguishes missing, invalid and confirmed empty weekly ratings (%s)',(rating,def,strict)=>{
+  const item=doubanWeeklyToItem({id:'1',title:'样本',cover:'poster',year:2024,genres:['动作'],regions:['中国大陆'],rating},false)!;
+  const scores={...asWork(item,charts[0]).scores,IMDb:8.6};
+  expect(matchRating(scores,{platform:'豆瓣',min:8,rule:'default'}).status).toBe(def);
+  expect(matchRating(scores,{platform:'豆瓣',min:8,rule:'strict'}).status).toBe(strict);
+});
+
+it('uses unique valid Douban IDs for stable additional rating requests',()=>{
+  const rows=Array.from({length:51},(_,i)=>({provider:'豆瓣' as const,id:String(i+1)}));
+  const batches=ratingBatches([...rows,rows[2],{provider:'Bangumi',id:'188'},{provider:'豆瓣',id:'0'},{provider:'豆瓣',id:'999999999999'}]);
+  expect(batches).toHaveLength(2);
+  expect(batches[0].split(',')).toHaveLength(50);
+  expect(batches[0]).toEqual(ratingBatches(rows.slice(0,50).reverse())[0]);
+  expect(batches[1]).toBe('51');
 });

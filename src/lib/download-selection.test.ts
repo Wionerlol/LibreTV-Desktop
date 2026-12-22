@@ -1,6 +1,7 @@
 import { episodeLabel, episodeNavigation } from './episode-label';
 import { expect, it } from 'vitest';
-import { nextSelection, planDownloads } from './download-selection';
+import type { Viewing } from './viewing';
+import { downloadProgress, nextSelection, planDownloads, seasonSelection } from './download-selection';
 
 it('uses a fixed range even if a member is already saved or missing', () => {
   const episodes = Array.from({ length: 12 }, (_, i) => ({ title: String(i + 1), url: 'media-' + i }));
@@ -45,4 +46,53 @@ it('uses the same corrected next episode as playback, preserving the original so
   expect(planDownloads(episodes,selected,new Set([episodes[1].url])).filter(r=>!r.reason).map(r=>r.index)).toEqual([2,0]);
   expect(nextSelection(episodes.map((e,i)=>i===1?{...e,binding:null}:e),2,3)).toEqual([2]);
   expect(episodes[2].episodeLabel).toBe('S01E03');
+});
+
+it('limits all and unwatched to released current-season episodes, in episode order', () => {
+  const episodes = ['S02E01','SP1','S01E09','S01E08','S01E07','S01E10','S01E11','S00E01']
+    .map((episodeLabel,i)=>({episodeLabel,title:episodeLabel,url:i===6?'':String(i),watched:i===4,released:i!==5}));
+  expect(seasonSelection(episodes,3)).toEqual([4,3,2]);
+  expect(seasonSelection(episodes,3,true)).toEqual([3,2]);
+  expect(seasonSelection(episodes,1)).toEqual([]);
+  expect(seasonSelection(episodes,7)).toEqual([]);
+  const next=nextSelection(episodes,3,4);
+  expect(next).toEqual([3,2,5,6]);
+  expect(planDownloads(episodes,next,new Set(['2'])).map(r=>r.reason)).toEqual(['','已有文件或任务','未发布','缺少片源']);
+});
+
+it('never widens a shortcut across cuts, ambiguous duplicates, unresolved or detached rows', () => {
+  const episodes = [8,9,9,10,11].map((episode,i) => ({title:String(episode),url:String(i),
+    binding:{work:'show',season:1,cut:i===2?'director':'original',episode}}));
+  expect(seasonSelection(episodes,0)).toEqual([0,1,3,4]);
+  expect(nextSelection(episodes,0,3)).toEqual([0,1,3]);
+  expect(nextSelection(episodes,2,3)).toEqual([2]);
+  const duplicate=[...episodes,{...episodes[1],url:'5'}];
+  expect(seasonSelection(duplicate,0)).toEqual([0,3,4]);
+  expect(nextSelection(duplicate,0,3)).toEqual([0]);
+  expect(nextSelection(duplicate,1,3)).toEqual([]);
+  const sameUrl=episodes.map((ep,i)=>i===3?{...ep,url:'1'}:ep);
+  expect(nextSelection(sameUrl,0,3)).toEqual([0]);
+  expect(seasonSelection(episodes.map((ep,i)=>i===0?{...ep,binding:null}:ep),0)).toEqual([]);
+  expect(seasonSelection(episodes.map((ep,i)=>i===1?{...ep,binding:undefined}:ep),0)).toEqual([0,3,4]);
+});
+
+it('keeps the active replay in a fixed range after resume, despite an earlier completion or later trial', () => {
+  const base = {sourceKey:'a',vodId:'s',timeline:'cut',origin:'eight',eligible:true,main:false};
+  const rows = [
+    {...base,round:'new',intent:'trial',watched:true,eligible:false,playbackPosition:1500},
+    {...base,round:'new',intent:'resume',watched:false,main:true,playbackPosition:1390},
+    {...base,round:'new',intent:'rewatch',watched:false,playbackPosition:120},
+    {...base,round:'old',intent:'resume',watched:true,playbackPosition:2700},
+  ] as Viewing[];
+  const source = {title:'Series',added:1,episodeMarks:{eight:true}};
+  const progress = downloadProgress(rows,{entries:{},lists:[]});
+  const episodes = Array.from({length:11},(_,i)=>({title:String(11-i),episodeLabel:'S01E'+(11-i),url:String(11-i),
+    ...(i===3?progress('cut','eight',source):{})}));
+  expect(episodes[3]).toMatchObject({watched:false,inProgress:true});
+  const plan=planDownloads(episodes,nextSelection(episodes,3,3),new Set(['9']));
+  expect(plan.map(r=>r.episode.title)).toEqual(['8','9','10']);
+  expect(plan.filter(r=>!r.reason).map(r=>r.episode.title)).toEqual(['8','10']);
+  expect(progress('cut','aligned')).toEqual({watched:false,inProgress:true});
+  expect(progress('other','aligned')).toEqual({watched:false,inProgress:false});
+  expect(progress('other','eight',source)).toEqual({watched:true,inProgress:false});
 });

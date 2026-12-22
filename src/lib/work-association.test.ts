@@ -51,3 +51,34 @@ it('groups different season IDs only after confirmation and preserves both media
   expect(libraryCards([later,row],detached)).toHaveLength(2);
   expect(row.playbackPosition).toBe(1390);
 });
+
+it('keeps opt-out and marks with the second season across link, reload and unlink',()=>{
+  const separate=associate(associate(emptyLibrary,first,a,true),other,b,true);
+  const origin='e'.repeat(64);
+  const later={...row,...b,origin,timeline:'second'};
+  Object.assign(separate.entries[other.key],{follow:false,episodeMarks:{[origin]:true}});
+  const linked=consolidate({...separate,seasons:{[first.key]:{
+    fromSource:sourceId(a),toSource:sourceId(b),next:other.key}}});
+  expect(linked.entries[first.key].episodeMarks).toBeUndefined();
+  expect(linked.entries[first.key].follow).toBe(false);
+  const reopened=consolidate(JSON.parse(JSON.stringify(linked)));
+  const split={...reopened,seasons:{[first.key]:null}};
+  expect(isLibrary(split)).toBe(true);
+  expect(split.entries[other.key]).toMatchObject({follow:false,episodeMarks:{[origin]:true}});
+  expect(resumeRows([later],split).current).toHaveLength(0);
+  expect(libraryCards([later],split).find(x=>x.id===other.key)).toMatchObject({playing:false,completed:true});
+});
+
+it('tracks later seasons independently of an ignored season and shows one card',()=>{
+  const separate=associate(associate(emptyLibrary,first,a,true),other,b,true);
+  Object.assign(separate.entries[first.key],{follow:true,ignored:12,latest:12});
+  const linked=consolidate({...separate,seasons:{[first.key]:{
+    fromSource:sourceId(a),toSource:sourceId(b),next:other.key}}});
+  const later={...row,...b,origin:'two',timeline:'second',totalEpisodes:2};
+  expect(linked.entries[other.key]?.follow).toBe(true);
+  linked.entries[other.key]={...followChange(linked.entries[other.key],later,{count:3,ended:false},42),updateOrigins:['e'.repeat(64)]};
+  const cards=libraryCards([later,row],linked);
+  expect(cards).toHaveLength(1);
+  expect(cards[0]).toMatchObject({latest:3,remaining:1});
+  expect(linked.entries[first.key].ignored).toBe(12);
+});

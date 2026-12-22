@@ -9,6 +9,9 @@ import { api } from '@/lib/client-api';
 import { resolveSource, useAppStore } from '@/lib/store';
 import { LibraryActions, WorkActions, useLibrary } from './library-actions';
 import { arrangeCards, libraryCards, pendingUpdates, listCards, matchCard, moveCards, tabs, type Filter, type Card } from './library-wall-model';
+import { markReleased, type Released } from '@/lib/released';
+import { releasedSeries } from './released-series';
+import { canonicalKey, editSeries, sourceId } from '@/lib/library';
 import { followStatus, retryFollow } from '@/lib/follow-status';
 import { SmartImage } from './smart-image';
 import { enqueueDownload, requestShowDownloadManager } from './download-manager';
@@ -47,6 +50,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
   const [over, setOver] = useState('');
   const [after, setAfter] = useState(false);
   const [pinned, setPinned] = useState(false);
+  const [batchDetail, setBatchDetail] = useState(false);
   const [detail, setDetail] = useState('');
   const [name, setName] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
@@ -62,10 +66,12 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
   const sorted = arrangeCards(matching, library.orders?.[scope] ?? [], sort);
   const ids = sorted.map(card => card.id);
   const chosen = sorted.filter(card => selected.includes(card.id));
-  const current = cards.find(card => card.id === detail);
+  const selectedCard = cards.find(card => card.id === detail);
+  const current = batchDetail && selectedCard?.batchRow ?
+    {...selectedCard,row:selectedCard.batchRow,title:selectedCard.batchTitle ?? selectedCard.title} : selectedCard;
   const updates = cards.filter(card => pendingUpdates(card) > 0);
   const report = useSyncExternalStore(followStatus.subscribe, followStatus.get, followStatus.initial);
-  const unavailable = report.failed.filter(key => library.entries[key]?.follow);
+  const unavailable = [...new Set(report.failed.filter(key => library.entries[key]?.follow).map(key=>canonicalKey(library,key)))];
   const sidebar = pinned || manage || !!drag.length;
 
   function clear() {
@@ -140,16 +146,37 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
     return sorted.filter(item => affected.includes(item.id)).map(item => item.title).join('、');
   }
 
-  function mark(key: 'star' | 'watched' | 'removed', value: boolean, label: string) {
-    const affected = chosen.filter(item => (key === 'watched' ? item.completed : !!item[key]) !== value);
+  async function mark(key: 'star' | 'watched' | 'removed', value: boolean, label: string) {
+    const affected:Card[]=[];
+    const batches:Released[]=[];
+    try {
+      for(const item of chosen){
+        const ref=item.row ? sourceId(item.row) : library.seasons?.[item.id]?.fromSource ??
+          Object.keys(library.sources ?? {}).find(id=>library.sources?.[id]?.subject===item.id);
+        if(key==='watched' && (item.row && item.row.totalEpisodes>1 || library.seasons?.[item.id] ||
+          item.follow!==undefined || ref && library.sources?.[ref]?.proof?.isTv)){
+          if(!ref)throw Error();
+          const snapshot=await releasedSeries(library,ref);
+          if(snapshot.some(batch=>batch.origins.some(origin=>library.entries[batch.key]?.episodeMarks?.[origin]!==value))){
+            batches.push(...snapshot);
+            affected.push(item);
+          }
+        }else if((key==='watched'?item.completed:!!item[key])!==value)affected.push(item);
+      }
+    } catch {
+      window.alert('无法完整核对已发布季集，本次未修改。请检查片源或从详情逐集管理。');
+      return;
+    }
+    const scope=batches.map(batch=>batch.title+' · '+batch.origins.length+' 集已发布正片').join('\n');
     const note = key === 'removed' ? '只从默认影视墙隐藏，保留片单、标记、历史和下载。' : '保留真实观看位置。';
-    if (!affected.length || !window.confirm(`${label} · 将改变 ${affected.length} 部，已符合 ${chosen.length - affected.length} 部。\n${chosenTitles(affected.map(item => item.id))}\n${note}`)) return;
+    if (!affected.length || !window.confirm(`${label} · 将改变 ${affected.length} 部，已符合 ${chosen.length - affected.length} 部。\n${chosenTitles(affected.map(item => item.id))}\n${scope}\n${note}`)) return;
     if (save(data => {
       const entries = { ...data.entries };
       for (const item of affected) entries[item.id] = {
         ...entries[item.id] ?? { title: item.title, pic: item.pic, added: item.added }, [key]: value,
       };
-      return { ...data, entries };
+      const updated=affected.reduce((next,item)=>editSeries(next,item.id,{[key]:value}),{ ...data, entries });
+      return markReleased(updated,batches,value);
     }, true)) clear();
   }
 
@@ -173,7 +200,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
       enqueueDownload({
         sourceKey: row.sourceKey, vodId: row.vodId, title: row.title, workTitle: row.title, current,
         url: episodes[current], episodes: episodes.map((url, index) => ({
-          url, watched: card.episodeMarks?.[origins[index]] ?? rows.some(item => item.origin === origins[index] && item.watched),
+          url,
           episodeLabel: info.episodeInfo?.[index]?.label,
           title: episodes.length > 1 ? card.title + ' ' + episodeLabelAt(info,index) : card.title,
         })),
@@ -205,7 +232,8 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
       return { ...data, orders: { ...data.orders, [scope]: all.map(id => ids.includes(id) ? moved[index++] : id) } };
     });
   }
-  function inspect(card: Card) {
+  function inspect(card: Card, update=false) {
+    setBatchDetail(update);
     setDetail(card.id);
     dialog.current?.showModal();
   }
@@ -259,12 +287,12 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
         <h3 className="font-semibold">追更动态</h3>
         <div className="flex gap-3 overflow-x-auto">{updates.map(card =>
           <div key={card.id} className="shrink-0 bg-chip p-3 rounded-xl text-sm">
-            <button onClick={() => inspect(card)}>{card.title} · 更新至第 {card.latest} 集</button>
+            <button onClick={() => inspect(card,true)}>{card.batchTitle ?? card.title} · 更新至第 {card.latest} 集</button>
             <p className="mt-1 text-accent">还有 {pendingUpdates(card)} 集新内容未看</p>
             {card.row && <p className="text-xs mt-1">上次观看 · {position(card)}</p>}
             {card.updated && <p className="text-xs mt-1 text-muted">发现更新 · {new Date(card.updated).toLocaleString()}</p>}
             <button className="block text-muted text-xs mt-2" onClick={() => save(data => ({ ...data,
-              entries: { ...data.entries, [card.id]: { ...data.entries[card.id], ignored: card.latest } } }), true)}>忽略本次更新</button>
+              entries: { ...data.entries, [card.batchKey ?? card.id]: { ...data.entries[card.batchKey ?? card.id], ignored: card.latest } } }), true)}>忽略本次更新</button>
           </div>)}</div>
       </section>}
       <div className="flex items-center flex-wrap gap-2">
@@ -359,7 +387,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
               <button className="pointer-events-auto underline p-1" onClick={() => inspect(card)}>详情</button>
               <button className="pointer-events-auto underline p-1" onClick={() => save(data => {
                 const entry = data.entries[card.id] ?? { title: card.title, pic: card.pic, added: card.added };
-                return { ...data, entries: { ...data.entries, [card.id]: { ...entry, star: !entry.star } } };
+                return editSeries({ ...data, entries: { ...data.entries, [card.id]:entry } },card.id,{star:!entry.star});
               }, true)}>{card.star ? '取消收藏' : '收藏'}</button>
             </div>
           </div>}

@@ -56,13 +56,16 @@ export function stepEpisode(detail: VideoDetail, index: number, step: 1 | -1, bi
 
 // A gap, silently detached entry or alternate cut cannot prove the season ended.
 export function atSeasonEnd(detail: VideoDetail, index: number, bindings: Binding[]) {
-  const numbers = detail.episodes.map((_,i) => bindings[i] === null ? undefined :
-    episodeNumber(detail.episodeInfo?.[i]?.label,bindings[i]));
+  // A source-level route was confirmed against its original work and cut.
+  // Episode-level edits retain their own navigation, but cannot authorize
+  // leaving that work for another provider ID, even after a complete remap.
+  if (bindings.some(binding => binding !== undefined && binding !== 'auto')) return false;
+  if (new Set(detail.episodes).size !== detail.episodes.length || !detail.episodes[index]) return false;
+  const numbers = detail.episodes.map((_,i) => episodeNumber(detail.episodeInfo?.[i]?.label));
   const current = numbers[index];
   if (!current?.episode || current.season === 0) return false;
   const used = new Set<number>();
   for (const [i,n] of numbers.entries()) {
-    if (bindings[i] === null) return false;
     if (n?.season === 0 || !n && /^(?:特别篇|番外|剧场版|SP)\s*\d*$/i.test(detail.episodeInfo?.[i]?.label.trim() ?? '')) continue;
     if (!n?.episode || n.season !== current.season || n.episode > current.episode || used.has(n.episode)) return false;
     used.add(n.episode);

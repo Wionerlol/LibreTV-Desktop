@@ -66,7 +66,7 @@ export function viewingOrigin(input: Input) {
     unique ? null : [urls, input.episodeIndex, input.totalEpisodes]]);
 }
 
-function timeline(origin: string, binding?: Target) {
+export function timeline(origin: string, binding?: Target) {
   return binding && binding !== 'auto'
     ? JSON.stringify([binding.work, binding.season, binding.episode, binding.cut])
     : origin;

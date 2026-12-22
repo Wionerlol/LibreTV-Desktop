@@ -4,8 +4,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { DownloadSelection } from './download-selection';
 import { LocalPlayer, type SavedDownload } from './download-local';
 import { episodeLabel } from '@/lib/episode-label';
-import { listViewings, viewingDb, viewingOrigin } from '@/lib/viewing';
-import type { DownloadEpisode } from '@/lib/download-selection';
+import { readLibrary, seasonEntry } from '@/lib/library';
+import { listViewings, timeline, viewingDb, viewingOrigin } from '@/lib/viewing';
+import { downloadProgress, type DownloadEpisode } from '@/lib/download-selection';
 import { Drawer } from './drawer';
 import { Icon } from './icon';
 import { useToast } from './toast';
@@ -265,18 +266,25 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
       const version = ++selectionVersion.current;
       const prepare = async () => {
         if (!detail.sourceKey || !detail.vodId || !detail.episodes?.length) return detail;
-        const watched = new Set((await listViewings()).filter(row => row.watched).map(row => row.origin));
         const episodeUrls = detail.episodes.map(item => item.url);
         const origins = await Promise.all(detail.episodes.map((ep, i) => viewingOrigin({
           sourceKey: detail.sourceKey!, vodId: detail.vodId!, title: detail.title,
           episodeIndex: i, totalEpisodes: episodeUrls.length, mediaUrl: ep.url, episodeUrls,
         })));
-        const rules = await viewingDb.rules.bulkGet(origins);
+        // All entry points use the same committed facts, including corrected
+        // labels, aligned providers and playback that began in an older session.
+        const [rows,rules] = await viewingDb.transaction('r', viewingDb.facts, viewingDb.rules,
+          () => Promise.all([listViewings(), viewingDb.rules.bulkGet(origins)]));
+        const library = readLibrary();
+        const source = seasonEntry(library,JSON.stringify([detail.sourceKey,detail.vodId]));
+        const progress = downloadProgress(rows,library);
         const episodes = detail.episodes.map((ep, i) => {
-          const binding = rules[i]?.revisions.at(-1)?.target;
+          const revision = rules[i]?.revisions.at(-1);
+          const binding = revision?.target;
+          const key = revision?.shared?.key ?? timeline(origins[i],binding);
           const title = detail.workTitle && episodeUrls.length > 1
             ? detail.workTitle + ' ' + episodeLabel(i, ep.episodeLabel, binding) : ep.title;
-          return { ...ep, binding, title, watched: ep.watched ?? watched.has(origins[i]) };
+          return { ...ep, binding, title, ...progress(key,origins[i],binding === null ? undefined : source) };
         });
         return { ...detail, episodes };
       };
@@ -405,7 +413,7 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
   return (
     <Drawer open={isOpen} onClose={close} title={selection ? '确认下载' : local ? '本地播放' : '下载管理'}
       width={local ? 'max-w-5xl' : 'max-w-lg'}>
-      {selection ? <DownloadSelection payload={selection} existing={new Set(tasks.map(t => t.url))}
+      {selection ? <DownloadSelection key={selectionVersion.current} payload={selection} existing={new Set(tasks.map(t => t.url))}
         onClose={close} onStart={async indices => {
           for (const index of indices) await add(selection, index);
           setSelection(undefined);

@@ -4,7 +4,7 @@ import { useState, useEffect, useRef } from 'react';
 import { useQueries, useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
 import { episodeLabel } from '@/lib/episode-label';
-import { clearMatch, firstPlayable, nearby, candidateId, previousCandidate, reasonToConfirm, resolveEpisodes } from '@/lib/catalog-playback';
+import { clearMatch, metadataConflict, episodeFits, firstPlayable, nearby, candidateId, previousCandidate, reasonToConfirm, resolveEpisodes } from '@/lib/catalog-playback';
 import { listViewings } from '@/lib/viewing';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { ratingOrder } from '@/lib/backup';
@@ -12,10 +12,10 @@ import { api } from '@/lib/client-api';
 import { readQuality, useAppStore, isSourceDisabled, isInDisabledSubscription, resolveSource } from '@/lib/store';
 import { buildWatchUrl, formatTime, validateSourceUrl } from '@/lib/utils';
 import {
-  charts, channels, withRatings, type RatingBatch, restoreChart, seriesTitle, sortDiscovery, type Bookmark, type Sort, matchRating, selectScore, platforms, asWork,
+  charts, channels, withRatings, ratingBatches, type RatingBatch, restoreChart, seriesTitle, sortDiscovery, type Bookmark, type Sort, matchRating, selectScore, platforms, asWork,
   type Feed, type Filter, type Platform, type Work,
 } from '@/lib/catalog';
-import { canonicalKey, catalogSource, rememberMatch } from '@/lib/library';
+import { seasonEntry, catalogSource, rememberMatch } from '@/lib/library';
 import { WorkAssociation } from './work-association';
 import { useLibrary, WorkActions } from './library-actions';
 import { SmartImage } from './smart-image';
@@ -50,7 +50,7 @@ async function fetchFeed(feed: Feed, signal: AbortSignal, pages=1) {
 
 // Same session tab switches retain position. A fresh app opens the overview.
 let sessionChart: Bookmark | undefined;
-let sessionFacets: {chart:number;year:string;region:string;genre:string;filter:Filter;limit:number} | undefined;
+let sessionFacets: {chart:number;year:string;region:string;genre:string;filter:Filter;limit:number;additional:boolean;pages:number} | undefined;
 
 async function findWorks(query:string,signal:AbortSignal) {
   return (await api.searchWorks(query,signal)).items.map(item=>asWork(item,charts[1]));
@@ -121,12 +121,12 @@ function Browse({ view, query, onSearch }: Props) {
   }))});
   const details = new Map(subjects.flatMap(q=>q.data ? [[q.data.key,q.data] as const] : []));
   const [additional,setAdditional] = useState(false);
-  const ids = raw.filter(r=>r.provider==='豆瓣' && /^\d+$/.test(r.id)).map(r=>r.id);
-  const batches = Array.from({length:Math.ceil(ids.length/50)},(_,i)=>ids.slice(i*50,i*50+50).join(','));
+  const batches = ratingBatches(raw);
   const ratings=useQueries({queries:additional && enabled && !overview ? batches.map(ids=>({
     queryKey:['work-ratings',ids],staleTime:3600_000,retry:false,refetchOnWindowFocus:false,
     queryFn:async({signal}:{signal:AbortSignal}):Promise<RatingBatch>=>{
-      const response=await fetch('/api/ratings?ids='+ids,{signal});
+      // Allow the server's 15.5 s upstream deadline and time to return partial results.
+      const response=await fetch('/api/ratings?ids='+ids,{signal:AbortSignal.any([signal,AbortSignal.timeout(20000)])});
       if(!response.ok) throw Error('附加评分请求未完成');
       return response.json();
     },
@@ -161,6 +161,8 @@ function Browse({ view, query, onSearch }: Props) {
           setGenre(sessionFacets.genre);
           setFilter(sessionFacets.filter);
           setLimit(sessionFacets.limit);
+          setAdditional(sessionFacets.additional);
+          setPages(sessionFacets.pages);
         }
       }
       const prefs = JSON.parse(localStorage.getItem('catalog-prefs') ?? '{}');
@@ -173,8 +175,8 @@ function Browse({ view, query, onSearch }: Props) {
   }, [isChart]);
 
   useEffect(()=>{
-    if(isChart && chart>=0)sessionFacets={chart,year,region,genre,filter,limit};
-  },[isChart,chart,year,region,genre,filter,limit]);
+    if(isChart && chart>=0)sessionFacets={chart,year,region,genre,filter,limit,additional,pages};
+  },[isChart,chart,year,region,genre,filter,limit,additional,pages]);
 
   function save(p: number[], l: number[]) {
     try {
@@ -197,7 +199,10 @@ function Browse({ view, query, onSearch }: Props) {
   }
 
   const chartRows = results[0]?.data;
-  const refreshing = results[0]?.isFetching;
+  // The list can arrive before its score batches. Never consume a bookmark
+  // or let a temporary first visible item replace it while filters resolve.
+  const refreshing = results[0]?.isFetching || (filter.min>0 && additional && ratings.some(q=>q.isFetching))
+    || (!!(genre || region || year || filter.min) && subjects.some(q=>q.isFetching));
   const paged = chart>=0 && charts[chart]?.type==='movie';
   useEffect(() => {
     if (!isChart || chart < 0 || !chartRows?.length || refreshing) return;
@@ -209,17 +214,31 @@ function Browse({ view, query, onSearch }: Props) {
       }
       const target = restoreChart(chartRows,anchor.current);
       if (target.change) { window.scrollTo(0,0); setNotice('本榜已换期，已回到榜首'); }
-      else if(anchor.current.index) document.getElementById('work-' + target.key)?.scrollIntoView({block:'center'});
+      else if(anchor.current.index) {
+        const card = document.getElementById('work-' + target.key);
+        if (!card && (filter.min || region || year || genre)) return;
+        card?.scrollIntoView({block:'center',behavior:'instant'});
+        if (card && target.key===anchor.current.index && Number.isFinite(anchor.current.top)) {
+          // Do not drift by one row on every mount, even with a sticky header.
+          const top = Math.min(Math.max(0,anchor.current.top!),Math.max(0,innerHeight-120));
+          window.scrollBy({top:card.getBoundingClientRect().top-top,behavior:'instant'});
+        }
+      }
       anchor.current = undefined;
     }
     const remember = () => {
-      const el = Array.from(document.querySelectorAll<HTMLElement>('[data-chart-work]'))
-        .find(n => n.getBoundingClientRect().bottom > 100);
+      const visible = Array.from(document.querySelectorAll<HTMLElement>('[data-chart-work]'))
+        .filter(n=>{const rect=n.getBoundingClientRect();return rect.bottom>100 && rect.top<innerHeight;});
+      const distance = (node:HTMLElement)=>{
+        const rect=node.getBoundingClientRect();
+        return Math.abs(rect.top+rect.height/2-innerHeight/2);
+      };
+      const el = visible.sort((a,b)=>distance(a)-distance(b))[0];
       if (!el) return;
       const index = el.dataset.chartWork ?? '';
       const offset = chartRows.findIndex(r=>r.key===index);
       if (offset<0) return;
-      const bookmark = {chart,index,offset,period:chartRows[0]?.period,neighbor:chartRows[offset+1]?.key};
+      const bookmark = {chart,index,offset,top:el.getBoundingClientRect().top,period:chartRows[0]?.period,neighbor:chartRows[offset+1]?.key};
       sessionChart=bookmark;
       setLast(bookmark);
       try { localStorage.setItem('catalog-bookmark', JSON.stringify(bookmark)); } catch { setNotice('浏览位置未保存'); }
@@ -227,7 +246,7 @@ function Browse({ view, query, onSearch }: Props) {
     remember();
     window.addEventListener('scrollend',remember);
     return () => window.removeEventListener('scrollend',remember);
-  }, [chart, isChart, chartRows,refreshing,paged]);
+  }, [chart, isChart, chartRows,refreshing,paged,filter,year,region,genre]);
 
   function card(row: Work, list = false) {
     const score = filter.min ? matchRating(row.scores,filter,order).score : selectScore(row.scores,sorted && sorted!=='hot' && sorted!=='year' && sorted!=='votes' ? sorted : order[0],order);
@@ -281,7 +300,7 @@ function Browse({ view, query, onSearch }: Props) {
         <option value="year">上映年份</option><option value="votes">评价人数</option>
         {view==='discover' && <option value="hot">热门榜热度</option>}{platforms.map(p => <option value={p} key={p}>{p}评分</option>)}
       </select>}
-      {enabled && !!ids.length && <details className="text-xs self-center">
+      {enabled && !!batches.length && <details className="text-xs self-center">
         <summary className="cursor-pointer text-accent">附加评分{additional?' · 已开启':''}</summary>
         <p className="my-2">将当前列表的公开作品编号发送至 Wikidata 和 Bangumi 查询评分。IMDb 为历史快照。</p>
         <button className={chip} onClick={()=>setAdditional(!additional)}>{additional?'关闭附加评分':'开启附加评分'}</button>
@@ -401,7 +420,7 @@ function Poster({ row, show, score, list, chart }: {
   </article>;
 }
 
-function useCatalogPlayback(row:Work) {
+function useCatalogPlayback(row:Work, checking=false) {
   const store = useAppStore();
   const {library,failed}=useLibrary();
   const [choice,setChoice]=useState<string>();
@@ -445,10 +464,10 @@ function useCatalogPlayback(row:Work) {
     queryFn: ({ signal }) => api.detail(chosen!.vodId,source!,signal),
     enabled: !!source && !!chosen, staleTime: 60000, retry:false,
   });
-  const verified = !!chosen && !!detail.data && (clearMatch(row,chosen,detail.data) ||
-    (library.sources?.[candidateId(chosen)]?.manual && assigned(chosen)===row.key &&
-      detail.data.videoInfo.title?.trim()===chosen.name.trim() &&
-      (!detail.data.videoInfo.year || detail.data.videoInfo.year.trim()===String(row.year))));
+  const association = chosen && library.sources?.[candidateId(chosen)];
+  const verified = !!chosen && !!detail.data && allowed.includes(chosen) &&
+    !(association?.proof && metadataConflict(association.proof,detail.data)) &&
+    clearMatch(row,chosen,detail.data,association?.manual && assigned(chosen)===row.key);
   const matches = useLiveQuery(async()=>{
     if (!chosen || !detail.data || !history) return null;
     const resolved = await resolveEpisodes(chosen,detail.data,history).catch(()=>null);
@@ -456,44 +475,57 @@ function useCatalogPlayback(row:Work) {
   },[chosen,detail.data,history]);
   const validMatch = matches?.candidate === selectionKey && matches?.detail === detail.data ? matches : undefined;
   const first=detail.data && validMatch ? firstPlayable(row,detail.data,validMatch.bindings) : -1;
-  const failedCandidate = !choice && !previous && !!chosen && !detail.isFetching &&
+  const failedCandidate = !checking && !choice && !previous && !!chosen && !detail.isFetching &&
     (detail.isError || !!detail.data && (!verified || !!validMatch && first<0));
   useEffect(()=>{
     if(failedCandidate && selectionKey) reject(ids=>ids.includes(selectionKey)?ids:[...ids,selectionKey]);
   },[failedCandidate,selectionKey]);
-  const current = validMatch?.current;
-  const active = validMatch?.index ?? -1;
+  // Finding the same media URL is insufficient if its metadata conflicts.
+  // Unconfirmed manual playback is a trial so the player will not restore
+  // the existing source's saved position or advance its main round.
+  const trusted = (index:number) => !checking && !!verified && !!validMatch && !!detail.data &&
+    !detail.isFetching && !detail.isError && episodeFits(row,detail.data,index,validMatch.bindings[index]);
+  const entry=seasonEntry(library,row.key);
+  function watched(index:number) {
+    const origin=trusted(index) && validMatch?.origins[index];
+    return !!origin && (entry?.episodeMarks?.[origin] ?? entry?.watched ?? validMatch?.watched[index]);
+  }
+  const active = validMatch && trusted(validMatch.index) &&
+    (!watched(validMatch.index) || validMatch.current?.rewatchRound || validMatch.current?.intent==='rewatch')
+    ? validMatch.index : -1;
+  const current = active>=0 ? validMatch?.current : undefined;
   const label = (index:number)=>episodeLabel(index,detail.data?.episodeInfo?.[index]?.label,validMatch?.bindings[index]);
   const episodes=detail.data?.episodes ?? [];
   const start=active>=0 ? active : previous && !choice ? -1 : first;
-  function remember() {
-    if (chosen && verified && allowed.includes(chosen) && assigned(chosen)===undefined &&
+  function remember(index:number) {
+    if (trusted(index) && chosen && verified && allowed.includes(chosen) && !association?.proof &&
       !reasonToConfirm(row,chosen) && ordered.includes(chosen)) rememberMatch(row,chosen);
   }
   function href(index:number){
     if(!chosen) return '';
     const base=buildWatchUrl({sourceKey:chosen.sourceKey,vodId:chosen.vodId,title:chosen.name,index,
       episodeUrl:active===index ? undefined : episodes[index]});
+    if (!trusted(index)) return base+'&mode=trial';
     return active===index && current ? base+'&origin='+current.origin : base;
   }
   return { candidates,chosen,detail,source,sources,search,selectionKey,choice,setChoice,current,active,
-    validMatch,label,episodes,remember,href,failedCandidate,rejected,retry:()=>reject([]),
-    start: failedCandidate || detail.isFetching || detail.isError || !choice && !verified && active<0 ? -1 : start };
+    watched,validMatch,label,episodes,remember,href,trusted,failedCandidate,rejected,retry:()=>reject([]),
+    start: !trusted(start) || failedCandidate ? -1 : start };
 }
 
 function QuickPlay({row,open}:{row:Work;open:()=>void}) {
   const [expanded,expand]=useState(false);
-  const {detail,start,validMatch,label,href,remember,active,search,chosen,sources}=useCatalogPlayback(row);
+  const {detail,start,watched,validMatch,label,href,remember,active,search,chosen,sources}=useCatalogPlayback(row);
   const busy=search.isFetching || detail.isFetching;
   return <div className="flex gap-2 flex-wrap my-2 text-xs">
-    {start>=0 && <Link className="btn-primary" prefetch={false} href={href(start)} onClick={remember}>
+    {start>=0 && <Link className="btn-primary" prefetch={false} href={href(start)} onClick={()=>remember(start)}>
       {active>=0?'继续观看':'立即播放'}{row.isTv?' · '+label(start):''}</Link>}
     {row.isTv && <button className={chip} aria-expanded={expanded} onClick={()=>expand(!expanded)}>选集</button>}
     {expanded && start>=0 && detail.data && <div className="grid gap-1 w-full">
       {nearby(detail.data,start,validMatch?.bindings).map(i=>
         <Link key={i} className={chip} aria-current={i===active?'true':undefined}
-          prefetch={false} onClick={remember} href={href(i)}>
-          {label(i)} · {active===i?'在看':validMatch?.watched[i]?'已看':'未看'}
+          prefetch={false} onClick={()=>remember(i)} href={href(i)}>
+          {label(i)} · {active===i?'在看':watched(i)?'已看':'未看'}
         </Link>)}
     </div>}
     {busy ? <span>正在查找片源…</span> : start<0 &&
@@ -524,8 +556,7 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
   const [spoilers, setSpoilers] = useState('strict');
   const [shown, reveal] = useState<number>();
   const {sources,search,candidates,chosen,selectionKey,choice,setChoice,current,active,detail,label,
-    episodes,href,remember,failedCandidate,rejected,retry,start,validMatch}=useCatalogPlayback(row);
-  const {library}=useLibrary();
+    episodes,href,remember,trusted,failedCandidate,rejected,retry,start,watched}=useCatalogPlayback(row,extraInfo.isFetching);
   const store=useAppStore();
   const group = selectedGroup ?? (active>=0 ? Math.floor(active/50) : 0);
   const info = detail.data?.videoInfo;
@@ -570,13 +601,13 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
           search.isError || (!candidates.length && !!search.data?.failures?.length) ?
             <button onClick={() => void search.refetch()}>片源查询未完成，重试</button> :
           !candidates.length ? <p>未找到匹配项，可手动搜片源。</p> : <>
-            {start>=0 && <Link prefetch={false} className="btn-primary inline-block" onClick={remember} href={href(start)}>
+            {start>=0 && <Link prefetch={false} className="btn-primary inline-block" onClick={()=>remember(start)} href={href(start)}>
               {current && active>=0 ? '继续观看 · '+formatTime(current.playbackPosition) : '立即播放'}
               {row.isTv && ' · '+label(start)}
             </Link>}
             {!!rejected.length && <p>{rejected.length} 个候选未能核实或暂不可用。
               <button className="text-accent" onClick={retry}>重试候选</button></p>}
-            <label className="block">{candidates.length} 个候选 · {chosen ? (choice?'已选':'推荐')+' '+chosen.sourceName : '请核对季集和版本'} · 手选片源
+            <label className="block">{candidates.length} 个候选 · {chosen ? (choice?'已选':start>=0?'推荐':'待核对')+' '+chosen.sourceName : '请核对季集和版本'} · 手选片源
               <select className={chip + ' block w-full mt-2'} value={chosen ? selectionKey : ''}
                 onChange={e => {setChoice(e.target.value);setGroup(undefined);reveal(undefined);}}>
                 <option value="">请手动选择片源</option>
@@ -588,6 +619,7 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
             {chosen && !failedCandidate && <>
             {detail.isFetching && <p>正在获取剧集…</p>}
             {detail.isError && <button onClick={() => void detail.refetch()}>详情读取失败，重试</button>}
+            {info && !detail.isFetching && start<0 && <p role="status">作品、季集或进度尚未核实。独立试播从头开始，保留旧位置。</p>}
             {info && <details>
               <summary className="cursor-pointer">{[info.title,info.year,info.area,info.typeName,'查看片源资料'].filter(Boolean).join(' · ')}</summary>
               <p className="my-2">{[info.director,info.actor].filter(Boolean).join(' · ')}</p>
@@ -608,14 +640,14 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
                 const index = group*50+i;
                 const extra = detail.data?.episodeInfo?.[index];
                 const expanded = shown === index;
-                const origin=validMatch?.origins[index];
-                const entry=library.entries[canonicalKey(library,candidateId(chosen))];
-                const seen=origin && (entry?.episodeMarks?.[origin] ?? validMatch?.watched[index]);
+                const seen=watched(index);
                 const show=seen || expanded || spoilers==='off';
                 return <div key={index} className="flex items-center gap-2 flex-wrap">
                   <Link prefetch={false} className={chip} aria-current={active===index?'true':undefined}
-                  onClick={remember} href={href(index)}>
-                  {episodes.length === 1 && !row.isTv ? '播放' : label(index)}
+                  onClick={()=>remember(index)} href={href(index)}>
+                  {episodes.length === 1 && !row.isTv ?
+                    trusted(index) ? '播放' : '独立试播' :
+                    (trusted(index) ? '' : '独立试播 · ')+label(index)}
                   {list && ' · '+chosen.sourceName}{active===index && ' · 在看'}
                 </Link>
                 {list && extra && <>

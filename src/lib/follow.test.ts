@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { followChange, hasUpdate, numberedSeries, updateOrigins } from './follow';
+import { observeRelease, followChange, hasUpdate, numberedSeries, updateOrigins } from './follow';
 import { viewingOrigin, type Viewing } from './viewing';
 
 const row = { title:'剧集', sourceKey:'a', vodId:'123', episodeIndex:1,
@@ -56,4 +56,15 @@ it('relocates the original numbered media after a reverse insertion without coun
   expect(result?.reversed).toBe(true);
   expect(await updateOrigins(saved,entry,episodes,result?.reversed)).toEqual([
     await viewingOrigin({...saved,episodeUrls:episodes,mediaUrl:'c',totalEpisodes:3})]);
+});
+
+it('checks an unplayed confirmed season without fake history or repeating a dismissed release',()=>{
+  const first=observeRelease({...entry,follow:true},['one','two'],10);
+  expect(hasUpdate(first)).toBe(false);
+  const next=observeRelease(first,['one','two','three'],20);
+  expect(next).toMatchObject({latest:3,updateOrigins:['three'],updated:20});
+  const ignored={...next,ignored:3};
+  expect(observeRelease(ignored,['one','two','three'],30)).toBe(ignored);
+  expect(observeRelease(ignored,['one','two','three','four'],40).updateOrigins).toEqual(['four']);
+  expect(observeRelease({...ignored,follow:false},['one','two','three','four'],50).latest).toBe(3);
 });

@@ -1,4 +1,4 @@
-import { isLibrary, libraryKey, consolidate, canonicalKey } from './library';
+import { isLibrary, libraryKey, consolidate, seasonKey } from './library';
 import Dexie, { type EntityTable } from 'dexie';
 import { db, exportConfig, planHistory, type ProgressEntry } from './db';
 import { flushPendingPersist, PERSIST_KEY } from './persist-storage';
@@ -245,7 +245,7 @@ export async function restoreBackup(content: string, scope: RestoreScope, previe
     if (raw && !isLibrary(library)) throw new Error('请先核实本机片库');
     const imported = data.library;
     for (const [key, value] of Object.entries(imported.entries)) {
-      if (canonicalKey(library,key)!==key && Object.hasOwn(library.entries,canonicalKey(library,key))) {
+      if (seasonKey(library,key)!==key && Object.hasOwn(library.entries,seasonKey(library,key))) {
         summary.conflicts++;
       } else if (Object.hasOwn(library.entries, key)) {
         if (JSON.stringify(value) === JSON.stringify(library.entries[key])) summary.existing++;

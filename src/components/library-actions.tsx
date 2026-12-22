@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState, useRef } from 'react';
 import type { Viewing } from '@/lib/viewing';
-import { canonicalKey, libraryKey, emptyLibrary, readLibrary, workKey, isLibrary, type Library, type Entry } from '@/lib/library';
+import { editSeries, canonicalKey, libraryKey, emptyLibrary, readLibrary, workKey, isLibrary, type Library, type Entry } from '@/lib/library';
 import { useToast } from './toast';
 
 export function useLibrary() {
@@ -51,9 +51,9 @@ export function WorkActions({id:rawId,title,pic,resume,series,...metadata}:{id:s
   const entry = library.entries[id];
   const pinned = library.pin === id;
   function edit(values: Partial<Entry>,pin?:boolean) {
-    save(data=>({...data,pin:pin===undefined?data.pin:pin?id:undefined,entries:{...data.entries,
-      [id]:{...data.entries[id]??{title,pic:pic?.match(/^https?:\/\//i)?pic:undefined,added:Date.now()},...metadata,...values}
-    }}),true);
+    save(data=>editSeries({...data,pin:pin===undefined?data.pin:pin?id:undefined,entries:{...data.entries,
+      [id]:{...data.entries[id]??{title,pic:pic?.match(/^https?:\/\//i)?pic:undefined,added:Date.now()},...metadata}
+    }},id,values),true);
     dialog.current?.close();
   }
   if(failed) return <p role="alert">无法读取片库，请检查备份</p>;

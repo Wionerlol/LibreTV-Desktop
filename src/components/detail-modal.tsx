@@ -16,7 +16,9 @@ import { EmptyState, ErrorState, LoadingState } from './states';
 import { useFocusTrap } from './use-focus-trap';
 import { enqueueDownload } from './download-manager';
 import { listViewings, viewingDb, viewingOrigin, type Viewing } from '@/lib/viewing';
-import { canonicalKey, workKey } from '@/lib/library';
+import { markReleased } from '@/lib/released';
+import { releasedSeries } from './released-series';
+import { canonicalKey, seasonKey, rowKey, sourceId } from '@/lib/library';
 import { WorkActions, useLibrary } from './library-actions';
 import { Icon } from './icon';
 
@@ -272,12 +274,19 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
   const firstSeason = Math.min(...numbers.flatMap(n => n?.season ? [n.season] : []));
   const first = numbers.findIndex(n => n?.episode === 1 && (n.season === firstSeason || n.season === undefined));
   let current = last && data ? data.origins.indexOf(last.origin) : Math.max(0, first);
-  const id = last ? workKey(last, library) : canonicalKey(library, JSON.stringify([sourceKey, vodId]));
-  const marks = library.entries[id]?.episodeMarks;
+  const id = last ? rowKey(library,last) : seasonKey(library, JSON.stringify([sourceKey, vodId]));
+  const linked=!!library.seasons?.[canonicalKey(library,id)];
+  const [checking,setChecking]=useState(false);
+  const keyAt=(i:number)=>{
+    const binding=bindingAt(i);
+    if(binding && binding!=='auto')return 'work:'+binding.work;
+    const row=data?.rows.find(row=>row.origin===data.origins[i]);
+    return row ? rowKey(library,row) : seasonKey(library,sourceId(item));
+  };
   function watched(index: number) {
     if (!data) return false;
     const origin = data.origins[index];
-    return marks?.[origin] ?? data.rows.some(row => row.origin === origin && row.watched);
+    return library.entries[keyAt(index)]?.episodeMarks?.[origin] ?? data.rows.some(row => row.origin === origin && row.watched);
   }
 
   // Manual watched marks select the next contiguous confirmed episode.
@@ -302,7 +311,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
     close();
     enqueueDownload({
       sourceKey, vodId, title, workTitle: title, pic, current, url: episodes[current],
-      episodes: episodes.map((url, i) => ({ url, watched: watched(i), binding: bindingAt(i), episodeLabel: episodeInfo?.[i]?.label, title: series ? title + ' ' + labelAt(i) : title })),
+      episodes: episodes.map((url, i) => ({ url, binding: bindingAt(i), episodeLabel: episodeInfo?.[i]?.label, title: series ? title + ' ' + labelAt(i) : title })),
     });
   }
 
@@ -313,6 +322,8 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
   const selected = numbers[target];
   const numbered = selected?.episode && selected.season !== 0;
   const range = scope === 'one' || !numbered ? [target] : indices.filter(i => {
+    const from=bindingAt(target),to=bindingAt(i);
+    if(keyAt(i)!==keyAt(target) || from && from!=='auto' && (!to || to==='auto' || from.cut!==to.cut))return false;
     const n = numbers[i];
     if (!n?.episode || n.season === 0 || (n.season === undefined) !== (selected.season === undefined)) return false;
     if (scope === 'all') return true;
@@ -324,20 +335,31 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
     setScope('one');
     dialog.current?.showModal();
   }
-  function mark(value: boolean) {
-    if (!data) return;
-    const ok = save(prev => {
-      const entry = prev.entries[id] ?? { title, added: Date.now(), pic: pic?.match(/^https?:\/\//i) ? pic : undefined };
-      const episodeMarks = { ...entry.episodeMarks };
-      for (const index of range) episodeMarks[data.origins[index]] = value;
-      return { ...prev, entries: { ...prev.entries, [id]: { ...entry, episodeMarks } } };
-    }, true);
-    if (ok) dialog.current?.close();
+  async function mark(value: boolean) {
+    if (!data || checking) return;
+    let batches=[{key:keyAt(target),title,origins:range.map(index=>data.origins[index])}];
+    if(scope==='linked' || scope==='previous'){
+      const control=dialog.current;
+      setChecking(true);
+      try {
+        batches=await releasedSeries(library,sourceId(item),scope==='previous'?data.origins[target]:undefined);
+        if(!control?.open || !control.isConnected)return;
+        const summary=batches.map(b=>b.title+' · '+b.origins.length+' 集').join('\n');
+        if(!window.confirm((value?'标记已看':'取消已看')+' · 仅以下已发布正片，保留真实进度\n'+summary))return;
+      } catch {
+        toast('无法完整核对关联季集，未修改标记。请检查片源和纠错记录。','warning');
+        return;
+      } finally {setChecking(false);}
+    }
+    if(save(prev=>markReleased(prev,batches,value),true))dialog.current?.close();
   }
+  const regular=indices.filter(i=>numbers[i]?.episode && numbers[i]?.season!==0);
+  const caughtUp=regular.length>0 && regular.every(watched) && /更新至|连载/.test(detail.videoInfo.remarks ?? '');
 
   return <>
     <WorkActions id={id} title={title} pic={pic} series={series} resume={!!last} />
     {failed && <p role="alert" className="text-warning">读取观看记录失败，仍可单独播放</p>}
+    {caughtUp && <p role="status">已追平，等待更新</p>}
     {last && <p className="my-3 text-sm text-muted">
       {series && labelAt(current) + ' · '}{formatTime(last.playbackPosition)} · 剩余 {formatTime(Math.max(0, last.duration - last.playbackPosition))}
     </p>}
@@ -398,22 +420,26 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
       </div>
       <dialog ref={dialog} className="rounded-xl bg-surface text-content p-5 backdrop:bg-black/60">
         <h3 className="font-semibold mb-3">管理已看 · {title}</h3>
-        <label>分集 <select className="bg-chip" value={target} onChange={e => { setTarget(Number(e.target.value)); setScope('one'); }}>
+        <label>分集 <select className="bg-chip" disabled={checking} value={target} onChange={e => { setTarget(Number(e.target.value)); setScope('one'); }}>
           {indices.map(i => <option key={i} value={i}>{labelAt(i)}</option>)}
         </select></label>
-        <select aria-label="标记范围" className="ml-2 bg-chip" value={scope} onChange={e => setScope(e.target.value)}>
+        <select disabled={checking} aria-label="标记范围" className="ml-2 bg-chip" value={scope} onChange={e => setScope(e.target.value)}>
           <option value="one">仅本集</option>
           {!!numbered && <>
             <option value="through">本季截至本集</option><option value="season">本季正片</option>
             {selected?.season && <option value="cross">跨季截至本集</option>}
+            {linked && <><option value="previous">从首季到本集</option>
+              <option value="linked">整部作品已发布正片（含关联季）</option></>}
             <option value="all">当前来源全部已发布正片</option>
           </>}
         </select>
-        <p className="my-3 text-sm">当前来源共 {range.length} 项，保留真实进度。<span className="block max-h-36 overflow-auto">{range.map(labelAt).join("、")}</span></p>
+        {scope==='linked' || scope==='previous' ? <p role="status" className="my-3 text-sm">
+          {checking?'正在核对关联季集…':'确认前将逐季列出范围，保留真实进度。'}</p> :
+        <p className="my-3 text-sm">当前来源共 {range.length} 项，保留真实进度。<span className="block max-h-36 overflow-auto">{range.map(labelAt).join("、")}</span></p>}
         <div className="flex gap-2 flex-wrap">
           <button className="btn-ghost btn-sm" onClick={() => dialog.current?.close()}>取消</button>
-          <button className="btn-ghost btn-sm" onClick={() => mark(false)}>取消已看</button>
-          <button className="btn-primary btn-sm" onClick={() => mark(true)}>标记已看</button>
+          <button className="btn-ghost btn-sm" disabled={checking} onClick={() => mark(false)}>取消已看</button>
+          <button className="btn-primary btn-sm" disabled={checking} onClick={() => mark(true)}>标记已看</button>
         </div>
       </dialog>
     </>}

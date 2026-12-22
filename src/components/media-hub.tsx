@@ -11,13 +11,13 @@ import { api } from '@/lib/client-api';
 import { viewingOrigin, viewingDb, listViewings, type Viewing } from '@/lib/viewing';
 import { libraryCards, pendingUpdates } from './library-wall-model';
 import { atSeasonEnd, episodeLabel, stepEpisode } from '@/lib/episode-label';
-import { playbackState, resumeRows, workKey } from '@/lib/library';
+import { rowEntry, rowKey, playbackState, resumeRows, workKey } from '@/lib/library';
 import { buildWatchUrl, formatTime } from '@/lib/utils';
 import { enabledSource, useAppStore, resolveSource } from '@/lib/store';
 import { LibraryWall } from './library-wall';
 import { LibraryActions, useLibrary, WorkActions } from './library-actions';
 import { SmartImage } from './smart-image';
-import { nextSeasonHref } from './season-link';
+import { nextSeasonHref, playbackConflict } from './season-link';
 import { DetailModal } from './detail-modal';
 
 export function resumeLink(row: Viewing) {
@@ -31,13 +31,24 @@ function progress(row:Viewing) {
 
 function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean; select: () => void }) {
   const {library}=useLibrary();
+  const router=useRouter();
+  const opening=useRef<AbortController|null>(null);
+  const [notice,setNotice]=useState('');
+  useEffect(()=>{
+    setNotice('');
+    return ()=>opening.current?.abort();
+  },[row.id,row.sequence]);
   const provider = useAppStore(s => resolveSource(s,row.sourceKey));
   const filter = useAppStore(s => s.adFilter);
   const nearEnd = row.totalEpisodes > 1 && row.duration > 0 &&
     (!playing || row.duration - row.playbackPosition <= Math.min(240, row.duration * 0.08));
+  // Rule edits do not change a fact's sequence. Retire prepared links on
+  // correction, detachment or undo, even for a different episode in the list.
+  const revisions=useLiveQuery(async()=>nearEnd ? (await viewingDb.rules.toArray())
+    .map(rule=>[rule.origin,rule.revisions.at(-1)?.id]) : [],[nearEnd]);
   const next = useQuery({
-    queryKey: ['home-next',row.id,row.sequence,provider?.url,filter,library.seasons],
-    enabled: nearEnd && !!provider && row.binding !== null,
+    queryKey: ['home-next',row.id,row.sequence,provider?.url,filter,library.sources,library.seasons,revisions],
+    enabled: nearEnd && !!provider && !!revisions && row.binding !== null,
     retry: false, gcTime: 0, staleTime: 0,
     queryFn: async ({signal}) => {
       if (!provider || enabledSource(row.sourceKey) !== provider) return null;
@@ -47,21 +58,21 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
       const origins = await Promise.all(urls.map((mediaUrl,episodeIndex) =>
         viewingOrigin({...row,mediaUrl,episodeIndex,episodeUrls:urls,totalEpisodes:urls.length})));
       const index = origins.indexOf(row.origin);
-      if (index < 0 || stop.aborted) return null;
+      if (index < 0 || stop.aborted || playbackConflict(library,row.sourceKey,row.vodId,detail,index,row)) return null;
       const bindings = (await viewingDb.rules.bulkGet(origins)).map(rule=>rule?.revisions.at(-1)?.target);
       const target = stepEpisode(detail,index,1,bindings);
       if(stop.aborted)return null;
       if(!target && atSeasonEnd(detail,index,bindings)){
-        const href=await nextSeasonHref(row.sourceKey,row.vodId,stop);
+        const href=await nextSeasonHref(row.sourceKey,row.vodId,stop,row.origin);
         if(!href)return null;
         const url=new URL(href,location.href).searchParams.get('url');
         if(!url)return null;
         const { decodePreview } = await import('./player-preview');
         await decodePreview(url,0,stop,filter);
         if(stop.aborted)return null;
-        return {href,label:'下一季首集'};
+        return {href,label:'下一季首集',cross:true};
       }
-      if (!target) return null;
+      if (!target || playbackConflict(library,row.sourceKey,row.vodId,detail,target.index)) return null;
       const i = target.index;
       if (row.nextOrigin && origins[i] !== row.nextOrigin) return null;
       const { decodePreview } = await import('./player-preview');
@@ -69,12 +80,23 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
       if (stop.aborted || enabledSource(row.sourceKey) !== provider) return null;
       return { href: buildWatchUrl({sourceKey:row.sourceKey,vodId:row.vodId,index:i,title:row.title})
           + '&origin=' + origins[i],
-        label:episodeLabel(i,detail.episodeInfo?.[i]?.label,bindings[i]) };
+        label:episodeLabel(i,detail.episodeInfo?.[i]?.label,bindings[i]),cross:false };
     },
   });
   const primary = 'rounded-full bg-white text-black font-semibold px-6 py-3';
   if (next.data) return <>
-    <Link className={primary} href={next.data.href}>播放{next.data.label}</Link>
+    {next.data.cross ? <button className={primary} onClick={async()=>{
+      const expected=next.data?.href;
+      opening.current?.abort();
+      const controller=opening.current=new AbortController();
+      setNotice('正在核对下一季');
+      const href=await nextSeasonHref(row.sourceKey,row.vodId,
+        AbortSignal.any([controller.signal,AbortSignal.timeout(8000)]),row.origin).catch(()=>undefined);
+      if(controller.signal.aborted)return;
+      if(href && href===expected)router.push(href);
+      else { setNotice('下一季资料有变化，请重试'); void next.refetch(); }
+    }}>{notice || '播放下一季首集'}</button> :
+      <Link className={primary} href={next.data.href}>播放{next.data.label}</Link>}
     <Link href={resumeLink(row)}>继续上集 · {formatTime(row.playbackPosition)}</Link>
   </>;
   if (!playing) return <><button className={primary} disabled={next.isFetching}
@@ -116,8 +138,11 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
     if(!rows || failed) return;
     const changes: Record<string,typeof library.entries[string]> = {};
     for (const row of rows) {
-      const id = workKey(row,library);
+      const id = rowKey(library,row);
       if (!row.sustained || changes[id]) continue;
+      const root=workKey(row,library);
+      const parent=library.entries[root];
+      if(parent?.hidden && row.timestamp>(parent.hiddenAt ?? Infinity))changes[root]={...parent,hidden:false};
       const current = library.entries[id];
       if (current && !(current.hidden && row.timestamp > (current.hiddenAt ?? Infinity))) continue;
       changes[id] = current ? {...current,hidden:false} :
@@ -138,8 +163,8 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
   if(libraryPage) return <LibraryWall rows={rows}/>;
   const {hero,current,ordered} = resumeRows(rows,library);
   const state = playbackState(rows);
-  const updates = new Map(libraryCards(rows,library).map(card=>[card.id,pendingUpdates(card)]));
-  const playing = (r:Viewing)=>state(r, library.entries[workKey(r,library)]).playing;
+  const updates = new Map(libraryCards(rows,library).filter(card=>pendingUpdates(card)>0).map(card=>[card.id,card]));
+  const playing = (r:Viewing)=>state(r, rowEntry(library,r)).playing;
   const pinRecord = rows.find(r=>r.main && workKey(r,library)===library.pin);
   const active = current.find(r=>workKey(r,library)===chosen);
   const pinned = !active && library.pin && (!pinRecord || hero===pinRecord) && library.entries[library.pin];
@@ -157,7 +182,7 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
     }}>
       <Link href={resumeLink(r)} className="relative block aspect-video overflow-hidden rounded-xl bg-chip" aria-label={'继续观看 '+r.title}>
         <Art pic={r.pic}/>
-        {!!updates.get(workKey(r,library)) && <span className="absolute top-2 left-2 rounded bg-sky-700 px-2 text-white">更新至第{library.entries[workKey(r,library)]?.latest}集</span>}
+        {!!updates.get(workKey(r,library)) && <span className="absolute top-2 left-2 rounded bg-sky-700 px-2 text-white">更新至第{updates.get(workKey(r,library))?.latest}集</span>}
         <span className="absolute bottom-2 left-2 rounded bg-black/75 px-2 text-sm text-white">{progress(r)}</span>
         <progress className="absolute inset-x-0 bottom-0 w-full h-1 accent-sky-400" value={r.playbackPosition} max={r.duration}/>
       </Link>
@@ -185,10 +210,10 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
         {row ? <LibraryActions item={row}/> : pinned && library.pin ? <WorkActions id={library.pin} title={pinned.title} pic={pinned.pic}/> : null}
       </div>
     </section>
-    {Object.entries(library.entries).filter(([id])=>updates.get(id)).map(([id,entry])=>
+    {Array.from(updates.values()).map(({batchKey:id,title,batchTitle,latest})=>id &&
       <div key={id} className="flex gap-4 items-center flex-wrap mb-4">
-        <Link href="/?view=library" className="text-accent">{entry.title} · 更新至第 {entry.latest} 集</Link>
-        <button onClick={()=>save(data=>({...data,entries:{...data.entries,[id]:{...data.entries[id],ignored:entry.latest}}}),true)}>忽略本次更新</button>
+        <Link href="/?view=library" className="text-accent">{batchTitle ?? title} · 更新至第 {latest} 集</Link>
+        <button onClick={()=>save(data=>({...data,entries:{...data.entries,[id]:{...data.entries[id],ignored:latest}}}),true)}>忽略本次更新</button>
       </div>)}
     {current.length>0 && <section className="mb-8">
       <div className="flex items-center gap-4 mb-4">

@@ -1,10 +1,17 @@
 import { episodeNumber, stepEpisode } from './episode-label';
 import type { SearchResultItem, VideoDetail } from './types';
-import type { Work } from './catalog';
+import { seasonNumber, type Work } from './catalog';
 import { viewingOrigin, type Viewing } from './viewing';
 
 export function candidateId(item:SearchResultItem) {
   return JSON.stringify([item.sourceKey,item.vodId]);
+}
+
+function sourceKind(type='') {
+  // 剧情片 and 喜剧片 are both movie categories. A standalone 剧
+  // inside a genre is not evidence that the work is a series.
+  if (/电影|片$/.test(type.trim())) return 'movie';
+  if (/电视剧|连续剧|剧集|综艺|剧$/.test(type.trim())) return 'series';
 }
 
 export function reasonToConfirm(row:Work, item:SearchResultItem) {
@@ -12,8 +19,8 @@ export function reasonToConfirm(row:Work, item:SearchResultItem) {
   if (item.name.trim()!==row.title.trim()) return '片名或季不同';
   if (!row.year || !item.year) return '年份待核实';
   if (item.year.trim()!==String(row.year)) return '年份不同';
-  if (row.isTv===true && /电影|片$/.test(item.typeName ?? '') ||
-      row.isTv===false && /剧|综艺/.test(item.typeName ?? '')) return '类型不同';
+  const kind=sourceKind(item.typeName);
+  if ((row.isTv===true && kind==='movie') || (row.isTv===false && kind==='series')) return '类型不同';
 }
 
 // A previous source identifies a candidate, never a position. The fresh list
@@ -46,31 +53,56 @@ export async function resolveEpisodes(item:SearchResultItem, detail:VideoDetail,
 const parts = (s?:string) => (s ?? '').split(/[、,，/|\s]+/).filter(Boolean);
 const overlap = (a?:string,b?:string) => parts(a).some(x=>parts(b).includes(x));
 const variant = /加长版|删减版|特别版|导演剪辑|抢先|枪版|解说|预告|片段|精编|花絮|特辑|番外|trailer|teaser/i;
-export function clearMatch(row:Work,item:SearchResultItem,detail:VideoDetail) {
+export function metadataConflict(proof:Pick<Work,'title'|'year'|'directors'|'isTv'|'region'>,detail:VideoDetail):boolean {
   const info=detail.videoInfo;
-  if (reasonToConfirm(row,item) || info.sourceKey!==item.sourceKey ||
-    info.title?.trim()!==row.title.trim() || (info.year && info.year.trim()!==String(row.year)) ||
-    variant.test([info.title,info.remarks,info.typeName,item.typeName,item.remarks].join(' '))) return false;
-  if (reasonToConfirm(row,{...item,typeName:info.typeName ?? item.typeName})) return false;
+  if (info.title && info.title.trim()!==proof.title.trim()) return true;
+  if (proof.year && info.year && info.year.trim()!==String(proof.year)) return true;
+  if (variant.test([info.title,info.typeName,info.remarks].join(' '))) return true;
+  if (proof.region && info.area && !overlap(proof.region,info.area)) return true;
+  if (proof.directors && info.director && !overlap(proof.directors,info.director)) return true;
+  const kind=sourceKind(info.typeName);
+  return (proof.isTv===true && kind==='movie') || (proof.isTv===false && kind==='series');
+}
+
+export function clearMatch(row:Work,item:SearchResultItem,detail:VideoDetail,confirmed=false) {
+  const info=detail.videoInfo;
+  if (reasonToConfirm(row,item) || info.sourceKey!==item.sourceKey || !info.title ||
+    metadataConflict(row,detail) || variant.test([item.typeName,item.remarks].join(' '))) return false;
   const region=info.area || item.area;
-  if (row.region && region && !overlap(row.region,region)) return false;
-  if (row.directors && info.director && !overlap(row.directors,info.director)) return false;
+  if (row.region && item.area && !overlap(row.region,item.area)) return false;
+  // A prior confirmation can supply missing evidence, never override a
+  // current contradiction on the same reused source ID.
+  if (confirmed) return true;
   const type=info.typeName || item.typeName;
   const genreMatch=!!type && parts(row.genre).some(x=>type.includes(x));
-  const alignedType=row.isTv ? /剧|连续|动漫|综艺/.test(type ?? '') : row.isTv===false && /电影|片$/.test(type ?? '');
+  const alignedType=row.isTv ? sourceKind(type)==='series' || /动漫/.test(type ?? '') : row.isTv===false && sourceKind(type)==='movie';
   return overlap(row.directors,info.director) || overlap(row.cast,info.actor) ||
     (overlap(row.region,region) && (genreMatch || alignedType));
+}
+
+export function episodeFits(row:Pick<Work,'title'>,detail:VideoDetail,index:number,binding?:Viewing['binding']) {
+  if (index<0 || !detail.episodes[index] || binding===null) return false;
+  const label=detail.episodeInfo?.[index]?.label;
+  if (variant.test(label ?? '')) return false;
+  const requested=seasonNumber(row.title);
+  if(binding && binding!=='auto'){
+    const title=row.title.trim();
+    const series=title.replace(/(?:第[一二三四五六七八九十两\d]+季|Season\s*\d+|S\d+)$/iu,'').trim();
+    if(binding.work.trim()!==title && binding.work.trim()!==series)return false;
+  }
+  const actual=episodeNumber(label,binding)?.season;
+  return actual===undefined || actual===(requested ?? 1);
 }
 
 export function firstPlayable(row:Work,detail:VideoDetail,bindings:Viewing['binding'][]=[]) {
   const valid=(index:number)=>/^https?:\/\//i.test(detail.episodes[index] ?? '') &&
     detail.episodes.indexOf(detail.episodes[index])===detail.episodes.lastIndexOf(detail.episodes[index]);
   if (row.isTv===false && detail.episodes.length===1 && !variant.test(detail.episodeInfo?.[0]?.label ?? '')) {
-    return valid(0) ? 0 : -1;
+    return valid(0) && episodeFits(row,detail,0,bindings[0]) ? 0 : -1;
   }
   if (!row.isTv) return -1;
   const first=detail.episodes.flatMap((_,index)=>{
-    if(bindings[index]===null)return [];
+    if(!episodeFits(row,detail,index,bindings[index]))return [];
     const n=episodeNumber(detail.episodeInfo?.[index]?.label,bindings[index]);
     return n?.episode===1 && n.season!==0 ? [index] : [];
   });

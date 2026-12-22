@@ -17,13 +17,17 @@ const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) =
 });
 import { EmptyState, LoadingState, Spinner } from '@/components/states';
 import { SwitchSourceModal } from '@/components/switch-source';
+import { db } from '@/lib/db';
+import { LocalPlayer, type SavedDownload } from '@/components/download-local';
+import { getDesktopDownloadBridge } from '@/lib/desktop-download-target';
 import { enqueueDownload } from '@/components/download-manager';
 import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
 import { readQuality, enabledSource, resolveSource, useAppStore } from '@/lib/store';
 import { qualityKey } from '@/lib/quality';
 import { listViewings, linkEquivalent, startViewing, viewingDb, viewingOrigin } from '@/lib/viewing';
-import { SeasonLink, nextSeasonHref } from '@/components/season-link';
+import { readLibrary } from '@/lib/library';
+import { SeasonLink, nextSeasonHref, playbackConflict } from '@/components/season-link';
 import { atSeasonEnd, episodeLabel, episodeNavigation } from '@/lib/episode-label';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { decodePreview } from '@/components/player-preview';
@@ -80,25 +84,30 @@ function WatchContent() {
     detail: searchParams.get('detail') || undefined,
   });
 
+  const origin = searchParams.get('origin');
   // 详情查询：无 id（纯直连链接分享）时跳过
   const detailQuery = useQuery({
     queryKey: ['detail', sourceKey, vodId, source?.url],
     queryFn: ({ signal }) => api.detail(vodId, source!, signal),
     enabled: Boolean(source && vodId && verified),
-    staleTime: 5 * 60_000,
+    // An origin link may be reopened after the provider has reused its ID.
+    // Wait for fresh evidence before mounting a decoder or restoring seconds.
+    staleTime: origin ? 0 : 5 * 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const episodes = useMemo(() => detailQuery.data?.episodes ?? [], [detailQuery.data]);
   const videoTitle = titleParam || detailQuery.data?.videoInfo?.title || '未知视频';
 
   const mode = searchParams.get('mode') || searchParams.get('intent');
-  const origin = searchParams.get('origin');
   const resumeEvent = searchParams.get('resumeEvent') || undefined;
   const initial = Number(searchParams.get('position'));
   // An insertion can change every index. Resolve the original identity before mounting a decoder.
   const identity = useMemo(() => ({ origin, episodes, sourceKey, vodId, title: videoTitle }),
     [origin, episodes, sourceKey, vodId, videoTitle]);
-  const [resolved, setResolved] = useState<{ identity: typeof identity; index: number }>();
+  const [local, setLocal] = useState<{origin:string;task:SavedDownload}>();
+  const localTask=local && local.origin===origin ? local.task : undefined;
+  const [resolved, setResolved] = useState<{ identity: typeof identity; index: number; prior?:{ title:string; episodeLabel?:string } }>();
   useEffect(() => {
     if (!origin || !verified || !episodes.length) return;
     let live = true;
@@ -114,30 +123,53 @@ function WatchContent() {
       }
       return -1;
     }
-    void locate().catch(() => -1).then(index => { if (live) setResolved({ identity, index }); });
+    void Promise.all([locate(),viewingDb.facts.where('origin').equals(origin).toArray()]).then(([index,rows])=>{
+      const prior=rows.filter(row=>row.eligible).sort((a,b)=>b.sequence-a.sequence)[0];
+      if(live)setResolved({identity,index,prior});
+    }).catch(()=>{if(live)setResolved({identity,index:-1});});
     return () => { live = false; };
   }, [identity, origin, verified, episodes, sourceKey, vodId, videoTitle, indexParam]);
 
   const currentIndex = origin ? resolved?.identity === identity ? resolved.index : -1 :
     directUrl && episodes.includes(directUrl) ? episodes.indexOf(directUrl) : indexParam;
-  const currentUrl = !source ? '' : origin ? episodes[currentIndex] || '' : directUrl || episodes[currentIndex] || '';
+  const checkingOrigin = !!origin && detailQuery.isFetching;
+  const conflict = useMemo(() => {
+    if (!origin || currentIndex < 0 || !detailQuery.data || checkingOrigin) return false;
+    try {
+      return playbackConflict(readLibrary(),sourceKey,vodId,detailQuery.data,currentIndex,resolved?.prior);
+    } catch { return true; }
+  }, [origin,currentIndex,detailQuery.data,checkingOrigin,sourceKey,vodId,resolved?.prior]);
+  const currentUrl = localTask || !source || checkingOrigin || conflict || (origin && detailQuery.isError) ? '' : origin ? episodes[currentIndex] || '' : directUrl || episodes[currentIndex] || '';
   const unavailable = useLiveQuery(async () => {
     if (!verified || !origin || currentUrl || mode === 'trial' || mode === 'rewatch') return;
     return (await listViewings()).find(row => row.origin === origin &&
       row.sourceKey === sourceKey && row.vodId === vodId && row.main);
   }, [verified, origin, currentUrl, sourceKey, vodId, mode]);
-  const saved = unavailable?.origin === origin ? unavailable : undefined;
+  const saved = unavailable?.origin === origin && !currentUrl ? unavailable : undefined;
+  const completed = useLiveQuery(async () => {
+    if (!origin || !verified || !getDesktopDownloadBridge()?.play || currentUrl || mode==='trial') return;
+    const tasks = await db.downloads.filter(task=>task.status==='completed').toArray() as SavedDownload[];
+    for (const task of tasks) {
+      const record = task.origin;
+      if (!record || record.sourceKey!==sourceKey || record.vodId!==vodId || task.desktopRecoveryBlocked) continue;
+      const episodeUrls=Object.assign([], { [record.episodeIndex]: task.url });
+      if (await viewingOrigin({...record,mediaUrl:task.url,episodeUrls})===origin) return {origin,task};
+    }
+  },[origin,verified,currentUrl,mode,sourceKey,vodId]);
+  const localMatch = completed?.origin===origin ? completed : undefined;
   const mapping = useLiveQuery(async () => {
     if (!verified || !episodes.length) return;
     const origins = await Promise.all(episodes.map((mediaUrl, episodeIndex) => viewingOrigin({
       mediaUrl, episodeIndex, sourceKey, vodId, title: videoTitle, episodeUrls: episodes, totalEpisodes: episodes.length,
     })));
     const rules = await viewingDb.rules.bulkGet(origins);
-    return { identity, bindings: rules.map(rule => rule?.revisions.at(-1)?.target) };
+    return { identity, origins, bindings: rules.map(rule => rule?.revisions.at(-1)?.target) };
   }, [verified, identity]);
   const bindings = mapping?.identity === identity ? mapping.bindings : undefined;
   const labelAt = (i: number) => episodeLabel(i, detailQuery.data?.episodeInfo?.[i]?.label, bindings?.[i]);
   const detail = episodes[currentIndex] === currentUrl ? detailQuery.data : undefined;
+  const seasonOrigin = detail && bindings && atSeasonEnd(detail,currentIndex,bindings)
+    ? mapping?.origins[currentIndex] : undefined;
   const navigation = bindings && detail && episodeNavigation(detail, currentIndex, bindings);
   const next = navigation?.next;
   const previousEpisode = navigation?.previous;
@@ -190,6 +222,10 @@ function WatchContent() {
   }, [searchParams, episodes]);
 
   const goEpisode = useCallback((index: number) => {
+    if (conflict) {
+      setFeedback('资料存在冲突，请先核对作品或换源独立播放');
+      return;
+    }
     if (!episodes[index]) return;
     close();
     triedRecovery.current = false;
@@ -197,7 +233,7 @@ function WatchContent() {
     setReturnTo(undefined);
     setFeedback('');
     router.replace(episodeLink(index), { scroll: false });
-  }, [close, router, episodes, episodeLink]);
+  }, [close, router, episodes, episodeLink, conflict]);
 
   const prepare = useCallback(async (href: string, sameCut: boolean, auto = false, previous?: number,
     verify?: () => Promise<boolean>) => {
@@ -265,12 +301,12 @@ function WatchContent() {
       setCountdown(immediate && !next.cross ? 0 : 5);
       return;
     }
-    if (!detail || !bindings || !atSeasonEnd(detail, currentIndex, bindings)) return;
+    if (!seasonOrigin) return;
     const request = new AbortController();
     pending.current = request;
     setCheckingSeason(true);
     try {
-      const href = await nextSeasonHref(sourceKey, vodId, AbortSignal.any([request.signal,AbortSignal.timeout(8000)]));
+      const href = await nextSeasonHref(sourceKey, vodId, AbortSignal.any([request.signal,AbortSignal.timeout(8000)]),seasonOrigin);
       if (!href || request.signal.aborted || !video.current?.ended || !useAppStore.getState().autoplayNext) return;
       setSeasonHref(href);
       setCountdown(5);
@@ -283,7 +319,8 @@ function WatchContent() {
 
   useEffect(() => {
     if (countdown === null && !checkingSeason) return;
-    if (!store.autoplayNext || (!checkingSeason && !seasonHref && nextIndex === undefined)) {
+    if (!store.autoplayNext || ((checkingSeason || seasonHref) && !seasonOrigin) ||
+        (!checkingSeason && !seasonHref && nextIndex === undefined)) {
       close();
       return;
     }
@@ -292,13 +329,13 @@ function WatchContent() {
       if (countdown === 0 && video.current?.ended) {
         void prepare(seasonHref || episodeLink(nextIndex!), false, true, undefined, seasonHref ? async () => {
           const request = pending.current;
-          return !!request && useAppStore.getState().autoplayNext &&
-            await nextSeasonHref(sourceKey, vodId, request.signal) === seasonHref;
+          return !!request && !!seasonOrigin && useAppStore.getState().autoplayNext &&
+            await nextSeasonHref(sourceKey, vodId, request.signal, seasonOrigin) === seasonHref;
         } : undefined).finally(() => setCountdown(null));
       } else setCountdown(countdown > 0 && video.current?.ended ? countdown - 1 : null);
     }, countdown === 0 ? 0 : 1000);
     return () => clearTimeout(timer);
-  }, [countdown, prepare, episodeLink, nextIndex, store.autoplayNext, seasonHref, sourceKey, vodId, close, checkingSeason]);
+  }, [countdown, prepare, episodeLink, nextIndex, store.autoplayNext, seasonHref, sourceKey, vodId, close, checkingSeason, seasonOrigin]);
 
   useEffect(() => {
     if (!panel && countdown === null && !checkingSeason) return;
@@ -333,12 +370,12 @@ function WatchContent() {
   const orderedEpisodes = reversed ? [...episodes].map((_, i) => episodes.length - 1 - i) : episodes.map((_, i) => i);
 
   useEffect(() => {
-    if (!saved || !verified || currentUrl || detailQuery.isFetching || triedRecovery.current ||
+    if (localTask || conflict || !saved || !verified || currentUrl || detailQuery.isFetching || triedRecovery.current ||
       (episodes.length > 0 && resolved?.identity !== identity)) return;
     void recover('startup');
     // Only the completed, failed lookup can trigger this attempt.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [saved?.origin, verified, currentUrl, detailQuery.isFetching, episodes.length, resolved?.identity, identity]);
+  }, [localTask,conflict,saved?.origin, verified, currentUrl, detailQuery.isFetching, episodes.length, resolved?.identity, identity]);
 
   if (!verified) {
     return (
@@ -407,7 +444,8 @@ function WatchContent() {
             if (urls[i] === currentUrl || !/^https?:\/\//i.test(urls[i])) continue;
             const digest = await viewingOrigin({ ...candidate, episodeIndex: i, totalEpisodes: urls.length,
               episodeUrls: urls, mediaUrl: urls[i] });
-            if (digest !== candidate.origin || !valid()) continue;
+            if (digest !== candidate.origin || !valid() ||
+                playbackConflict(readLibrary(),provider.key,candidate.vodId,fresh,i,candidate)) continue;
             if (buffering && !accepted && height) {
               suggest({origin:digest, height, url:currentUrl});
               return;
@@ -418,6 +456,7 @@ function WatchContent() {
               const latest = await listViewings();
               const state = useAppStore.getState();
               if (!valid() || enabledSource(provider.key) !== provider ||
+                playbackConflict(readLibrary(),provider.key,candidate.vodId,fresh,i,candidate) ||
                 !failoverCandidates(latest, from, state.selectedKeys)
                   .some(row => row.origin === digest && row.timeline === candidate.timeline)) return false;
               client.setQueryData(['detail', provider.key, candidate.vodId, provider.url], fresh);
@@ -442,6 +481,9 @@ function WatchContent() {
       }
     }
   }
+  if (localTask) return <main className="mx-auto max-w-5xl p-4">
+    <LocalPlayer task={localTask} onBack={()=>setLocal(undefined)} />
+  </main>;
   const overlays = <>
     {suggestion && suggestion.url === currentUrl && !panel && <div className="absolute z-40 top-3 right-3 bg-black/80 p-3 text-white rounded-xl text-sm">
       最近缓冲较多，可尝试同版 {suggestion.height}p
@@ -452,18 +494,18 @@ function WatchContent() {
       <SwitchSourceModal currentTitle={videoTitle} currentSourceKey={sourceKey} currentVodId={vodId}
         currentLabel={saved ? episodeLabel(saved.episodeIndex, saved.episodeLabel, saved.binding) : labelAt(currentIndex)} onClose={close} onSwitch={async (href, sameCut, to) => {
           if (!sameCut) return prepare(href, false);
-          if ((!detail && !saved) || mode === 'trial') throw new Error('当前无法核实记录，请先独立播放');
+          if (conflict || (!detail && !saved) || mode === 'trial') throw new Error('当前无法核实记录，请先独立播放');
 
-          let conflict = false;
+          let linkFailed = false;
           const changed = await prepare(href, true, false, saved?.playbackPosition, async () => {
             const request = pending.current;
             const from = saved?.origin ?? await viewingOrigin({ sourceKey, vodId, title: videoTitle, episodeIndex: currentIndex,
               totalEpisodes: episodes.length, mediaUrl: currentUrl, episodeUrls: episodes });
             if (!request || request.signal.aborted || pending.current !== request) return false;
             try { await linkEquivalent(from, to); return true; }
-            catch { conflict = true; return false; }
+            catch { linkFailed = true; return false; }
           });
-          if (conflict) throw new Error('无法关联当前记录，请检查纠错与解绑状态，或选择独立播放');
+          if (linkFailed) throw new Error('无法关联当前记录，请检查纠错与解绑状态，或选择独立播放');
           return changed;
         }} />
     )}
@@ -561,12 +603,16 @@ function WatchContent() {
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center">
-                  {detailQuery.isLoading || (origin && episodes.length > 0 && resolved?.identity !== identity) ? (
+                  {detailQuery.isLoading || checkingOrigin || (origin && episodes.length > 0 && resolved?.identity !== identity) ? (
                     <Spinner size="lg" />
                   ) : (
                     <div className="text-center text-sm text-white/90">
-                      <p>{!source ? '原点播源已移除' : detailQuery.isError ? '视频加载失败' : origin ? '无法核对原分集，位置已保留' : '无可用播放地址'}</p>
+                      <p>{conflict ? '当前资料与已确认的作品或季集冲突，原进度已保留。请核对版本或换源独立播放。' : !source ? '原点播源已移除' : detailQuery.isError ? '视频加载失败' : origin ? '无法核对原分集，位置已保留' : '无可用播放地址'}</p>
                       {saved && <p className="my-2">{saved.totalEpisodes > 1 && episodeLabel(saved.episodeIndex, saved.episodeLabel, saved.binding)} · {formatTime(saved.playbackPosition)}</p>}
+                      {localMatch && <button className="btn-primary mt-3 mr-3" onClick={()=>{
+                        close();
+                        setLocal(localMatch);
+                      }}>本地播放{saved && ' · '+formatTime(saved.playbackPosition)}</button>}
                       <button className="btn-primary mt-3" onClick={() => open('source')}>手动换源</button>
                       {overlays}
                     </div>
@@ -591,8 +637,8 @@ function WatchContent() {
               >
                 下一集
               </button>
-              {detail && bindings && !next && atSeasonEnd(detail, currentIndex, bindings) &&
-                <SeasonLink sourceKey={sourceKey} vodId={vodId}/>}
+              {seasonOrigin && !next &&
+                <SeasonLink sourceKey={sourceKey} vodId={vodId} currentOrigin={seasonOrigin}/>}
               <label className="flex items-center gap-1.5 text-xs text-muted ml-auto cursor-pointer">
                 <input
                   type="checkbox"

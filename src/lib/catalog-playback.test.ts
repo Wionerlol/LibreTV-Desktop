@@ -63,5 +63,34 @@ it('starts with the corrected first episode instead of the first source label',(
     episodeInfo:[{label:'S01E01'},{label:'S01E02'}]};
   const bindings=[2,1].map(episode=>({work:'样本',season:2,cut:'main',episode}));
   expect(firstPlayable(work,detail,bindings)).toBe(1);
+  expect(firstPlayable(work,detail,bindings.map(b=>({...b,work:'另一部'})))).toBe(-1);
   expect(firstPlayable(work,detail,[bindings[0],null])).toBe(-1);
+});
+
+it.each(['剧情片','喜剧片','动作片'])('accepts a film classified as %s without treating it as a show',typeName=>{
+  const film={...work,isTv:false,region:'中国大陆'};
+  const source={...item,area:'中国大陆',typeName};
+  expect(reasonToConfirm(film,source)).toBeUndefined();
+  expect(clearMatch(film,source,{episodes:['https://media.invalid/a'],videoInfo:{
+    sourceKey:item.sourceKey,sourceName:item.sourceName,title:item.name,typeName,
+  }})).toBe(true);
+  expect(reasonToConfirm(film,{...source,typeName:'国产剧'})).toBe('类型不同');
+  expect(reasonToConfirm(work,source)).toBe('类型不同');
+});
+
+it.each(['第二季','第2季','S02','Season 2'])('keeps the first episode in the requested season %s',suffix=>{
+  const target={...work,title:'样本 '+suffix};
+  const detail={videoInfo:{sourceKey:'s',sourceName:'站点'},episodes:['https://media.invalid/one'],episodeInfo:[{label:'S01E01'}]};
+  expect(firstPlayable(target,detail)).toBe(-1);
+  expect(firstPlayable(target,{...detail,episodeInfo:[{label:'S02E01'}]})).toBe(0);
+  expect(firstPlayable(target,{...detail,episodes:[...detail.episodes,'https://media.invalid/two'],episodeInfo:[{label:'S01E01'},{label:'S02E01'}]})).toBe(1);
+});
+
+it('rechecks the current director and variant even after a manual match',()=>{
+  const row={...work,directors:'甲'};
+  const detail={episodes:['https://media.invalid/a'],videoInfo:{sourceKey:'s',sourceName:'站点',title:item.name,director:'甲'}};
+  expect(clearMatch(row,item,detail,true)).toBe(true);
+  for(const change of [{director:'乙'},{remarks:'预告片'}]){
+    expect(clearMatch(row,item,{...detail,videoInfo:{...detail.videoInfo,...change}},true)).toBe(false);
+  }
 });
