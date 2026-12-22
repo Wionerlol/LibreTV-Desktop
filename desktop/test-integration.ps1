@@ -7,6 +7,7 @@ param(
     [string] $MediaComparisonDirectory,
     [switch] $MediaOnly,
     [string] $ReuseEvidence,
+    [switch] $VerifyProtectedInstall,
     [switch] $KnownManagedStartupBlock
 )
 
@@ -94,6 +95,37 @@ function Set-Check([string] $Name, [string] $Status, [string] $Observation) {
     }
 }
 
+# This optional check never changes permissions or writes an existing file.
+# Run against a separate, already ACL-protected copy under a standard user.
+function Test-ProtectedTree([string] $Root) {
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Requires a non-admin token.' }
+    foreach ($sub in @('.', 'resources', 'resources\libretv-runtime', 'resources\libretv-runtime\.next')) {
+        $folder = Get-Item -LiteralPath (Join-Path $Root $sub) -Force
+        if (!$folder.PSIsContainer -or $folder.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Expected real package directories.'
+        }
+        $probe = Join-Path $folder.FullName ('.test-write-' + [guid]::NewGuid().ToString('N'))
+        try {
+            $file = [IO.FileStream]::new($probe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
+                [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+            $file.Dispose()
+            throw 'Install path allowed writing a new file.'
+        } catch [UnauthorizedAccessException] { continue }
+    }
+    $digest = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+    try {
+        foreach ($item in (Get-ChildItem -LiteralPath $Root -Recurse -Force -File | Sort-Object FullName)) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link in installed tree.' }
+            $digest.AppendData([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetRelativePath($Root,$item.FullName) + [char]0))
+            $inputFile = $item.OpenRead()
+            try { $digest.AppendData([Security.Cryptography.SHA256]::HashData($inputFile)) }
+            finally { $inputFile.Dispose() }
+        }
+        return [Convert]::ToHexString($digest.GetHashAndReset())
+    } finally { $digest.Dispose() }
+}
+
 $candidate = [ordered]@{
     Executable = $Executable; Sha256 = $null; AppAsarSha256 = $null; BuildStampSha256 = $null; Commit = $null
     BuildId = $null; Electron = $null; Next = $null; RequestedCycles = $Cycles
@@ -142,6 +174,11 @@ try {
         $candidate.Next = $build.next
     }
 
+    if ($VerifyProtectedInstall) {
+        if ($ReuseEvidence -or $MediaOnly) { throw 'Protected install verification requires live lifecycle and replay.' }
+        $installRoot = Split-Path -Parent $exe
+        $candidate.BeforeInstallSha256 = Test-ProtectedTree $installRoot
+    }
     if ($ReuseEvidence) {
         $rawRoot = (Get-Item -LiteralPath $ReuseEvidence).FullName
         $identity = Get-Content -LiteralPath (Join-Path $rawRoot 'run.json') -Raw | ConvertFrom-Json
@@ -335,6 +372,20 @@ try {
         Set-Check main-sampling PARTIAL 'Missing paired initial and restart samples.'
     }
 
+    if ($VerifyProtectedInstall) {
+        $candidate.AfterInstallSha256 = Test-ProtectedTree $installRoot
+        $confirmed = @('lifecycle','autologin','packaged-integration','business-persistence','local-playback',
+            'rewatch-restart','native-download','media-playback')
+        if ($candidate.BeforeInstallSha256 -ne $candidate.AfterInstallSha256) {
+            Set-Check protected-install FAIL 'Installed file inventory changed during the protected run.'
+            throw 'Unexpected protected installation change.'
+        } elseif (@($confirmed | Where-Object { $results[$_].Status -ne 'PASS' }).Count -or !$profileStorageRoot -or
+              [IO.Path]::GetFullPath($profileStorageRoot).StartsWith($installRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+            Set-Check protected-install PARTIAL 'No content change. Incomplete lifecycle or isolated data evidence.'
+        } else {
+            Set-Check protected-install PASS 'Non-admin token, write rejection before and after, unchanged installed inventory, isolated playback and persistence across restart.'
+        }
+    }
     $fullscreenChecks = @('native-fullscreen-windowed-escape', 'native-fullscreen-maximized-button', 'native-fullscreen-second-display')
     $fullscreenStates = $fullscreenChecks | ForEach-Object { $results[$_].Status }
     if ($fullscreenStates -contains 'FAIL') {
