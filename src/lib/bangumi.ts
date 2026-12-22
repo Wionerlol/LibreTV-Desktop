@@ -65,12 +65,12 @@ export function groupCalendarByWeekday(raw: BangumiCalendarDay[]): Record<number
   return days;
 }
 
-export async function fetchBangumiCalendar(): Promise<Record<number, DoubanItem[]>> {
+export async function fetchBangumiCalendar(signal?: AbortSignal): Promise<Record<number, DoubanItem[]>> {
   const cached = getCache<Record<number, DoubanItem[]>>(BANGUMI_API);
   if (cached) return cached;
 
   const res = await fetchUpstream(BANGUMI_API, {
-    timeoutMs: 8000,
+    timeoutMs: 8000, signal,
     headers: { 'User-Agent': UA, Accept: 'application/json' },
   });
   if (!res.ok) throw new Error(`Bangumi 接口响应异常 (${res.status})`);

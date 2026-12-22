@@ -124,6 +124,33 @@ function ReadableStreamFromRequest(req) {
   return require('node:stream').Readable.toWeb(req);
 }
 
+test('draining cancels a pending renderer lookup without waiting for its upstream timeout', async (t) => {
+  const started = Promise.withResolvers();
+  const disconnected = Promise.withResolvers();
+  const f = await fixture(t, { routes: {
+    async '/api/hot-list'(_req, res) {
+      res.once('close', disconnected.resolve);
+      started.resolve();
+      await disconnected.promise;
+    },
+  } });
+  if (!f) return;
+  const abort = new AbortController();
+  const pending = f.invoke(request('/api/hot-list', { signal: abort.signal }));
+  await started.promise;
+  const timer = setTimeout(() => abort.abort(), 2000);
+  try {
+    await f.bridge.drain();
+    await disconnected.promise;
+    await pending;
+    assert.equal(abort.signal.aborted, false);
+    assert.equal(f.bridge.server.listening, false);
+  } finally {
+    clearTimeout(timer);
+    abort.abort();
+  }
+});
+
 test('shutdown waits for an admitted Next handler after the renderer socket and listener close', async (t) => {
   const started = Promise.withResolvers();
   const disconnected = Promise.withResolvers();

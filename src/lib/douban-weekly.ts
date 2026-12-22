@@ -114,7 +114,7 @@ function assertArray<T>(value: unknown, what: string): T[] {
   return value as T[];
 }
 
-async function fetchJson(path: string): Promise<unknown> {
+async function fetchJson(path: string, signal?: AbortSignal): Promise<unknown> {
   const primary = apiBase();
   // 主实例失败（限流/宕机/网络不通）时回退官方实例；两者相同则只试一次
   const bases = primary === FALLBACK_BASE ? [primary] : [primary, FALLBACK_BASE];
@@ -123,19 +123,20 @@ async function fetchJson(path: string): Promise<unknown> {
   for (const base of bases) {
     try {
       const res = await fetchUpstream(`${base}${path}`, {
-        timeoutMs: 8000,
+        timeoutMs: 8000, signal,
         headers: { 'User-Agent': UA, Accept: 'application/json' },
       });
       if (!res.ok) throw new Error(`60s API 响应异常 (${res.status})`);
       return await res.json();
     } catch (err) {
+      signal?.throwIfAborted();
       lastError = err;
     }
   }
   throw lastError instanceof Error ? lastError : new Error('60s API 请求失败');
 }
 
-export async function fetchHotList(id: HotListId): Promise<DoubanItem[]> {
+export async function fetchHotList(id: HotListId, signal?: AbortSignal): Promise<DoubanItem[]> {
   const cacheKey = `hot-list:${id}`;
   const cached = getCache<DoubanItem[]>(cacheKey);
   if (cached) return cached;
@@ -144,7 +145,7 @@ export async function fetchHotList(id: HotListId): Promise<DoubanItem[]> {
 
   const category = DOUBAN_WEEKLY_CATEGORY[id];
   if (category) {
-    const raw = (await fetchJson(`/v2/douban/weekly/${category}`)) as SixtyResponse<DoubanWeeklyRaw[]>;
+    const raw = (await fetchJson(`/v2/douban/weekly/${category}`, signal)) as SixtyResponse<DoubanWeeklyRaw[]>;
     const isTv = id !== 'douban_movie_weekly';
     items = assertArray<DoubanWeeklyRaw>(raw.data, '豆瓣周榜')
       .map((entry, index) => doubanWeeklyToItem({ ...entry, rank: entry.rank ?? index + 1 }, isTv))
@@ -153,7 +154,7 @@ export async function fetchHotList(id: HotListId): Promise<DoubanItem[]> {
     const period = typeof raw.period === 'string' ? raw.period.trim().slice(0,80) : undefined;
     items = items.map(item => ({...item,period,retrieved:Date.now()}));
   } else {
-    const raw = (await fetchJson('/v2/baidu/teleplay')) as SixtyResponse<BaiduTeleplayRaw[]>;
+    const raw = (await fetchJson('/v2/baidu/teleplay', signal)) as SixtyResponse<BaiduTeleplayRaw[]>;
     items = assertArray<BaiduTeleplayRaw>(raw.data, '百度热播剧榜')
       .map((entry, i) => baiduTeleplayToItem(entry, i))
       .filter((item): item is DoubanItem => item !== undefined);

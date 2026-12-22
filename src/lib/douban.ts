@@ -30,7 +30,8 @@ export async function fetchDoubanRecommend(
   type: 'movie' | 'tv',
   tag: string,
   pageStart: number,
-  pageSize: number
+  pageSize: number,
+  signal?: AbortSignal
 ): Promise<DoubanItem[]> {
   const cacheKey = `douban:${type}:${tag}:${pageStart}:${pageSize}`;
   const cached = getCache<DoubanItem[]>(cacheKey);
@@ -43,7 +44,7 @@ export async function fetchDoubanRecommend(
   // 1) 服务端直连
   try {
     const res = await fetchUpstream(target, {
-      timeoutMs: 8000,
+      timeoutMs: 8000, signal,
       headers: { 'User-Agent': UA, Referer: 'https://movie.douban.com/', Accept: 'application/json' },
     });
     if (res.ok) {
@@ -51,7 +52,7 @@ export async function fetchDoubanRecommend(
       raw = data.subjects;
     }
   } catch {
-    // 忽略，走降级
+    signal?.throwIfAborted();
   }
 
   // 2) 降级：经 FALLBACK_CORS_PROXY
@@ -59,7 +60,7 @@ export async function fetchDoubanRecommend(
     for (const proxy of fallbackProxies()) {
       try {
         const res = await fetchUpstream(proxy + encodeURIComponent(target), {
-          timeoutMs: 8000,
+          timeoutMs: 8000, signal,
           headers: { Accept: 'application/json' },
         });
         if (res.ok) {
@@ -68,7 +69,7 @@ export async function fetchDoubanRecommend(
           if (raw) break;
         }
       } catch {
-        // 继续尝试下一个
+        signal?.throwIfAborted();
       }
     }
   }

@@ -26,7 +26,7 @@ export async function GET(req: Request) {
       if (!q || q.length > 100) return NextResponse.json({ error: '请输入有效片名' }, { status: 400 });
       return NextResponse.json({ items: await searchWorks(q,req.signal) }, { headers: { 'Cache-Control':'no-store' } });
     }
-    const items = await fetchDoubanRecommend(type, tag, pageStart, pageSize);
+    const items = await fetchDoubanRecommend(type, tag, pageStart, pageSize, req.signal);
     return NextResponse.json({ items });
   } catch (err) {
     return NextResponse.json(

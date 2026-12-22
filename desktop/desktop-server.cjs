@@ -555,6 +555,9 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
 
   async function drain() {
     draining = true;
+    // Cancel outstanding renderer requests before waiting for Next to finish.
+    // Their handlers still drain, including any queued persistence work.
+    sessionLifecycle.abort();
     if (server.listening) await new Promise((resolve) => server.close(resolve));
     await Promise.allSettled(activeHandlers);
   }

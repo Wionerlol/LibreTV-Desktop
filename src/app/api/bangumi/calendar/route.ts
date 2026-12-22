@@ -10,7 +10,7 @@ export async function GET(req: Request) {
   if (guarded) return guarded;
 
   try {
-    const days = await fetchBangumiCalendar();
+    const days = await fetchBangumiCalendar(req.signal);
     return NextResponse.json({
       days: Object.entries(days).map(([weekday, items]) => ({ weekday: Number(weekday), items })),
     });
