@@ -9,7 +9,7 @@ import { atSeasonEnd, episodeNumber } from '@/lib/episode-label';
 import { readLibrary, sourceId, type Library } from '@/lib/library';
 import { enabledSource } from '@/lib/store';
 import { buildWatchUrl } from '@/lib/utils';
-import { viewingDb, viewingOrigin } from '@/lib/viewing';
+import { viewingDb, viewingOrigin, type Viewing } from '@/lib/viewing';
 import type { VideoDetail } from '@/lib/types';
 import { useLibrary } from './library-actions';
 
@@ -28,13 +28,17 @@ export function seasonRoute(data:Library,sourceKey:string,vodId:string) {
 // A provider can reuse its vodId and even its media URL. A saved digest
 // alone must never override new evidence of a different movie or edition.
 export function playbackConflict(data:Library,sourceKey:string,vodId:string,detail:VideoDetail,index:number,
-  prior?:{title:string;episodeLabel?:string}) {
+  prior?:Pick<Viewing,'title'|'episodeLabel'|'binding'>) {
   const link=data.sources?.[sourceId({sourceKey,vodId})];
   if(detail.videoInfo.sourceKey!==sourceKey)return true;
   if(prior) {
     const before=episodeNumber(prior.episodeLabel);
     const current=episodeNumber(detail.episodeInfo?.[index]?.label);
-    if (before && current && (before.episode!==current.episode ||
+    // Providers sometimes repair an old mislabeled slot. A changed label
+    // must identify exactly the episode the user confirmed for this media.
+    const corrected=prior.binding && prior.binding!=='auto' && current &&
+      current.season===prior.binding.season && current.episode===prior.binding.episode;
+    if (before && current && !corrected && (before.episode!==current.episode ||
       before.season!==undefined && current.season!==undefined && before.season!==current.season)) return true;
   }
   if(!link) {

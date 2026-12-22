@@ -148,3 +148,15 @@ it('keeps raw edition history isolated on a reused provider URL',()=>{
   expect(playbackConflict(data,'a','1',original,1,prior)).toBe(true);
   expect(playbackConflict(data,'a','1',original,1,{...prior,title})).toBe(false);
 });
+
+it('accepts a provider label repaired to the explicit episode, but rejects unrelated changes',()=>{
+  const data={entries:{},lists:[]};
+  const input=detail('1');
+  const prior={title:input.videoInfo.title,episodeLabel:'S01E03',binding:{work:'剧集',episode:8,season:1,cut:'original'}};
+  const check=(label:string)=>playbackConflict(data,'a','1',{...input,episodeInfo:[{label}]},0,prior);
+  expect(check('S01E03')).toBe(false);
+  expect(check('S01E08')).toBe(false);
+  expect(check('S01E09')).toBe(true);
+  expect(check('S02E08')).toBe(true);
+  expect(check('预告片')).toBe(true);
+});

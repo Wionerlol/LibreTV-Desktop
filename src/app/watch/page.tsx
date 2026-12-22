@@ -25,7 +25,7 @@ import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
 import { readQuality, enabledSource, resolveSource, useAppStore } from '@/lib/store';
 import { qualityKey } from '@/lib/quality';
-import { listViewings, linkEquivalent, startViewing, viewingDb, viewingOrigin } from '@/lib/viewing';
+import { listViewings, linkEquivalent, startViewing, viewingDb, viewingOrigin, type Viewing } from '@/lib/viewing';
 import { readLibrary } from '@/lib/library';
 import { SeasonLink, nextSeasonHref, playbackConflict } from '@/components/season-link';
 import { atSeasonEnd, episodeLabel, episodeNavigation } from '@/lib/episode-label';
@@ -107,7 +107,7 @@ function WatchContent() {
     [origin, episodes, sourceKey, vodId, videoTitle]);
   const [local, setLocal] = useState<{origin:string;task:SavedDownload}>();
   const localTask=local && local.origin===origin ? local.task : undefined;
-  const [resolved, setResolved] = useState<{ identity: typeof identity; index: number; prior?:{ title:string; episodeLabel?:string } }>();
+  const [resolved, setResolved] = useState<{ identity: typeof identity; index: number; prior?:Pick<Viewing,'title'|'episodeLabel'|'binding'> }>();
   useEffect(() => {
     if (!origin || !verified || !episodes.length) return;
     let live = true;
@@ -123,8 +123,8 @@ function WatchContent() {
       }
       return -1;
     }
-    void Promise.all([locate(),viewingDb.facts.where('origin').equals(origin).toArray()]).then(([index,rows])=>{
-      const prior=rows.filter(row=>row.eligible).sort((a,b)=>b.sequence-a.sequence)[0];
+    void Promise.all([locate(),listViewings()]).then(([index,rows])=>{
+      const prior=rows.find(row=>row.origin===origin && row.eligible);
       if(live)setResolved({identity,index,prior});
     }).catch(()=>{if(live)setResolved({identity,index:-1});});
     return () => { live = false; };
