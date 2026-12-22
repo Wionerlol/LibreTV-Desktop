@@ -936,3 +936,11 @@ export function isInDisabledSubscription(
     (s) => s.enabled === false && keyBelongsToSubscription(key, subKeyPrefix(s.url))
   );
 }
+
+// Background lookups must honor both manual and temporary source exclusions.
+export function enabledSource(key: string) {
+  const state = useAppStore.getState();
+  const source = resolveSource(state, key);
+  if (state.selectedKeys.includes(key) && !(source?.isAdult && state.yellowFilter) &&
+      !isInDisabledSubscription(state, key) && !isSourceDisabled(state, key)) return source;
+}

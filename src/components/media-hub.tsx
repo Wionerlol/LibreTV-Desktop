@@ -9,6 +9,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
 import { listViewings, type Viewing } from '@/lib/viewing';
+import { hasUpdate } from '@/lib/follow';
 import { resumeRows, workKey } from '@/lib/library';
 import { buildWatchUrl, formatTime } from '@/lib/utils';
 import { useAppStore, resolveSource } from '@/lib/store';
@@ -82,7 +83,7 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
   const cover = row?.pic || (pinned && pinned.pic) || feature?.cover;
   const others = current.filter(r=>r!==row && !library.entries[workKey(r)]?.hidden);
   const cards = (items:Viewing[],mode="全部") => items.filter(r=>mode==='全部' || (mode==='在看' ? !r.watched :
-    (library.entries[workKey(r)]?.latest ?? 0)>r.episodeIndex+1)).map(r=>
+    hasUpdate(library.entries[workKey(r)]) && (library.entries[workKey(r)]?.latest ?? 0)>r.episodeIndex+1)).map(r=>
     <article key={r.id} className="min-w-0">
       <Link href={resumeLink(r)} className="relative block aspect-video overflow-hidden rounded-xl bg-chip" aria-label={'继续观看 '+r.title}>
         <Art pic={r.pic}/>
@@ -111,6 +112,11 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
         {row ? <LibraryActions item={row}/> : pinned && library.pin ? <WorkActions id={library.pin} title={pinned.title} pic={pinned.pic}/> : null}
       </div>
     </section>
+    {Object.entries(library.entries).filter(([,entry])=>hasUpdate(entry)).map(([id,entry])=>
+      <div key={id} className="flex gap-4 items-center flex-wrap mb-4">
+        <Link href="/?view=library" className="text-accent">{entry.title} · 更新至第 {entry.latest} 集</Link>
+        <button onClick={()=>save(data=>({...data,entries:{...data.entries,[id]:{...data.entries[id],ignored:entry.latest}}}),true)}>忽略本次更新</button>
+      </div>)}
     {current.length>0 && <section className="mb-8">
       <div className="flex items-center gap-4 mb-4">
         {others.length>0 && <h2 className="text-xl font-semibold">继续观看</h2>}

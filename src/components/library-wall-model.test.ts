@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { arrangeCards, libraryCards, listCards, matchCard, moveBefore, type Card } from './library-wall-model';
+import { arrangeCards, libraryCards, listCards, matchCard, moveCards, type Card } from './library-wall-model';
 import type { Viewing } from '@/lib/viewing';
 
 const cards: Card[] = ['a', 'b', 'c'].map((id, i) => ({
@@ -19,7 +19,10 @@ it('retains manual order after sorting and preserves relative order of moves', (
   const order = ['b', 'c', 'a'];
   expect(arrangeCards(cards, order, '评分/desc').map(card => card.id)).toEqual(['b', 'a', 'c']);
   expect(arrangeCards(cards, order, '自定义').map(card => card.id)).toEqual(order);
-  expect(moveBefore(order, ['a', 'c'], 'b')).toEqual(['c', 'a', 'b']);
+  expect(moveCards(order, ['a', 'c'], 'b')).toEqual(['c', 'a', 'b']);
+  expect(moveCards(order, ['b'], 'a', true)).toEqual(['c', 'a', 'b']);
+  expect(moveCards(order, ['a', 'b'], 'c', true)).toEqual(['c', 'b', 'a']);
+  expect(moveCards(order, ['b'], 'b', true)).toBe(order);
   expect(order).toEqual(['b', 'c', 'a']);
 });
 it('keeps trial history off the wall and deduplicates multiple main episodes', () => {

@@ -49,7 +49,7 @@ export function resumeRows(rows: Viewing[], library: Library) {
     const entry = library.entries[key];
     const hidden = entry?.hidden && !(row.sustained && row.timestamp > (entry.hiddenAt ?? Infinity));
     return (!hidden || key === library.pin) && !(entry?.watched && row.intent !== 'rewatch')
-      && (!(entry?.episodeMarks?.[row.origin] ?? row.watched) || !!entry?.latest && entry.latest > row.episodeIndex + 1);
+      && (!(entry?.episodeMarks?.[row.origin] ?? row.watched) || !!entry?.follow && !!entry.latest && entry.latest > Math.max(entry.ignored ?? 0, row.episodeIndex + 1));
   });
   const pinned = current.find(r => workKey(r) === library.pin);
   return { hero: pinned ?? current[0], current };

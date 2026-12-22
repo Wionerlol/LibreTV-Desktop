@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useRef } from 'react';
+import { useCallback, useEffect, useState, useRef } from 'react';
 import type { Viewing } from '@/lib/viewing';
 import { libraryKey, emptyLibrary, readLibrary, workKey, isLibrary, type Library, type Entry } from '@/lib/library';
 import { useToast } from './toast';
@@ -21,7 +21,7 @@ export function useLibrary() {
       window.removeEventListener('storage',sync);
     };
   },[]);
-  function save(change:(data:Library)=>Library, undo = false) {
+  const save = useCallback(function save(change:(data:Library)=>Library, undo = false) {
     try {
       const before = readLibrary();
       const updated = change(before);
@@ -35,7 +35,7 @@ export function useLibrary() {
       }}});
       return true;
     } catch { toast('片库未能保存，请检查可用空间或备份','error'); return false; }
-  }
+  },[toast]);
   return {library,save,failed};
 }
 

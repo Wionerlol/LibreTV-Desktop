@@ -40,3 +40,16 @@ pwsh -NoProfile -File .\desktop\test-integration.ps1 -Executable '.\artifacts\va
 ## 个人使用构建
 
 本机已有用户提供的历史源 JSON 时，执行 npm.cmd --prefix desktop run build:personal。构建校验并装配被 Git 忽略的 artifacts/fixtures/libretv-historical-sources.json。仅全新 Profile 初始化 22 条源，已有设置、停用和删除保持。普通 build 与 Web/Docker 默认配置不变。
+
+## 本地播放与观看记录回归
+
+在干净的测试配置中运行普通构建。将下列路径替换为本轮输出目录和有权使用的合成媒体目录。
+
+```powershell
+node --test "desktop/*.test.cjs"
+pwsh -NoProfile -File desktop/test-integration.ps1 -Executable '.\dist\win-unpacked\LibreTV Desktop.exe' -FixtureDirectory '.\media' -Cycles 10
+```
+
+首次进入播放页后，确认 HLS 能推进、定位和暂停。下载 MP4 后核对长度和 SHA-256。测试控制器重启同一隔离配置，在业务探针期间拒绝渲染器外部请求和在线业务接口。检查报告中的本地播放项，确认通过下载页打开文件、解码出画、时间推进和定位。此项不覆盖物理断网。手动断网回归时，另用隔离系统账户，退出应用、断开网络、重启后重复上述操作。移走测试文件后应提示不可用，不能悄悄改播在线来源。
+
+在片库中取消追更后重新观看，重启后核对取消仍生效。手动标记、试播和重看应分别保留原位置。切源验证使用明确绑定到同一作品、季集和剪辑的两个来源，并单独检查不同剪辑不会自动接续。备份与恢复只在隔离配置中演练。

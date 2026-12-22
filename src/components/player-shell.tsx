@@ -278,7 +278,7 @@ export function PlayerShell({
     });
 
     hls.on(Hls.Events.ERROR, (_evt, data) => {
-      if (!data.fatal) return;
+      if (!data.fatal || hlsRef.current !== hls) return;
       const recovery = recoveryRef.current;
       if (!recovery) return;
       const decision = recovery.onFatal(data.type, data.details);
@@ -313,7 +313,9 @@ export function PlayerShell({
           const message = `${describeHlsError(data.type, data.details)}：${decision.reason}`;
           if (playbackStartedRef.current) {
             showHint(message);
-            propsRef.current.onRequestSwitchSource?.(decision.reason);
+            if (data.details !== 'bufferStalledError') {
+              propsRef.current.onRequestSwitchSource?.(decision.reason);
+            }
           } else {
             setError(`视频加载失败，${message}，请尝试其他视频源`);
           }

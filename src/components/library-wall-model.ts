@@ -98,10 +98,10 @@ export function arrangeCards(cards: Card[], order: string[], sort: string) {
   });
 }
 
-export function moveBefore(order: string[], ids: string[], target: string) {
+export function moveCards(order: string[], ids: string[], target: string, after = false) {
   if (ids.includes(target) || !order.includes(target)) return order;
   const moving = order.filter(id => ids.includes(id));
   const rest = order.filter(id => !ids.includes(id));
-  rest.splice(rest.indexOf(target), 0, ...moving);
+  rest.splice(rest.indexOf(target) + Number(after), 0, ...moving);
   return rest;
 }

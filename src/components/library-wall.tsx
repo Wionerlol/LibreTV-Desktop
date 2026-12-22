@@ -7,7 +7,7 @@ import { buildWatchUrl, formatTime } from '@/lib/utils';
 import { api } from '@/lib/client-api';
 import { resolveSource, useAppStore } from '@/lib/store';
 import { LibraryActions, WorkActions, useLibrary } from './library-actions';
-import { arrangeCards, libraryCards, listCards, matchCard, moveBefore, tabs, type Filter, type Card } from './library-wall-model';
+import { arrangeCards, libraryCards, listCards, matchCard, moveCards, tabs, type Filter, type Card } from './library-wall-model';
 import { SmartImage } from './smart-image';
 import { enqueueDownload, requestShowDownloadManager } from './download-manager';
 
@@ -28,6 +28,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
   const [manage, setManage] = useState(false);
   const [drag, setDrag] = useState<string[]>([]);
   const [over, setOver] = useState('');
+  const [after, setAfter] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [detail, setDetail] = useState('');
   const [name, setName] = useState('');
@@ -168,9 +169,15 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
     save(data => ({ ...data, sorting: { ...data.sorting, [scope]: value } }));
   }
 
-  function reorder(target: string) {
+  function dropAfter(e: React.DragEvent<HTMLElement>) {
+    const bounds = e.currentTarget.getBoundingClientRect();
+    return e.clientX > bounds.left + bounds.width / 2;
+  }
+
+  function reorder(target: string, insertAfter: boolean) {
     if (sort !== '自定义' || !drag.length || list?.rule) return;
-    const moved = moveBefore(ids, drag, target);
+    const moved = moveCards(ids, drag, target, insertAfter);
+    if (moved.every((id, i) => id === ids[i])) return;
     save(data => {
       const previous = data.orders?.[scope] ?? [];
       const all = Array.from(new Set([...previous, ...ids]));
@@ -185,7 +192,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
   function poster(card: Card) {
     return <span className="block relative aspect-[2/3] rounded-lg overflow-hidden bg-chip">
       <span className="absolute inset-0 grid place-items-center text-muted text-xs px-3">{card.title}</span>
-      <SmartImage alt="" url={card.pic} mode={imageMode} customProxy={customProxy} className="absolute inset-0 size-full object-cover" />
+      <SmartImage alt="" url={card.pic} mode={imageMode} customProxy={customProxy} className="absolute inset-0 size-full object-cover pointer-events-none" />
       {card.platform && card.score !== undefined && <span className="absolute top-2 right-2 bg-black/75 text-amber-300 rounded px-1.5 py-1 text-xs">{card.platform} {card.score}</span>}
       {card.playing && card.row && <progress className="absolute bottom-0 left-0 w-full h-1.5 accent-sky-400" value={card.row.playbackPosition} max={card.row.duration} />}
     </span>;
@@ -279,7 +286,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
         {!library.lists.length && <p className="text-xs text-muted">先为片单命名并创建，再拖入作品。</p>}
         {library.lists.map(item => <button key={item.id} className={'w-full text-left text-sm rounded-lg p-2 ' + (over === item.id ? 'bg-accent text-black' : 'hover:bg-hover')}
           onClick={() => change(baseFilter, item.id)}
-          onDragOver={e => { if (!item.rule && drag.length) { e.preventDefault(); setOver(item.id); } }}
+          onDragOver={e => { if (!item.rule && drag.length) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; setOver(item.id); } }}
           onDrop={e => { e.preventDefault(); editList(item.id, drag); setDrag([]); setOver(''); }}>
           {item.rule && '✦ '}{item.title}
         </button>)}
@@ -287,17 +294,29 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
       <div className="grid gap-x-4 gap-y-6 flex-1 min-w-0 grid-cols-[repeat(auto-fill,minmax(min(128px,42%),1fr))]">
         {!sorted.length && <p className="col-span-full py-10 text-muted">当前没有符合条件的作品。可在详情中标记想看、收藏或追更。</p>}
         {sorted.map(card => <article key={card.id} draggable
-          className={'min-w-0 rounded-lg ' + (over === card.id ? 'ring-2 ring-accent' : '')}
+          className="relative min-w-0 rounded-lg select-none"
           onDragStart={e => {
             const moving = selected.includes(card.id) ? chosen.map(item => item.id) : [card.id];
-            e.dataTransfer.setData('text/plain', card.title);
+            // Only the in-memory selection identifies the dragged works. Never
+            // let native image dragging export a signed URL or viewing title.
+            e.dataTransfer.clearData();
+            e.dataTransfer.setData('application/x-libretv-card', '1');
+            e.dataTransfer.effectAllowed = 'copyMove';
             setDrag(moving);
           }}
           onDragEnd={() => { setDrag([]); setOver(''); }}
-          onDragOver={e => { if (sort === '自定义' && drag.length && !list?.rule) { e.preventDefault(); setOver(card.id); } }}
-          onDrop={e => { e.preventDefault(); reorder(card.id); setDrag([]); setOver(''); }}
+          onDragOver={e => {
+            if (sort !== '自定义' || !drag.length || list?.rule || drag.includes(card.id)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            setOver(card.id);
+            setAfter(dropAfter(e));
+          }}
+          onDrop={e => { e.preventDefault(); reorder(card.id, dropAfter(e)); setDrag([]); setOver(''); }}
           onContextMenu={e => { e.preventDefault(); inspect(card); }}>
-          <button className="text-left w-full relative group" aria-pressed={manage ? selected.includes(card.id) : undefined}
+          {over === card.id && <span aria-hidden className={'absolute inset-y-0 w-1 rounded-full bg-accent pointer-events-none ' +
+            (after ? '-right-2' : '-left-2')} />}
+          <button className="text-left w-full relative group"  aria-pressed={manage ? selected.includes(card.id) : undefined}
             onClick={e => manage || e.ctrlKey || e.shiftKey ? toggle(card.id, e.shiftKey) : inspect(card)}>
             {poster(card)}
             {manage && <span className="absolute top-2 left-2 bg-black/80 text-white rounded-full w-6 h-6 text-center">{selected.includes(card.id) ? '✓' : '○'}</span>}

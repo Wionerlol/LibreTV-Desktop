@@ -4,7 +4,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import dynamic from 'next/dynamic';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
 // 播放器（artplayer + hls.js）按需加载：拆出独立 chunk，不占首屏 First Load JS
 const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) => m.PlayerShell), {
@@ -20,12 +20,13 @@ import { SwitchSourceModal } from '@/components/switch-source';
 import { enqueueDownload } from '@/components/download-manager';
 import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
-import { resolveSource, useAppStore } from '@/lib/store';
+import { enabledSource, resolveSource, useAppStore } from '@/lib/store';
 import { qualityKey } from '@/lib/quality';
-import { startViewing, viewingOrigin } from '@/lib/viewing';
+import { listViewings, startViewing, viewingOrigin } from '@/lib/viewing';
 import { consecutiveEpisodes } from '@/lib/preview';
 import { decodePreview } from '@/components/player-preview';
-import { cn } from '@/lib/utils';
+import { buildWatchUrl, cn } from '@/lib/utils';
+import { canRecover, failoverCandidates } from '@/lib/player-failover';
 
 /**
  * 播放页（唯一入口，替代旧版 watch.html → player.html 跳转链）。
@@ -59,6 +60,9 @@ function WatchContent() {
   const [feedback, setFeedback] = useState('');
   const [returnTo, setReturnTo] = useState<{ href: string; position: number; sameCut: boolean }>();
   const video = useRef<HTMLVideoElement | null>(null);
+  const client = useQueryClient();
+  const recovery = useRef<AbortController | null>(null);
+  const triedRecovery = useRef(false);
   const pending = useRef<AbortController | null>(null);
   const point = useRef<{ url: string; position?: number; paused: boolean } | null>(null);
   useEffect(() => {
@@ -128,6 +132,8 @@ function WatchContent() {
   }, [currentUrl, initial, mode, viewing]);
 
   const close = useCallback(() => {
+    recovery.current?.abort();
+    recovery.current = null;
     pending.current?.abort();
     pending.current = null;
     setPanel(null);
@@ -148,16 +154,19 @@ function WatchContent() {
   const goEpisode = useCallback((index: number) => {
     if (!episodes[index]) return;
     close();
+    triedRecovery.current = false;
     point.current = null;
     setReturnTo(undefined);
     setFeedback('');
     router.replace(episodeLink(index), { scroll: false });
   }, [close, router, episodes, episodeLink]);
 
-  const prepare = useCallback(async (href: string, sameCut: boolean, auto = false, previous?: number) => {
+  const prepare = useCallback(async (href: string, sameCut: boolean, auto = false, previous?: number,
+    verify?: () => Promise<boolean>) => {
     const target = new URL(href, location.href).searchParams.get('url');
     if (!target) return false;
     if (!video.current) {
+      if (verify) return false;
       close();
       router.replace(href, { scroll: false });
       return true;
@@ -170,7 +179,9 @@ function WatchContent() {
     try {
       // Confirm a frame can be decoded before giving up the current player.
       await decodePreview(target, sameCut ? original.currentTime : 0, controller.signal, store.adFilter);
+      if (verify && !await verify()) return false;
       if (controller.signal.aborted || original !== video.current || (auto && !original.ended)) return false;
+      if (auto) triedRecovery.current = false;
       point.current = { url: target, position: sameCut ? original.currentTime : previous,
         paused: !auto && original.paused && !original.ended };
       if (!auto && currentUrl) {
@@ -195,6 +206,8 @@ function WatchContent() {
   }, [router, searchParams, currentUrl, store.adFilter, close]);
 
   useEffect(() => () => {
+    recovery.current?.abort();
+    recovery.current = null;
     pending.current?.abort();
     pending.current = null;
   }, [currentUrl]);
@@ -293,6 +306,71 @@ function WatchContent() {
     setFeedback('');
     setPanel(next);
   };
+  async function recover(reason: string) {
+    if (reason === 'manual') return open('source');
+    if (panel || pending.current || recovery.current) return;
+    const original = video.current;
+    const position = original?.currentTime ?? 0;
+    // One attempt across a chain of temporary substitutions. Manual selection
+    // remains available and never rewrites the user's source preference here.
+    if (!original || triedRecovery.current || mode === 'trial' ||
+      !canRecover(original, position, navigator.onLine)) {
+      setFeedback('播放中断，请检查网络或手动换源');
+      return;
+    }
+    const controller = new AbortController();
+    recovery.current = controller;
+    const valid = () => !controller.signal.aborted && video.current === original &&
+      canRecover(original, position, navigator.onLine);
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    let changed = false;
+    try {
+      // A fatal HLS event can precede the end of the already buffered media.
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      if (!valid()) return;
+      const from = await viewingOrigin({ sourceKey, vodId, title: videoTitle, episodeIndex: currentIndex,
+        totalEpisodes: episodes.length, mediaUrl: currentUrl, episodeUrls: episodes });
+      const candidates = failoverCandidates(await listViewings(), from, store.selectedKeys);
+      if (!valid()) return;
+      triedRecovery.current = true;
+      for (const candidate of candidates.slice(0, 2)) {
+        const provider = enabledSource(candidate.sourceKey);
+        if (!provider || !valid()) continue;
+        try {
+          const fresh = await api.detail(candidate.vodId, provider, controller.signal);
+          const urls = fresh.episodes;
+          for (let i = 0; i < urls.length && valid(); i++) {
+            if (urls[i] === currentUrl || !/^https?:\/\//i.test(urls[i])) continue;
+            const digest = await viewingOrigin({ ...candidate, episodeIndex: i, totalEpisodes: urls.length,
+              episodeUrls: urls, mediaUrl: urls[i] });
+            if (digest !== candidate.origin || !valid()) continue;
+            const href = buildWatchUrl({ sourceKey: provider.key, vodId: candidate.vodId,
+              title: candidate.title, index: i, episodeUrl: urls[i] });
+            changed = await prepare(href, true, false, undefined, async () => {
+              const latest = await listViewings();
+              const state = useAppStore.getState();
+              if (!valid() || enabledSource(provider.key) !== provider ||
+                !failoverCandidates(latest, from, state.selectedKeys)
+                  .some(row => row.origin === digest && row.timeline === candidate.timeline)) return false;
+              client.setQueryData(['detail', provider.key, candidate.vodId, provider.url], fresh);
+              return true;
+            });
+            if (changed) {
+              setFeedback('原源失效，已临时切换至同版来源');
+              return;
+            }
+          }
+        } catch { /* Keep the old player when a candidate cannot decode. */ }
+      }
+    } catch { /* A missing or unreadable binding is never permission to switch. */ }
+    finally {
+      clearTimeout(timeout);
+      if (recovery.current === controller) {
+        recovery.current = null;
+        if (!changed && original === video.current && canRecover(original, position, navigator.onLine)) open('source');
+      }
+    }
+  }
   const overlays = <>
     {panel === 'source' && (
       <SwitchSourceModal currentTitle={videoTitle} currentSourceKey={sourceKey} currentVodId={vodId}
@@ -314,6 +392,7 @@ function WatchContent() {
     </div>}
     {(returnTo || feedback) && !panel && <div className="absolute right-3 top-3 z-40 bg-black/75 text-white text-sm p-2 rounded-lg">
       {feedback}
+      {feedback && <button className="ml-3 underline" onClick={() => open('source')}>手动换源</button>}
       {returnTo && <button onClick={() => void prepare(returnTo.href, returnTo.sameCut, false, returnTo.position).catch(e => setFeedback(e.message))}>切回原源</button>}
       <button className="ml-4" onClick={() => { setFeedback(''); setReturnTo(undefined); }}>关闭</button>
     </div>}
@@ -365,7 +444,7 @@ function WatchContent() {
                   onCloseSettings={close}
                   onDownload={() => { close(); download(); }}
                   hasEpisodes={episodes.length > 1}
-                  onRequestSwitchSource={() => open('source')}
+                  onRequestSwitchSource={reason => void recover(reason)}
                   autoMode={!store.autoplayNext ? 'manual' : immediate ? 'immediate' : 'progressive'}
                   onMode={value => {
                     try {
