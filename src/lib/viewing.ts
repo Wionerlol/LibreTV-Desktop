@@ -5,12 +5,15 @@ export type Binding = { work: string; season: number; episode: number; cut: stri
 type Target = Binding | null | 'auto';
 type Intent = 'resume' | 'rewatch' | 'trial';
 type Input = Pick<HistoryEntry, 'sourceKey' | 'vodId' | 'title' | 'pic' | 'episodeIndex' | 'totalEpisodes'> & {
+  episodeLabel?: string;
   mediaUrl: string;
   episodeUrls?: string[];
 };
 type Interval = [number, number];
 type Facts = HistoryEntry & {
   origin: string;
+  episodeLabel?: string;
+  rewatchRound?: boolean;
   round: string;
   sequence: number;
   intervals: Interval[];
@@ -19,8 +22,8 @@ type Facts = HistoryEntry & {
   watched: boolean;
   sustained: boolean;
 };
-export type Viewing = Facts & { main: boolean; timeline: string; binding?: Target };
-type Revision = { id: string; target: Target; single: boolean };
+export type Viewing = Facts & { main: boolean; timeline: string; sharedWork?: string; binding?: Target };
+type Revision = { id: string; target: Target; single: boolean; shared?: { key: string; work: string } };
 type Rule = { origin: string; revisions: Revision[] };
 
 export const viewingDb = new Dexie('libretv-viewing') as Dexie & {
@@ -68,14 +71,15 @@ function timeline(origin: string, binding?: Target) {
 }
 
 export function projectViewings(rows: Facts[], rules: Rule[]): Viewing[] {
-  const bindings = new Map(rules.map(r => [r.origin, r.revisions.at(-1)?.target]));
+  const bindings = new Map(rules.map(r => [r.origin, r.revisions.at(-1)]));
   const active = new Set<string>();
   return [...rows].sort((a, b) => b.sequence - a.sequence).map(row => {
-    const binding = bindings.get(row.origin);
-    const key = timeline(row.origin, binding);
+    const revision = bindings.get(row.origin);
+    const binding = revision?.target;
+    const key = revision?.shared?.key ?? timeline(row.origin, binding);
     const main = row.eligible && !active.has(key);
     if (main) active.add(key);
-    return { ...row, timeline: key, main, binding };
+    return { ...row, timeline: key, main, binding, sharedWork: revision?.shared?.work };
   });
 }
 
@@ -122,6 +126,40 @@ export function applyCorrection(plan: Awaited<ReturnType<typeof previewCorrectio
   });
 }
 
+// A confirmed pair shares only this media timeline. Never invent a season,
+// episode or cut from a title, and never override a detached origin.
+export async function linkEquivalent(from: string, to: string) {
+  if (!validOrigin(from) || !validOrigin(to) || from === to) throw new Error('请核对来源');
+  await pendingWrites;
+  return viewingDb.transaction('rw', viewingDb.rules, viewingDb.facts, async () => {
+    const [a,b] = await viewingDb.rules.bulkGet([from,to]);
+    const left = a?.revisions.at(-1);
+    const right = b?.revisions.at(-1);
+    if (left?.target === null || right?.target === null) throw new Error('已手动解绑，请先在历史中恢复关联');
+    const explicit = (r?: Revision) => r?.target && r.target !== 'auto' ? r.target : undefined;
+    const target = explicit(left) ?? explicit(right);
+    if (target && (left?.shared || right?.shared) ||
+        explicit(left) && explicit(right) && timeline(from,left?.target) !== timeline(to,right?.target) ||
+        left?.shared && right?.shared && left.shared.key !== right.shared.key) {
+      throw new Error('两个版本已有不同关联，请在历史中核对');
+    }
+    const rows = await listViewings();
+    const current = rows.find(r => r.origin === from);
+    if (!current) throw new Error('请先播放当前分集后再确认同版');
+    const shared = target ? undefined : left?.shared ?? right?.shared ?? {
+      key: recordId(), work: JSON.stringify([current.sourceKey,current.vodId]),
+    };
+    const id = recordId();
+    for (const [origin,rule] of [[from,a],[to,b]] as const) {
+      const old = rule?.revisions.at(-1);
+      if (old?.shared || explicit(old)) continue;
+      const next = rule ?? {origin, revisions:[]};
+      next.revisions.push({ id, single:true, target:target ?? 'auto', shared });
+      await viewingDb.rules.put(next);
+    }
+  });
+}
+
 export function undoCorrection(id: string) {
   return viewingDb.transaction('rw', viewingDb.rules, async () => {
     let restored = 0;
@@ -157,7 +195,7 @@ export function viewingStatus(intervals: Interval[], duration: number, position:
 let current: symbol | undefined;
 // Serialize snapshots across player replacements, including delayed origin hashes.
 let pendingWrites = Promise.resolve();
-export function startViewing(input: Input, intent: Intent = 'resume') {
+export function startViewing(input: Input, intent: Intent = 'resume', resumeEvent?: string) {
   // Sessions may be created before a decoder exists. Start the async work
   // only when a caller is ready to handle failures.
   let originPromise: Promise<string> | undefined;
@@ -166,8 +204,9 @@ export function startViewing(input: Input, intent: Intent = 'resume') {
     await pendingWrites;
     const origin = await readOrigin();
     const rule = await viewingDb.rules.get(origin);
-    const key = timeline(origin, rule?.revisions.at(-1)?.target);
-    return (await listViewings()).find(r => r.main && r.timeline === key);
+    const key = rule?.revisions.at(-1)?.shared?.key ?? timeline(origin, rule?.revisions.at(-1)?.target);
+    return (await listViewings()).find(r => r.timeline === key &&
+      (resumeEvent ? r.id === resumeEvent && r.origin === origin && r.eligible : r.main));
   }
   return {
     async restore() {
@@ -199,8 +238,12 @@ export function startViewing(input: Input, intent: Intent = 'resume') {
           await viewingDb.transaction('rw', viewingDb.facts, viewingDb.rules, async () => {
             const rows = await listViewings();
             const rule = await viewingDb.rules.get(origin);
-            const key = timeline(origin, rule?.revisions.at(-1)?.target);
-            const prior = rows.find(r => r.main && r.timeline === key);
+            const key = rule?.revisions.at(-1)?.shared?.key ?? timeline(origin, rule?.revisions.at(-1)?.target);
+            const selected = intent === 'resume' && resumeEvent && !seeking
+              ? rows.find(r => r.id === resumeEvent && r.origin === origin && r.timeline === key && r.eligible)
+              : undefined;
+            const prior = selected ?? rows.find(r => r.main && r.timeline === key);
+            if (resumeEvent && !seeking && !selected) throw new Error('所选记录已变化，请重新选择');
             const same = rows.find(r => r.id === eventId);
             const round = same?.round ?? (intent === 'rewatch' && !seeking ? eventId : prior?.round ?? eventId);
             const history = rows.filter(r => r.id !== eventId && r.round === round && r.timeline === key && r.eligible);
@@ -214,6 +257,9 @@ export function startViewing(input: Input, intent: Intent = 'resume') {
             const { sourceKey, vodId, title, pic, episodeIndex, totalEpisodes } = input;
             await viewingDb.facts.put({
               id: eventId, origin, sourceKey, vodId, title, pic, episodeIndex, totalEpisodes,
+              episodeLabel: safeText(input.episodeLabel) ? input.episodeLabel : undefined,
+              rewatchRound: !trial && (same?.rewatchRound || (intent === 'rewatch' && !seeking) ||
+                history.some(r => r.rewatchRound || r.intent === 'rewatch')),
               sequence: (rows[0]?.sequence ?? 0) + 1, timestamp, duration, playbackPosition: position, round, intent, intervals: snapshot,
               eligible, sustained: !trial && sustained, watched: !trial && (watched || !!same?.watched),
             });
@@ -266,13 +312,23 @@ const safeText = (s: unknown): s is string =>
 const validOrigin = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
 const uuid = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9-]{36}$/.test(s);
 const only = (o: object, keys: string[]) => Object.keys(o).every(k => keys.includes(k));
+function validShared(value: NonNullable<Revision['shared']>) {
+  if (!value || !only(value,['key','work']) || !uuid(value.key) || typeof value.work !== 'string') return false;
+  try {
+    const pair: unknown = JSON.parse(value.work);
+    return Array.isArray(pair) && pair.length === 2 && pair.every(safeText) && JSON.stringify(pair) === value.work;
+  } catch { return false; }
+}
 const validRule = (rule: Rule) => validOrigin(rule?.origin) && only(rule, ['origin', 'revisions']) && Array.isArray(rule.revisions) &&
-  rule.revisions.every(r => uuid(r?.id) && only(r, ['id', 'target', 'single']) && typeof r.single === 'boolean' &&
+  rule.revisions.every(r => uuid(r?.id) && only(r, ['id', 'target', 'single','shared']) &&
+    (r.shared === undefined || r.target === 'auto' && validShared(r.shared)) && typeof r.single === 'boolean' &&
     (r.target === 'auto' || r.target === null || validBinding(r.target) &&
       only(r.target, ['work', 'season', 'episode', 'cut']) && safeText(r.target.work) && safeText(r.target.cut)));
 const validFact = (row: Facts) => validOrigin(row?.origin) && uuid(row.id) && uuid(row.round) &&
   only(row, ['id','origin','sourceKey','vodId','title','pic','sourceUrl','episodeIndex','totalEpisodes',
-    'sequence','timestamp','duration','playbackPosition','round','intent','intervals','eligible','sustained','watched']) &&
+    'episodeLabel','rewatchRound','sequence','timestamp','duration','playbackPosition','round','intent','intervals','eligible','sustained','watched']) &&
+  (row.episodeLabel === undefined || safeText(row.episodeLabel)) &&
+  (row.rewatchRound === undefined || typeof row.rewatchRound === 'boolean') &&
   [row.title, row.sourceKey, row.vodId].every(safeText) &&
   [row.sequence, row.episodeIndex, row.totalEpisodes, row.timestamp].every(n => Number.isSafeInteger(n) && n >= 0 && n < Number.MAX_SAFE_INTEGER / 2) &&
   ['resume', 'rewatch', 'trial'].includes(row.intent) &&
@@ -326,7 +382,8 @@ export async function restoreViewing(data: unknown, preview: boolean) {
         else counts.conflicts++;
         continue;
       }
-      const key = timeline(row.origin, rules.get(row.origin)?.revisions.at(-1)?.target);
+      const revision = rules.get(row.origin)?.revisions.at(-1);
+      const key = revision?.shared?.key ?? timeline(row.origin, revision?.target);
       const record = { ...row, pic: undefined, sourceUrl: undefined, eligible: row.eligible && !occupied.has(key) };
       facts.set(record.id, record);
       if (!preview) await viewingDb.facts.add(record);

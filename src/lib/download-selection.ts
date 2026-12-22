@@ -1,5 +1,6 @@
 export interface DownloadEpisode {
   title: string;
+  episodeLabel?: string;
   url: string;
   watched?: boolean;
   released?: boolean;

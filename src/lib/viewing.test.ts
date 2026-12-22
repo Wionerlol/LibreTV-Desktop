@@ -1,6 +1,6 @@
 import { beforeEach, it, expect, vi } from 'vitest';
 import {
-  applyCorrection, exportViewing, listViewings, previewCorrection, restoreViewing,
+  applyCorrection, exportViewing, linkEquivalent, listViewings, previewCorrection, restoreViewing,
   startViewing, undoCorrection, viewingDb, viewingOrigin, viewingStatus,
 } from './viewing';
 
@@ -112,4 +112,64 @@ it('preserves origin, playback, correction and backup on HTTP without secure-con
     vi.unstubAllGlobals();
   }
   expect(await startViewing(input).restore()).toBe(1234);
+});
+
+it('links only the confirmed pair, restores the round offline, and preserves unlinks after backup',async()=>{
+  const other = {...input,sourceKey:'other'};
+  const a = await viewingOrigin(input), b = await viewingOrigin(other);
+  await play(1390,'rewatch').detach();
+  await linkEquivalent(a,b);
+  expect(await startViewing(other).restore()).toBe(1390);
+  const offline = {...other,episodeUrls:[other.mediaUrl]};
+  const watch = play(1390.2,'resume',offline);
+  for(let i=0;i<3550;i++){
+    watch.video.currentTime+=0.2;
+    watch.video.dispatchEvent(new Event('timeupdate'));
+  }
+  await watch.detach();
+  expect(await startViewing(input).restore()).toBeCloseTo(2100.2);
+  expect((await listViewings())[0].round).toBe((await listViewings())[1].round);
+  const shared = await exportViewing();
+  expect(shared.omitted).toBe(0);
+  await viewingDb.rules.clear();
+  await viewingDb.facts.clear();
+  await restoreViewing(JSON.parse(JSON.stringify(shared)),false);
+  await play(900,'trial').detach();
+  expect(await startViewing(input).restore()).toBeCloseTo(2100.2);
+  await applyCorrection(await previewCorrection([b],null));
+  await expect(linkEquivalent(a,b)).rejects.toThrow('解绑');
+  await restoreViewing(shared,false);
+  expect(await startViewing(input).restore()).toBe(1390);
+  expect(await startViewing(other).restore()).toBeCloseTo(2100.2);
+});
+
+it('restoring a historical position is read-only until that selected round actually plays',async()=>{
+  await play(2300,'rewatch').detach();
+  const old=(await listViewings())[0];
+  await play(120,'rewatch').detach();
+  const selected=startViewing(input,'resume',old.id);
+  expect(await selected.restore()).toBe(2300);
+  expect(await startViewing(input).restore()).toBe(120);
+  const video=Object.assign(new EventTarget(),{currentTime:2300,duration:2700,paused:false,seeking:false,playbackRate:1});
+  const detach=selected.attach(video as unknown as HTMLVideoElement,e=>{throw e;});
+  video.currentTime+=0.1;
+  video.dispatchEvent(new Event('timeupdate'));
+  await detach();
+  expect((await listViewings())[0]).toMatchObject({round:old.round,rewatchRound:true,main:true});
+  expect(await startViewing(input).restore()).toBeCloseTo(2300.1);
+});
+
+it('refuses to align conflicting seasons or cuts and ignores delayed callbacks after detach',async()=>{
+  const other={...input,sourceKey:'b'};
+  await play(1350,'rewatch').detach();
+  await play(50,'rewatch',other).detach();
+  const a=await viewingOrigin(input), b=await viewingOrigin(other);
+  const common={work:'同名',season:1,episode:8,cut:'剧场'};
+  await applyCorrection(await previewCorrection([a],common));
+  for (const bad of [{season:2},{episode:9},{cut:'加长'}]){
+    await applyCorrection(await previewCorrection([b],{...common,...bad}));
+    await expect(linkEquivalent(a,b)).rejects.toThrow('不同关联');
+    expect(await startViewing(other).restore()).toBe(50);
+    expect(await startViewing(input).restore()).toBe(1350);
+  }
 });

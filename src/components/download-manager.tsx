@@ -228,7 +228,7 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
       createdAt: Date.now(), updatedAt: Date.now(),
       origin: unique && detail.sourceKey && detail.vodId ? {
         sourceKey: detail.sourceKey, vodId: detail.vodId, title: detail.workTitle ?? detail.title,
-        episodeIndex: index, totalEpisodes: detail.episodes!.length,
+        episodeIndex: index, episodeLabel: episode.episodeLabel, totalEpisodes: detail.episodes!.length,
       } : undefined,
     };
     let target: SaveTarget | undefined;

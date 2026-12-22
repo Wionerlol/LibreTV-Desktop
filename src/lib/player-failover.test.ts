@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { canRecover, failoverCandidates } from './player-failover';
+import { bufferingWatch, canRecover, failoverCandidates } from './player-failover';
 import type { Viewing } from './viewing';
 
 const binding = { work: 'A', season: 1, episode: 8, cut: 'theatrical' };
@@ -26,4 +26,28 @@ it('rejects offline, paused, seeking, ended, startup and still-progressing media
     expect(canRecover({...video,...change}, 1390, true)).toBe(false);
   }
   expect(canRecover({...video,currentTime:0}, 0, true)).toBe(false);
+});
+
+it('allows a confirmed shared timeline only within its original work until detached', () => {
+  const left = { ...a, binding: 'auto' as const, sharedWork: 'x' };
+  const right = { ...b, binding: 'auto' as const, sharedWork: 'x' };
+  expect(failoverCandidates([left,right], '1', ['b'])).toEqual([right]);
+  for (const change of [{sharedWork:'y'},{sharedWork:undefined},{binding:null},{timeline:'another'}]) {
+    expect(failoverCandidates([left,{...right,...change}], '1', ['b'])).toEqual([]);
+  }
+});
+
+it('reports repeated distinct waits once, never counting startup, offline, seeking or a single burst', () => {
+  const watch = bufferingWatch();
+  const v = { currentTime: 123, paused: false, ended: false, seeking: false };
+  expect(watch({...v,currentTime:0}, true,0)).toBe(false);
+  expect(watch({...v,seeking:true}, true,3000)).toBe(false);
+  expect(watch(v,false,6000)).toBe(false);
+  expect(watch(v,true,9000)).toBe(false);
+  expect(watch(v,true,9100)).toBe(false);
+  expect(watch(v,true,12000)).toBe(false);
+  expect(watch(v,true,75000)).toBe(false);
+  expect(watch(v,true,78000)).toBe(false);
+  expect(watch(v,true,81000)).toBe(true);
+  expect(watch(v,true,85000)).toBe(false);
 });

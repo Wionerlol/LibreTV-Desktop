@@ -7,6 +7,7 @@ import type { SearchResultItem, VideoDetail } from '@/lib/types';
 import { buildWatchUrl, cn, formatTime } from '@/lib/utils';
 import { formatRemarks } from '@/lib/remarks';
 import { SmartImage } from './smart-image';
+import { episodeLabel, episodeNumber } from '@/lib/episode-label';
 import { useAppStore, resolveSource } from '@/lib/store';
 import { useToast } from './toast';
 import { addSearchHistory } from '@/lib/db';
@@ -244,14 +245,32 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
         origins.push(await viewingOrigin({ sourceKey, vodId, title, episodeIndex: index,
           totalEpisodes: episodes.length, mediaUrl: episodes[index], episodeUrls: episodes }));
       }
-      if (active) setData({ origins, rows: rows.filter(row => origins.includes(row.origin)) });
+      if (active) {
+        const local = new Set(origins);
+        const counterparts = new Map<string, string>();
+        for (const row of rows) if (local.has(row.origin)) counterparts.set(row.timeline, row.origin);
+        // Only explicitly aligned timelines share positions. Keep the selected
+        // provider's own origin when opening that position on another source.
+        const relevant = rows.flatMap(row => {
+          if (local.has(row.origin)) return [row];
+          const origin = counterparts.get(row.timeline);
+          return origin && row.main ? [{...row, origin}] : [];
+        });
+        setData({ origins, rows: relevant });
+      }
     }
     void read().catch(() => { if (active) setFailed(true); });
     return () => { active = false; };
   }, [episodes, sourceKey, title, vodId]);
 
   const last = data?.rows.find(row => row.main);
-  const current = last && data ? data.origins.indexOf(last.origin) : 0;
+  const byOrigin = new Map(data?.rows.map(row => [row.origin, row.binding]));
+  const bindingAt = (i: number) => data && byOrigin.get(data.origins[i]);
+  const labelAt = (i: number) => episodeLabel(i, episodeInfo?.[i]?.label, bindingAt(i));
+  const numbers = episodes.map((_, i) => bindingAt(i) === null ? undefined : episodeNumber(episodeInfo?.[i]?.label, bindingAt(i)));
+  const firstSeason = Math.min(...numbers.flatMap(n => n?.season ? [n.season] : []));
+  const first = numbers.findIndex(n => n?.episode === 1 && (n.season === firstSeason || n.season === undefined));
+  const current = last && data ? data.origins.indexOf(last.origin) : Math.max(0, first);
   const id = last ? workKey(last) : JSON.stringify([sourceKey, vodId]);
   const marks = library.entries[id]?.episodeMarks;
   function watched(index: number) {
@@ -270,7 +289,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
     close();
     enqueueDownload({
       sourceKey, vodId, title, workTitle: title, pic, current, url: episodes[current],
-      episodes: episodes.map((url, i) => ({ url, watched: watched(i), title: series ? title + ' 第' + (i + 1) + '集' : title })),
+      episodes: episodes.map((url, i) => ({ url, watched: watched(i), episodeLabel: episodeInfo?.[i]?.label, title: series ? title + ' ' + labelAt(i) : title })),
     });
   }
 
@@ -278,7 +297,15 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
   const block = page ?? Math.floor(current / size);
   const indices = episodes.map((_, i) => i);
   const visible = indices.slice(block * size, block * size + size);
-  const range = scope === 'all' ? indices : scope === 'through' ? indices.slice(0, target + 1) : [target];
+  const selected = numbers[target];
+  const numbered = selected?.episode && selected.season !== 0;
+  const range = scope === 'one' || !numbered ? [target] : indices.filter(i => {
+    const n = numbers[i];
+    if (!n?.episode || n.season === 0 || (n.season === undefined) !== (selected.season === undefined)) return false;
+    if (scope === 'all') return true;
+    if (scope === 'cross' && n.season && selected.season && n.season < selected.season) return true;
+    return n.season === selected.season && (scope === 'season' || n.episode <= selected.episode);
+  });
   function manage(i: number) {
     setTarget(i);
     setScope('one');
@@ -299,7 +326,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
     <WorkActions id={id} title={title} pic={pic} series={series} resume={!!last} />
     {failed && <p role="alert" className="text-warning">读取观看记录失败，仍可单独播放</p>}
     {last && <p className="my-3 text-sm text-muted">
-      {series && '第 ' + (current + 1) + ' 项 · '}{formatTime(last.playbackPosition)} · 剩余 {formatTime(Math.max(0, last.duration - last.playbackPosition))}
+      {series && labelAt(current) + ' · '}{formatTime(last.playbackPosition)} · 剩余 {formatTime(Math.max(0, last.duration - last.playbackPosition))}
     </p>}
     <div className="flex flex-wrap items-center gap-2 my-3">
       <button className="btn-primary" disabled={!data && !failed} onClick={() => play(current)}>{last ? '继续播放' : '立即播放'}</button>
@@ -313,7 +340,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
         {episodes.length > size && <select value={block} className="bg-chip text-sm rounded p-1" aria-label="集数范围"
           onChange={e => setPage(Number(e.target.value))}>
           {indices.filter(i => i % size === 0).map(i =>
-            <option key={i} value={i / size}>{i + 1} – {Math.min(i + size, episodes.length)}</option>)}
+            <option key={i} value={i / size}>{labelAt(i)} – {labelAt(Math.min(i + size, episodes.length) - 1)}</option>)}
         </select>}
         <button className="btn-ghost btn-sm" onClick={reverse}>
           <Icon name="arrowDown" className={cn('w-3.5 h-3.5', reversed && 'rotate-180')} />
@@ -335,7 +362,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
           const seen = watched(i);
           const reveal = expanded === i || seen || spoilers === 'off';
           const label = info?.label || '';
-          const number = label.match(/^(?:第\d+集|S\d+E\d+|\d+)$/i)?.[0] || String(i + 1);
+          const number = labelAt(i);
           return <div key={i} className={cn(list && 'flex items-center gap-3 p-2 rounded-lg bg-chip')}
             onContextMenu={e => { if (data) { e.preventDefault(); manage(i); } }}>
             {list && info?.image && <SmartImage url={info.image} mode={store.imageProxyMode}
@@ -358,13 +385,18 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
       </div>
       <dialog ref={dialog} className="rounded-xl bg-surface text-content p-5 backdrop:bg-black/60">
         <h3 className="font-semibold mb-3">管理已看 · {title}</h3>
-        <label>源内列表第 <select className="bg-chip" value={target} onChange={e => setTarget(Number(e.target.value))}>
-          {indices.map(i => <option key={i} value={i}>{i + 1}</option>)}
-        </select> 项</label>
+        <label>分集 <select className="bg-chip" value={target} onChange={e => { setTarget(Number(e.target.value)); setScope('one'); }}>
+          {indices.map(i => <option key={i} value={i}>{labelAt(i)}</option>)}
+        </select></label>
         <select aria-label="标记范围" className="ml-2 bg-chip" value={scope} onChange={e => setScope(e.target.value)}>
-          <option value="one">仅本集</option><option value="through">源内首项至本集</option><option value="all">当前列表全部</option>
+          <option value="one">仅本集</option>
+          {!!numbered && <>
+            <option value="through">本季截至本集</option><option value="season">本季正片</option>
+            {selected?.season && <option value="cross">跨季截至本集</option>}
+            <option value="all">当前来源全部已发布正片</option>
+          </>}
         </select>
-        <p className="my-3 text-sm">将修改源内第 {range[0] + 1} 至 {range.at(-1)! + 1} 项，共 {range.length} 项。保留真实进度。</p>
+        <p className="my-3 text-sm">当前来源共 {range.length} 项，保留真实进度。<span className="block max-h-36 overflow-auto">{range.map(labelAt).join("、")}</span></p>
         <div className="flex gap-2 flex-wrap">
           <button className="btn-ghost btn-sm" onClick={() => dialog.current?.close()}>取消</button>
           <button className="btn-ghost btn-sm" onClick={() => mark(false)}>取消已看</button>

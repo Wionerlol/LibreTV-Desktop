@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { arrangeCards, libraryCards, listCards, matchCard, moveCards, type Card } from './library-wall-model';
+import { arrangeCards, libraryCards, pendingUpdates, listCards, matchCard, moveCards, type Card } from './library-wall-model';
 import type { Viewing } from '@/lib/viewing';
 
 const cards: Card[] = ['a', 'b', 'c'].map((id, i) => ({
@@ -30,4 +30,27 @@ it('keeps trial history off the wall and deduplicates multiple main episodes', (
   const data = { entries: {}, lists: [] };
   expect(libraryCards([row], data)).toEqual([]);
   expect(libraryCards([{ ...row, sustained: true }, { ...row, sustained: true, episodeIndex: 2 }], data)).toHaveLength(1);
+});
+
+it('counts one watched timeline once even with marks and multiple sources', () => {
+  const a = { origin:'a', timeline:'same', watched:true, sourceKey:'x', vodId:'1', main:true,
+    sustained:true, sharedWork:'show', episodeLabel:'第8集', playbackPosition:1390 } as Viewing;
+  const other = { ...a, main:false, sourceKey:'y', origin:'b' };
+  const [card] = libraryCards([a,other], {entries:{show:{title:'剧',added:1,episodeMarks:{a:true,b:true}}},lists:[]});
+  expect(card.watchedCount).toBe(1);
+});
+
+it('preserves new episode counts on open, decreases only on completion, keeps following', () => {
+  const show = {title:'剧',added:1,follow:true,latest:10,updateOrigins:['nine','ten']};
+  const nine = {main:true,origin:'nine',timeline:'nine',sharedWork:'show',watched:false,totalEpisodes:10} as Viewing;
+  const ten = {...nine,origin:'ten',timeline:'ten'};
+  const read = (rows:Viewing[]) => libraryCards(rows,{entries:{show},lists:[]})[0];
+  const done = {...nine,watched:true};
+  expect(pendingUpdates(read([]))).toBe(2);
+  expect(pendingUpdates(read([nine]))).toBe(2);
+  expect(pendingUpdates(read([ten,done]))).toBe(1);
+  const caughtUp = read([{...ten,watched:true},done]);
+  expect(pendingUpdates(caughtUp)).toBe(0);
+  expect(caughtUp.follow).toBe(true);
+  expect(pendingUpdates({...read([nine]),ignored:10})).toBe(0);
 });

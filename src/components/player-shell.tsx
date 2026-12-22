@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { bufferingWatch } from '@/lib/player-failover';
 import { mountPreview } from './player-preview';
 import { isDirectMedia } from '@/lib/preview';
 import type { startViewing } from '@/lib/viewing';
@@ -83,6 +84,7 @@ export function PlayerShell({
 }: PlayerShellProps) {
   const [surface, setSurface] = useState<HTMLDivElement | null>(null);
   const [media, setMedia] = useState<{ url: string }>();
+  const stalls = useRef(bufferingWatch());
   const detachViewing = useRef<(() => void) | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -359,6 +361,7 @@ export function PlayerShell({
     mediaHealthyRef.current = true;
     playbackStartedRef.current = false;
     videoErrorRetryUsedRef.current = false;
+    stalls.current = bufferingWatch();
     restoredRef.current = false;
     recoveryRef.current?.dispose();
     recoveryRef.current = new PlaybackRecovery();
@@ -471,6 +474,9 @@ export function PlayerShell({
     art.on('video:waiting', () => {
       // 卡顿：预取临时让出带宽给播放
       getVideoPrefetcher().setThrottled(true);
+      if (playbackStartedRef.current && stalls.current(art.video, navigator.onLine, performance.now())) {
+        propsRef.current.onRequestSwitchSource?.('buffering');
+      }
     });
     art.on('video:playing', () => {
       getVideoPrefetcher().setThrottled(false);
@@ -488,8 +494,8 @@ export function PlayerShell({
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.closest('button')) return;
       const current = artRef.current;
       if (!current) return;
-      if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); return; } // 由父层处理集数切换
-      if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); return; }
+      // Let the episode handler prevent browser navigation once it has a valid target.
+      if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
       switch (e.key) {
         case 'ArrowLeft':
           if (current.currentTime > 5) { current.currentTime -= 5; showHint('快退 5s'); e.preventDefault(); }
@@ -669,6 +675,19 @@ export function PlayerShell({
             <button onClick={() => void artRef.current.screenshot().catch(() => showHint('当前来源不支持截图'))}>截图</button>
             <button onClick={onDownload}>下载</button>
           </div>
+          <details className="border-t border-white/20 pt-2">
+            <summary className="cursor-pointer">高级设置</summary>
+            <label className="flex justify-between mt-3">画面翻转
+              <select className="bg-neutral-800 rounded px-2" defaultValue={artRef.current?.flip ?? 'normal'}
+                onChange={e => { artRef.current.flip = e.target.value; }}>
+                <option value="normal">正常</option><option value="horizontal">水平</option><option value="vertical">垂直</option>
+              </select>
+            </label>
+            <div className="mt-3 text-xs text-white/75">
+              播放信息 · {artRef.current?.video?.videoHeight ? artRef.current.video.videoWidth + ' × ' + artRef.current.video.videoHeight : '等待画面'}
+            </div>
+            <p className="mt-2 text-xs text-white/75">空格 播放或暂停 · Alt + 左右键 切集</p>
+          </details>
         </section>
       </div>}
       {showPoster && !error && (

@@ -30,3 +30,16 @@ export function followChange(entry: Entry, row: Viewing, series: {count:number; 
 export function hasUpdate(entry?: Entry) {
   return !!entry?.follow && (entry.latest ?? 0) > (entry.ignored ?? 0);
 }
+
+// Persist only the identity of the newly released episodes. Starting one of
+// them changes row.totalEpisodes, so it cannot serve as the batch boundary.
+export async function updateOrigins(row: Viewing, entry: Entry, episodes: string[]) {
+  const start = Math.max(row.totalEpisodes, entry.latest ?? 0, entry.ignored ?? 0);
+  if (episodes.length <= start) return;
+  const origins = hasUpdate(entry) ? [...entry.updateOrigins ?? []] : [];
+  for (let index = start; index < episodes.length; index++) {
+    origins.push(await viewingOrigin({ ...row, episodeIndex: index, totalEpisodes: episodes.length,
+      mediaUrl: episodes[index], episodeUrls: episodes }));
+  }
+  return origins;
+}

@@ -1,19 +1,36 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { episodeLabel, episodeLabelAt } from '@/lib/episode-label';
 import { viewingOrigin, type Viewing } from '@/lib/viewing';
 import { buildWatchUrl, formatTime } from '@/lib/utils';
 import { api } from '@/lib/client-api';
 import { resolveSource, useAppStore } from '@/lib/store';
 import { LibraryActions, WorkActions, useLibrary } from './library-actions';
-import { arrangeCards, libraryCards, listCards, matchCard, moveCards, tabs, type Filter, type Card } from './library-wall-model';
+import { arrangeCards, libraryCards, pendingUpdates, listCards, matchCard, moveCards, tabs, type Filter, type Card } from './library-wall-model';
+import { followStatus, retryFollow } from '@/lib/follow-status';
 import { SmartImage } from './smart-image';
 import { enqueueDownload, requestShowDownloadManager } from './download-manager';
 
 const control = 'text-sm rounded-lg bg-chip text-content px-3 py-2 hover:bg-hover focus-visible:ring-2 focus-visible:ring-accent';
 const baseFilter = { tab: '全部' };
 const pinnedKey = 'libretv-library-sidebar';
+
+function position(card: Card) {
+  const row = card.row;
+  if (!row) return '';
+  const episode = row.totalEpisodes > 1 ? episodeLabel(row.episodeIndex, row.episodeLabel, row.binding) + ' · ' : '';
+  return episode + formatTime(row.playbackPosition);
+}
+
+function subtitle(card: Card, tab: string) {
+  if (tab === '追更') return '已看 ' + card.watchedCount + ' 集' + (card.latest ? ' · 更新至第 ' + card.latest + ' 集' : '');
+  if (tab === '收藏') return [card.score !== undefined && card.platform && card.platform + ' ' + card.score,
+    card.year, card.playing ? '在看' : card.completed ? '已看' : '未看'].filter(Boolean).join(' · ');
+  if (card.playing) return position(card);
+  return [card.year, card.completed && '已看', card.want && '想看', card.star && '收藏'].filter(Boolean).join(' · ');
+}
 
 export function LibraryWall({ rows }: {rows: Viewing[]}) {
   const { library, save, failed } = useLibrary();
@@ -46,8 +63,9 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
   const ids = sorted.map(card => card.id);
   const chosen = sorted.filter(card => selected.includes(card.id));
   const current = cards.find(card => card.id === detail);
-  const updates = cards.filter(card => card.follow && card.latest &&
-    card.latest > Math.max(card.ignored ?? 0, card.watchedCount));
+  const updates = cards.filter(card => pendingUpdates(card) > 0);
+  const report = useSyncExternalStore(followStatus.subscribe, followStatus.get, followStatus.initial);
+  const unavailable = report.failed.filter(key => library.entries[key]?.follow);
   const sidebar = pinned || manage || !!drag.length;
 
   function clear() {
@@ -145,7 +163,8 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
     setBusy(card.id);
     setIssue('');
     try {
-      const { episodes } = await api.detail(row.vodId, source, controller.signal);
+      const info = await api.detail(row.vodId, source, controller.signal);
+      const { episodes } = info;
       const origins = await Promise.all(episodes.map((mediaUrl, episodeIndex) =>
         viewingOrigin({ ...row, mediaUrl, episodeIndex, totalEpisodes: episodes.length, episodeUrls: episodes })));
       if (controller.signal.aborted) return;
@@ -155,7 +174,8 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
         sourceKey: row.sourceKey, vodId: row.vodId, title: card.title, workTitle: card.title, current,
         url: episodes[current], episodes: episodes.map((url, index) => ({
           url, watched: card.episodeMarks?.[origins[index]] ?? rows.some(item => item.origin === origins[index] && item.watched),
-          title: episodes.length > 1 ? card.title + ' 第' + (index + 1) + '集' : card.title,
+          episodeLabel: info.episodeInfo?.[index]?.label,
+          title: episodes.length > 1 ? card.title + ' ' + episodeLabelAt(info,index) : card.title,
         })),
       });
     } catch {
@@ -230,11 +250,19 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
       <button className={control} onClick={() => change({ tab: '想看', score: 8 })}>高分待看</button>{' '}
       <button className={control} onClick={() => change({ tab: '追更' })}>正在追更</button>
     </> : <>
+      {!list && unavailable.length > 0 && <p role="status" className="text-sm text-muted">
+        {unavailable.length} 部追更作品暂时无法确认更新，已保留上次结果。
+        <button className="text-accent ml-2" disabled={report.checking}
+          onClick={() => window.dispatchEvent(new Event(retryFollow))}>{report.checking ? '检查中…' : '重试'}</button>
+      </p>}
       {!!updates.length && !list && <section className="space-y-2">
         <h3 className="font-semibold">追更动态</h3>
         <div className="flex gap-3 overflow-x-auto">{updates.map(card =>
           <div key={card.id} className="shrink-0 bg-chip p-3 rounded-xl text-sm">
             <button onClick={() => inspect(card)}>{card.title} · 更新至第 {card.latest} 集</button>
+            <p className="mt-1 text-accent">还有 {pendingUpdates(card)} 集新内容未看</p>
+            {card.row && <p className="text-xs mt-1">上次观看 · {position(card)}</p>}
+            {card.updated && <p className="text-xs mt-1 text-muted">发现更新 · {new Date(card.updated).toLocaleString()}</p>}
             <button className="block text-muted text-xs mt-2" onClick={() => save(data => ({ ...data,
               entries: { ...data.entries, [card.id]: { ...data.entries[card.id], ignored: card.latest } } }), true)}>忽略本次更新</button>
           </div>)}</div>
@@ -294,7 +322,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
       <div className="grid gap-x-4 gap-y-6 flex-1 min-w-0 grid-cols-[repeat(auto-fill,minmax(min(128px,42%),1fr))]">
         {!sorted.length && <p className="col-span-full py-10 text-muted">当前没有符合条件的作品。可在详情中标记想看、收藏或追更。</p>}
         {sorted.map(card => <article key={card.id} draggable
-          className="relative min-w-0 rounded-lg select-none"
+          className="relative min-w-0 rounded-lg select-none group/wall"
           onDragStart={e => {
             const moving = selected.includes(card.id) ? chosen.map(item => item.id) : [card.id];
             // Only the in-memory selection identifies the dragged works. Never
@@ -321,11 +349,20 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
             {poster(card)}
             {manage && <span className="absolute top-2 left-2 bg-black/80 text-white rounded-full w-6 h-6 text-center">{selected.includes(card.id) ? '✓' : '○'}</span>}
             <span className="block truncate font-medium mt-2 group-hover:text-accent">{card.title}</span>
-            <span className="block text-xs text-muted truncate mt-1">{filter.tab === '追更' ?
-              `已看 ${card.watchedCount} 集${card.latest ? ' · 更新至 ' + card.latest : ''}` :
-              card.row && card.playing ? `第 ${card.row.episodeIndex + 1} 集 · ${formatTime(card.row.playbackPosition)}` :
-                [card.year, card.completed && '已看', card.want && '想看', card.star && '收藏'].filter(Boolean).join(' · ')}</span>
+            <span className="block text-xs text-muted truncate mt-1">{subtitle(card, filter.tab)}</span>
           </button>
+          {!manage && !drag.length && <div className="absolute bottom-0 inset-x-0 pointer-events-none hidden group-hover/wall:block group-focus-within/wall:block bg-black/90 text-white p-2 text-xs rounded-lg space-y-1">
+            {card.row && <p>{position(card)}</p>}
+            {card.follow && <p>{subtitle(card, '追更')}</p>}
+            <p>{subtitle(card, '收藏')}</p>
+            <div className="flex flex-wrap gap-2">
+              <button className="pointer-events-auto underline p-1" onClick={() => inspect(card)}>详情</button>
+              <button className="pointer-events-auto underline p-1" onClick={() => save(data => {
+                const entry = data.entries[card.id] ?? { title: card.title, pic: card.pic, added: card.added };
+                return { ...data, entries: { ...data.entries, [card.id]: { ...entry, star: !entry.star } } };
+              }, true)}>{card.star ? '取消收藏' : '收藏'}</button>
+            </div>
+          </div>}
         </article>)}
       </div>
     </div>}

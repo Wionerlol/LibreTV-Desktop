@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { viewingOrigin } from '@/lib/viewing';
+import { episodeLabelAt } from '@/lib/episode-label';
 import { api } from '@/lib/client-api';
 import type { SourceConfig, SearchResultItem, VideoDetail } from '@/lib/types';
 import { buildWatchUrl, cn } from '@/lib/utils';
@@ -41,15 +43,15 @@ export function SwitchSourceModal({
   currentTitle,
   currentSourceKey,
   currentVodId,
-  currentIndex,
+  currentLabel,
   onClose, onSwitch,
 }: {
   currentTitle: string;
   currentSourceKey: string;
   currentVodId: string;
-  currentIndex: number;
+  currentLabel: string;
   onClose: () => void;
-  onSwitch: (href: string, sameCut: boolean) => Promise<boolean>;
+  onSwitch: (href: string, sameCut: boolean, origin: string) => Promise<boolean>;
 }) {
   const store = useAppStore();
   const client = useQueryClient();
@@ -267,16 +269,19 @@ export function SwitchSourceModal({
     selected?.episodes === 1 ? 0 : -1;
   const switchTo = async (c: Candidate, sameCut: boolean) => {
     const url = c.detail?.episodes?.[targetIndex];
-    if (!url || busy) return;
+    if (!url || !c.detail || busy) return;
     if (c.detail) client.setQueryData(['detail', c.source.key, c.result.vodId, c.source.url], c.detail);
     setBusy(true);
     setProblem('');
     try {
+      const origin = await viewingOrigin({ sourceKey: c.source.key, vodId: c.result.vodId, title: c.result.name,
+        mediaUrl: url, episodeIndex: targetIndex, totalEpisodes: c.detail.episodes.length, episodeUrls: c.detail.episodes });
+      if (!panelRef.current) return;
       const changed = await onSwitch(buildWatchUrl({
         sourceKey: c.source.key, vodId: c.result.vodId, index: targetIndex,
         episodeUrl: url, title: c.result.name || currentTitle,
         sourceUrl: c.source.url, detail: c.source.detail,
-      }), sameCut);
+      }), sameCut, origin);
       if (changed && sameCut) {
         try {
           const key = candidateKey(c);
@@ -466,16 +471,16 @@ export function SwitchSourceModal({
                           <div className="w-full text-xs text-muted">
                             {c.result.name} · {c.result.year || '年份未知'} · {c.result.typeName || '类型未知'}
                             {(c.episodes ?? 0) > 1 && <label className="block mt-2">
-                              当前为第 {currentIndex + 1} 项，请核对新源顺序
+                              当前为 {currentLabel}，请核对新源顺序
                               <select className="bg-chip p-1 ml-2 rounded" disabled={busy} value={targetIndex}
                                 onChange={e => setTarget({ key, index: Number(e.target.value) })}>
                                 <option value={-1}>选择对应集</option>
-                                {c.detail?.episodes?.map((_, i) => <option key={i} value={i}>第 {i + 1} 项</option>)}
+                                {c.detail?.episodes?.map((_, i) => <option key={i} value={i}>{episodeLabelAt(c.detail!, i)}</option>)}
                               </select>
                             </label>}
                           </div>
                           <button type="button" className="btn-primary btn-sm" disabled={busy || targetIndex < 0} onClick={() => void switchTo(c, true)}>
-                            {busy ? '正在准备…' : '确认同集同剪辑，接续播放'}
+                            {busy ? '正在准备…' : '确认同集、同剪辑和时间轴，关联并接续播放'}
                           </button>
                           <button type="button" className="btn-ghost btn-sm" disabled={busy || targetIndex < 0} onClick={() => void switchTo(c, false)}>
                             独立播放

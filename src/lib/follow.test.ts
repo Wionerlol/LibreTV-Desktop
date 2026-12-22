@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { followChange, hasUpdate, numberedSeries } from './follow';
+import { followChange, hasUpdate, numberedSeries, updateOrigins } from './follow';
 import { viewingOrigin, type Viewing } from './viewing';
 
 const row = { title:'剧集', sourceKey:'a', vodId:'123', episodeIndex:1,
@@ -34,4 +34,15 @@ it('requires a continuous same-source sequence anchored by original media',async
     {videoInfo:{...detail.videoInfo,sourceKey:'b'}}]){
     expect(await numberedSeries(original,{...detail,...invalid})).toBeUndefined();
   }
+});
+
+it('records only new media hashes and drops ignored batches from later notifications', async () => {
+  const episodes = ['a','b','c','d'];
+  const next = await updateOrigins(row, entry, episodes);
+  expect(next).toHaveLength(2);
+  expect(next?.every(id => /^[a-f0-9]{64}$/.test(id))).toBe(true);
+  const current = {...entry,follow:true,latest:4,updateOrigins:next};
+  const later = [...episodes,'e'];
+  expect(await updateOrigins(row,current,later)).toHaveLength(3);
+  expect(await updateOrigins(row,{...current,ignored:4},later)).toHaveLength(1);
 });

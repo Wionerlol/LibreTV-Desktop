@@ -10,6 +10,7 @@ export interface DownloadOrigin {
   vodId: string;
   title: string;
   episodeIndex: number;
+  episodeLabel?: string;
   totalEpisodes: number;
 }
 

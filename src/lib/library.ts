@@ -4,7 +4,7 @@ export type Entry = {
   title: string; score?: number; platform?: string; year?: number; region?: string; genre?: string; pic?: string; added: number; want?: boolean; star?: boolean;
   follow?: boolean; hidden?: boolean; watched?: boolean; removed?: boolean;
   episodeMarks?: Record<string,boolean>;
-  hiddenAt?: number; ignored?: number; latest?: number; updated?: number;
+  updateOrigins?: string[]; hiddenAt?: number; ignored?: number; latest?: number; updated?: number;
 };
 export type Library = {
   entries: Record<string, Entry>;
@@ -23,6 +23,7 @@ export function isLibrary(value: unknown): value is Library {
     && !Array.isArray(data.entries) && Object.entries(data.entries).every(([key,e]) =>
       !(key in Object.prototype) && !!e && typeof e.title === 'string' && Number.isFinite(e.added)
       && (e.pic === undefined || typeof e.pic === 'string' && /^https?:\/\//i.test(e.pic))
+      && (e.updateOrigins === undefined || Array.isArray(e.updateOrigins) && e.updateOrigins.every(v => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)))
       && (e.episodeMarks === undefined || !!e.episodeMarks && typeof e.episodeMarks==='object' &&
         Object.entries(e.episodeMarks).every(([k,v])=>/^[a-f0-9]{64}$/.test(k) && typeof v==='boolean'))
       && [e.platform,e.region,e.genre].every(x => x === undefined || typeof x === "string")
@@ -36,23 +37,53 @@ export function isLibrary(value: unknown): value is Library {
 }
 
 export function workKey(row: Viewing) {
-  return row.binding && row.binding !== 'auto' ? 'work:' + row.binding.work :
-    JSON.stringify([row.sourceKey,row.vodId]);
+  return row.sharedWork ?? (row.binding && row.binding !== 'auto' ? 'work:' + row.binding.work :
+    JSON.stringify([row.sourceKey,row.vodId]));
+}
+
+// A replay can span multiple sessions and explicitly aligned sources.
+// Historical watched marks survive a replay, but completion of this round wins.
+export function playbackState(rows: Viewing[]) {
+  const key = (row: Viewing) => JSON.stringify([row.timeline, row.round]);
+  const replay = new Set(rows.filter(row => row.round && row.eligible && row.intent === 'rewatch').map(key));
+  return (row: Viewing, entry?: Entry) => {
+    const rewatch = !!row.rewatchRound || replay.has(key(row));
+    const playing = rewatch ? !row.watched :
+      !entry?.watched && !(entry?.episodeMarks?.[row.origin] ?? row.watched);
+    return { rewatch, playing };
+  };
 }
 
 export function resumeRows(rows: Viewing[], library: Library) {
   const seen = new Set<string>();
+  const state = playbackState(rows);
   const current = rows.filter(row => {
     const key = workKey(row);
     if (!row.main || seen.has(key)) return false;
     seen.add(key);
     const entry = library.entries[key];
     const hidden = entry?.hidden && !(row.sustained && row.timestamp > (entry.hiddenAt ?? Infinity));
-    return (!hidden || key === library.pin) && !(entry?.watched && row.intent !== 'rewatch')
-      && (!(entry?.episodeMarks?.[row.origin] ?? row.watched) || !!entry?.follow && !!entry.latest && entry.latest > Math.max(entry.ignored ?? 0, row.episodeIndex + 1));
+    const { playing } = state(row, entry);
+    return (!hidden || key === library.pin) && (playing || !entry?.watched && !!entry?.follow &&
+      !!entry.latest && entry.latest > Math.max(entry.ignored ?? 0, row.totalEpisodes));
   });
+  // The latest unfinished title keeps the first slot. New episodes affect
+  // ordering only, never the saved position or playback availability.
+  const first = current.find(r => state(r, library.entries[workKey(r)]).playing);
+  const activity = (r: Viewing) => {
+    const e = library.entries[workKey(r)];
+    return Math.max(r.timestamp, e?.follow && (e.latest ?? 0) > (e.ignored ?? 0) ? e.updated ?? 0 : 0);
+  };
+  current.sort((a,b) => a === b ? 0 : a === first ? -1 : b === first ? 1 : activity(b) - activity(a));
   const pinned = current.find(r => workKey(r) === library.pin);
-  return { hero: pinned ?? current[0], current };
+  return { hero: pinned ?? current[0], current,
+    ordered(except?: Viewing) {
+      const rest = current.filter(r => r !== except && !library.entries[workKey(r)]?.hidden);
+      const recent = rest.filter(r => state(r,library.entries[workKey(r)]).playing)
+        .sort((a,b)=>b.timestamp-a.timestamp)[0];
+      return rest.sort((a,b) => a === b ? 0 : a === recent ? -1 : b === recent ? 1 : activity(b)-activity(a));
+    },
+  };
 }
 
 export function readLibrary() {

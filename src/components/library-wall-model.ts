@@ -1,4 +1,4 @@
-import { workKey, type Entry, type Library } from '@/lib/library';
+import { playbackState, workKey, type Entry, type Library } from '@/lib/library';
 import type { Viewing } from '@/lib/viewing';
 
 export type Card = Entry & {
@@ -7,6 +7,7 @@ export type Card = Entry & {
   playing: boolean;
   completed: boolean;
   watchedCount: number;
+  remaining?: number;
 };
 export const tabs = ['全部', '想看', '在看', '追更', '收藏', '已看'] as const;
 export type Filter = {
@@ -20,18 +21,21 @@ export type Filter = {
 
 export function libraryCards(rows: Viewing[], data: Library): Card[] {
   const entries = new Map(Object.entries(data.entries));
+  const state = playbackState(rows);
   const active = new Map<string, Viewing>();
+  const timelines = new Map<string, string>();
   const watched = new Map<string, Set<string>>();
   const members = new Set(data.lists.filter(list => !list.rule).flatMap(list => list.members));
   for (const row of rows) {
     const id = workKey(row);
+    timelines.set(row.origin, row.timeline);
     if (row.main && !active.has(id)) active.set(id, row);
     if (data.entries[id]?.episodeMarks?.[row.origin] ?? row.watched) {
       const seen = watched.get(id) ?? new Set<string>();
       seen.add(row.timeline);
       watched.set(id, seen);
     }
-    if (!row.sustained && !row.watched) continue;
+    if (!row.sustained && !row.watched && !(row.main && state(row).rewatch)) continue;
     const prior = entries.get(id);
     if (!prior || !data.entries[id] && prior.added > row.timestamp) {
       const title = row.binding && row.binding !== 'auto' ? row.binding.work : row.title;
@@ -42,14 +46,22 @@ export function libraryCards(rows: Viewing[], data: Library): Card[] {
     const row = active.get(id);
     const seen = new Set(watched.get(id));
     for (const [key, value] of Object.entries(entry.episodeMarks ?? {})) {
-      if (value) seen.add(key);
+      if (value) seen.add(timelines.get(key) ?? key);
     }
     const completed = entry.watched ?? !!seen.size;
     if (!entry.want && !entry.star && !entry.follow && !completed && !members.has(id) &&
-        !row?.sustained && !watched.has(id) && data.pin !== id) return [];
-    const playing = !!row && !(entry.episodeMarks?.[row.origin] ?? row.watched) && (!entry.watched || row.intent === 'rewatch');
-    return [{ ...entry, id, row, playing, completed, watchedCount: seen.size }];
+        !row?.sustained && !(row && state(row).rewatch) && !watched.has(id) && data.pin !== id) return [];
+    const playing = !!row && state(row, entry).playing;
+    const batch = entry.updateOrigins?.map(origin => timelines.get(origin) ?? origin);
+    const remaining = batch?.length ? [...new Set(batch)].filter(key => !seen.has(key)).length : undefined;
+    return [{ ...entry, id, row, playing, completed, watchedCount: seen.size, remaining }];
   });
+}
+
+export function pendingUpdates(card: Card) {
+  if (!card.follow || !card.latest || card.latest <= (card.ignored ?? 0)) return 0;
+  // Legacy updates lack hashes. Preserve their existing count until a new batch.
+  return card.remaining ?? Math.max(0, card.latest - card.watchedCount);
 }
 
 export function matchCard(card: Card, filter: Filter, smart = false) {

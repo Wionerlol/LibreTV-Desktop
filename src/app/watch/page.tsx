@@ -20,12 +20,13 @@ import { SwitchSourceModal } from '@/components/switch-source';
 import { enqueueDownload } from '@/components/download-manager';
 import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
-import { enabledSource, resolveSource, useAppStore } from '@/lib/store';
+import { readQuality, enabledSource, resolveSource, useAppStore } from '@/lib/store';
 import { qualityKey } from '@/lib/quality';
-import { listViewings, startViewing, viewingOrigin } from '@/lib/viewing';
-import { consecutiveEpisodes } from '@/lib/preview';
+import { listViewings, linkEquivalent, startViewing, viewingOrigin } from '@/lib/viewing';
+import { episodeLabel, stepEpisode } from '@/lib/episode-label';
+import { useLiveQuery } from 'dexie-react-hooks';
 import { decodePreview } from '@/components/player-preview';
-import { buildWatchUrl, cn } from '@/lib/utils';
+import { buildWatchUrl, cn, formatTime } from '@/lib/utils';
 import { canRecover, failoverCandidates } from '@/lib/player-failover';
 
 /**
@@ -58,6 +59,7 @@ function WatchContent() {
   const [countdown, setCountdown] = useState<number | null>(null);
   const [immediate, setImmediate] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [suggestion, suggest] = useState<{origin:string; height:number; url:string}>();
   const [returnTo, setReturnTo] = useState<{ href: string; position: number; sameCut: boolean }>();
   const video = useRef<HTMLVideoElement | null>(null);
   const client = useQueryClient();
@@ -88,6 +90,7 @@ function WatchContent() {
 
   const mode = searchParams.get('mode') || searchParams.get('intent');
   const origin = searchParams.get('origin');
+  const resumeEvent = searchParams.get('resumeEvent') || undefined;
   const initial = Number(searchParams.get('position'));
   // An insertion can change every index. Resolve the original identity before mounting a decoder.
   const identity = useMemo(() => ({ origin, episodes, sourceKey, vodId, title: videoTitle }),
@@ -114,12 +117,34 @@ function WatchContent() {
 
   const currentIndex = origin ? resolved?.identity === identity ? resolved.index : -1 :
     directUrl && episodes.includes(directUrl) ? episodes.indexOf(directUrl) : indexParam;
-  const currentUrl = origin ? episodes[currentIndex] || '' : directUrl || episodes[currentIndex] || '';
+  const currentUrl = !source ? '' : origin ? episodes[currentIndex] || '' : directUrl || episodes[currentIndex] || '';
+  const unavailable = useLiveQuery(async () => {
+    if (!verified || !origin || currentUrl || mode === 'trial' || mode === 'rewatch') return;
+    return (await listViewings()).find(row => row.origin === origin &&
+      row.sourceKey === sourceKey && row.vodId === vodId && row.main);
+  }, [verified, origin, currentUrl, sourceKey, vodId, mode]);
+  const saved = unavailable?.origin === origin ? unavailable : undefined;
+  const bindings = useLiveQuery(async () => {
+    if (!verified || !episodes.length) return [];
+    const rows = (await listViewings()).filter(r => r.sourceKey === sourceKey && r.vodId === vodId && r.binding !== undefined);
+    if (!rows.length) return [];
+    const byOrigin = new Map(rows.map(row => [row.origin, row.binding]));
+    return Promise.all(episodes.map(async (mediaUrl, episodeIndex) => byOrigin.get(await viewingOrigin({
+      mediaUrl, episodeIndex, sourceKey, vodId, title: videoTitle, episodeUrls: episodes, totalEpisodes: episodes.length,
+    }))));
+  }, [verified, sourceKey, vodId, videoTitle, episodes]);
+  const labelAt = (i: number) => episodeLabel(i, detailQuery.data?.episodeInfo?.[i]?.label, bindings?.[i]);
+  const detail = episodes[currentIndex] === currentUrl ? detailQuery.data : undefined;
+  const next = bindings && detail && stepEpisode(detail, currentIndex, 1, bindings);
+  const previousEpisode = bindings && detail && stepEpisode(detail, currentIndex, -1, bindings);
+  const nextIndex = next?.index;
+  const prevIndex = previousEpisode?.index;
   const viewing = useMemo(() => startViewing({
     sourceKey, vodId, title: videoTitle, pic: detailQuery.data?.videoInfo.cover,
+    episodeLabel: detail?.episodeInfo?.[currentIndex]?.label,
     episodeIndex: currentIndex, totalEpisodes: episodes.length, mediaUrl: currentUrl, episodeUrls: episodes,
-  }, mode === 'trial' || mode === 'rewatch' ? mode : 'resume'),
-  [sourceKey, vodId, videoTitle, detailQuery.data, episodes, currentIndex, currentUrl, mode]);
+  }, mode === 'trial' || mode === 'rewatch' ? mode : 'resume', resumeEvent),
+  [sourceKey, vodId, videoTitle, detail, detailQuery.data, episodes, currentIndex, currentUrl, mode, resumeEvent]);
 
   const getRestorePosition = useCallback(async () => {
     if (point.current?.url === currentUrl && point.current.position !== undefined) return point.current.position;
@@ -146,6 +171,7 @@ function WatchContent() {
     sp.set('url', episodes[index]);
     sp.delete('position');
     sp.delete('mode');
+    sp.delete('resumeEvent');
     sp.delete('intent');
     sp.delete('origin');
     return '/watch?' + sp;
@@ -165,12 +191,6 @@ function WatchContent() {
     verify?: () => Promise<boolean>) => {
     const target = new URL(href, location.href).searchParams.get('url');
     if (!target) return false;
-    if (!video.current) {
-      if (verify) return false;
-      close();
-      router.replace(href, { scroll: false });
-      return true;
-    }
     pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
@@ -178,16 +198,22 @@ function WatchContent() {
     const original = video.current;
     try {
       // Confirm a frame can be decoded before giving up the current player.
-      await decodePreview(target, sameCut ? original.currentTime : 0, controller.signal, store.adFilter);
+      const resumeAt = sameCut && !original?.currentTime ? previous ?? await getRestorePosition() : undefined;
+      if (controller.signal.aborted) return false;
+      await decodePreview(target, sameCut ? original?.currentTime || resumeAt || 0 : 0, controller.signal, store.adFilter);
+      if (controller.signal.aborted || original !== video.current) return false;
       if (verify && !await verify()) return false;
-      if (controller.signal.aborted || original !== video.current || (auto && !original.ended)) return false;
+      if (controller.signal.aborted || original !== video.current || (auto && !original?.ended)) return false;
       if (auto) triedRecovery.current = false;
-      point.current = { url: target, position: sameCut ? original.currentTime : previous,
-        paused: !auto && original.paused && !original.ended };
-      if (!auto && currentUrl) {
+      point.current = { url: target, position: sameCut ? original?.currentTime || resumeAt : previous,
+        paused: !auto && !!original?.paused && !original.ended && !original.error && original.readyState >= 2 };
+      if (!auto && currentUrl && original?.currentTime) {
         const back = new URLSearchParams(searchParams.toString());
         back.set('url', currentUrl);
         back.delete('position');
+        back.delete('resumeEvent');
+        back.delete('mode');
+        back.delete('intent');
         setReturnTo({ href: '/watch?' + back, position: original.currentTime, sameCut });
       }
       setPanel(null);
@@ -203,7 +229,7 @@ function WatchContent() {
       clearTimeout(timeout);
       if (pending.current === controller) pending.current = null;
     }
-  }, [router, searchParams, currentUrl, store.adFilter, close]);
+  }, [router, searchParams, currentUrl, store.adFilter, getRestorePosition]);
 
   useEffect(() => () => {
     recovery.current?.abort();
@@ -219,24 +245,23 @@ function WatchContent() {
   }, [returnTo]);
 
   const handleEnded = () => {
-    if (!store.autoplayNext || panel || !episodes[currentIndex + 1]) return;
-    const labels = detailQuery.data?.episodeInfo;
-    if (!consecutiveEpisodes(currentUrl, episodes[currentIndex + 1], labels ?
-      [labels[currentIndex]?.label ?? '', labels[currentIndex + 1]?.label ?? ''] : undefined)) {
-      setFeedback('无法确认下一集顺序，请手动选集');
-      return;
-    }
-    setCountdown(immediate ? 0 : 5);
+    if (!store.autoplayNext || panel || !next || mode === 'trial') return;
+    setCountdown(immediate && !next.cross ? 0 : 5);
   };
 
   useEffect(() => {
-    if (countdown === null || !store.autoplayNext) return;
+    if (countdown === null) return;
+    if (!store.autoplayNext || nextIndex === undefined) {
+      setCountdown(null);
+      return;
+    }
     const timer = setTimeout(() => {
-      if (countdown === 0 && video.current?.ended) void prepare(episodeLink(currentIndex + 1), false, true);
-      setCountdown(countdown > 0 && video.current?.ended ? countdown - 1 : null);
+      if (countdown === 0 && video.current?.ended) {
+        void prepare(episodeLink(nextIndex), false, true).finally(() => setCountdown(null));
+      } else setCountdown(countdown > 0 && video.current?.ended ? countdown - 1 : null);
     }, countdown === 0 ? 0 : 1000);
     return () => clearTimeout(timer);
-  }, [countdown, prepare, episodeLink, currentIndex, store.autoplayNext]);
+  }, [countdown, prepare, episodeLink, nextIndex, store.autoplayNext]);
 
   useEffect(() => {
     if (!panel && countdown === null) return;
@@ -256,17 +281,17 @@ function WatchContent() {
     const handler = (e: KeyboardEvent) => {
       if (currentIndex < 0 || !e.altKey || e.isComposing || e.defaultPrevented || panel ||
         (e.target as HTMLElement).closest('input,textarea,select,button,[contenteditable],[role=dialog]')) return;
-      if (e.key === 'ArrowLeft' && currentIndex > 0) {
+      if (e.key === 'ArrowLeft' && prevIndex !== undefined) {
         e.preventDefault();
-        goEpisode(currentIndex - 1);
-      } else if (e.key === 'ArrowRight' && currentIndex < episodes.length - 1) {
+        goEpisode(prevIndex);
+      } else if (e.key === 'ArrowRight' && nextIndex !== undefined) {
         e.preventDefault();
-        goEpisode(currentIndex + 1);
+        goEpisode(nextIndex);
       }
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
-  }, [currentIndex, episodes.length, goEpisode, panel]);
+  }, [currentIndex, prevIndex, nextIndex, goEpisode, panel]);
 
   const orderedEpisodes = reversed ? [...episodes].map((_, i) => episodes.length - 1 - i) : episodes.map((_, i) => i);
 
@@ -278,27 +303,13 @@ function WatchContent() {
     );
   }
 
-  if (!source) {
-    return (
-      <div className="min-h-screen flex items-center justify-center px-4">
-        <div className="text-center max-w-md">
-          <h1 className="text-content font-medium mb-2">点播源不存在</h1>
-          <p className="text-sm text-muted mb-4">
-            该视频来自点播源「{sourceKey}」，但它可能已被删除。请在设置中重新添加后重试。
-          </p>
-          <Link href="/" className="btn-primary">返回首页</Link>
-        </div>
-      </div>
-    );
-  }
-
   function download() {
     if (!currentUrl) return;
-    const name = (index: number) => episodes.length > 1 ? videoTitle + ' 第' + (index + 1) + '集' : videoTitle;
+    const name = (index: number) => episodes.length > 1 ? videoTitle + ' ' + labelAt(index) : videoTitle;
     enqueueDownload({
       url: currentUrl, title: name(currentIndex), format: 'MP4', current: currentIndex,
       sourceKey, vodId, workTitle: videoTitle, pic: detailQuery.data?.videoInfo.cover,
-      episodes: episodes.map((url, index) => ({ url, title: name(index) })),
+      episodes: episodes.map((url, index) => ({ url, title: name(index), episodeLabel: detail?.episodeInfo?.[index]?.label })),
     });
   }
   const open = (next: NonNullable<typeof panel>) => {
@@ -306,34 +317,38 @@ function WatchContent() {
     setFeedback('');
     setPanel(next);
   };
-  async function recover(reason: string) {
+  async function recover(reason: string, accepted?: string) {
     if (reason === 'manual') return open('source');
     if (panel || pending.current || recovery.current) return;
     const original = video.current;
     const position = original?.currentTime ?? 0;
     // One attempt across a chain of temporary substitutions. Manual selection
     // remains available and never rewrites the user's source preference here.
-    if (!original || triedRecovery.current || mode === 'trial' ||
+    const buffering = reason === 'buffering';
+    if (!original || (!buffering && triedRecovery.current) || mode === 'trial' ||
       !canRecover(original, position, navigator.onLine)) {
-      setFeedback('播放中断，请检查网络或手动换源');
+      if (!buffering) setFeedback('播放中断，请检查网络或手动换源');
       return;
     }
     const controller = new AbortController();
     recovery.current = controller;
     const valid = () => !controller.signal.aborted && video.current === original &&
-      canRecover(original, position, navigator.onLine);
+      canRecover(original, buffering ? original.currentTime : position, navigator.onLine);
     const timeout = setTimeout(() => controller.abort(), 15000);
     let changed = false;
     try {
       // A fatal HLS event can precede the end of the already buffered media.
-      await new Promise(resolve => setTimeout(resolve, 1200));
+      if (!buffering) await new Promise(resolve => setTimeout(resolve, 1200));
       if (!valid()) return;
       const from = await viewingOrigin({ sourceKey, vodId, title: videoTitle, episodeIndex: currentIndex,
         totalEpisodes: episodes.length, mediaUrl: currentUrl, episodeUrls: episodes });
       const candidates = failoverCandidates(await listViewings(), from, store.selectedKeys);
       if (!valid()) return;
-      triedRecovery.current = true;
-      for (const candidate of candidates.slice(0, 2)) {
+      if (!buffering) triedRecovery.current = true;
+      const options = accepted ? candidates.filter(c => c.origin === accepted) : candidates;
+      for (const candidate of options.slice(0, 2)) {
+        const height = readQuality(candidate.sourceKey, candidate.vodId)?.height;
+        if (buffering && (!height || height >= original.videoHeight)) continue;
         const provider = enabledSource(candidate.sourceKey);
         if (!provider || !valid()) continue;
         try {
@@ -344,6 +359,10 @@ function WatchContent() {
             const digest = await viewingOrigin({ ...candidate, episodeIndex: i, totalEpisodes: urls.length,
               episodeUrls: urls, mediaUrl: urls[i] });
             if (digest !== candidate.origin || !valid()) continue;
+            if (buffering && !accepted && height) {
+              suggest({origin:digest, height, url:currentUrl});
+              return;
+            }
             const href = buildWatchUrl({ sourceKey: provider.key, vodId: candidate.vodId,
               title: candidate.title, index: i, episodeUrl: urls[i] });
             changed = await prepare(href, true, false, undefined, async () => {
@@ -356,7 +375,7 @@ function WatchContent() {
               return true;
             });
             if (changed) {
-              setFeedback('原源失效，已临时切换至同版来源');
+              setFeedback(buffering ? '已按选择切换至同版来源' : '原源失效，已临时切换至同版来源');
               return;
             }
           }
@@ -367,27 +386,50 @@ function WatchContent() {
       clearTimeout(timeout);
       if (recovery.current === controller) {
         recovery.current = null;
-        if (!changed && original === video.current && canRecover(original, position, navigator.onLine)) open('source');
+        if (!changed && original === video.current) {
+          if (accepted) setFeedback('候选来源暂不可用，已保留原播放');
+          else if (!buffering && canRecover(original, position, navigator.onLine)) open('source');
+        }
       }
     }
   }
   const overlays = <>
+    {suggestion && suggestion.url === currentUrl && !panel && <div className="absolute z-40 top-3 right-3 bg-black/80 p-3 text-white rounded-xl text-sm">
+      最近缓冲较多，可尝试同版 {suggestion.height}p
+      <button className="ml-3 underline" onClick={() => { suggest(undefined); void recover('buffering', suggestion.origin); }}>尝试切换</button>
+      <button className="ml-3" onClick={() => suggest(undefined)}>保持原源</button>
+    </div>}
     {panel === 'source' && (
       <SwitchSourceModal currentTitle={videoTitle} currentSourceKey={sourceKey} currentVodId={vodId}
-        currentIndex={currentIndex} onClose={close} onSwitch={prepare} />
+        currentLabel={saved ? episodeLabel(saved.episodeIndex, saved.episodeLabel, saved.binding) : labelAt(currentIndex)} onClose={close} onSwitch={async (href, sameCut, to) => {
+          if (!sameCut) return prepare(href, false);
+          if ((!detail && !saved) || mode === 'trial') throw new Error('当前无法核实记录，请先独立播放');
+
+          let conflict = false;
+          const changed = await prepare(href, true, false, saved?.playbackPosition, async () => {
+            const request = pending.current;
+            const from = saved?.origin ?? await viewingOrigin({ sourceKey, vodId, title: videoTitle, episodeIndex: currentIndex,
+              totalEpisodes: episodes.length, mediaUrl: currentUrl, episodeUrls: episodes });
+            if (!request || request.signal.aborted || pending.current !== request) return false;
+            try { await linkEquivalent(from, to); return true; }
+            catch { conflict = true; return false; }
+          });
+          if (conflict) throw new Error('无法关联当前记录，请检查纠错与解绑状态，或选择独立播放');
+          return changed;
+        }} />
     )}
     {panel === 'episodes' && (
       <div className="absolute inset-0 z-50 flex items-end justify-end p-3 pb-16" onClick={close}>
         <section role="dialog" aria-label="选集" className="w-80 max-w-full max-h-full overflow-auto rounded-xl bg-black/85 p-4 text-white" onClick={e => e.stopPropagation()}>
           <div className="flex justify-between mb-3">选集<button onClick={close}>关闭</button></div>
-          <div className="grid grid-cols-5 gap-2">
-            {orderedEpisodes.map(i => <EpisodeButton key={i} index={i} active={i === currentIndex} onClick={() => goEpisode(i)} />)}
+          <div className="grid grid-cols-3 gap-2">
+            {orderedEpisodes.map(i => <EpisodeButton key={i} label={labelAt(i)} active={i === currentIndex} onClick={() => goEpisode(i)} />)}
           </div>
         </section>
       </div>
     )}
     {countdown !== null && <div className="absolute bottom-16 right-3 z-40 rounded-xl bg-black/80 p-3 text-sm text-white">
-      {countdown ? countdown + ' 秒后播放下一集' : '正在准备下一集'}
+      {next?.cross && '即将跨季 · '}{next && labelAt(next.index)} · {countdown ? countdown + ' 秒后播放' : '正在准备'}
       <button className="ml-4 underline" onClick={close}>取消</button>
     </div>}
     {(returnTo || feedback) && !panel && <div className="absolute right-3 top-3 z-40 bg-black/75 text-white text-sm p-2 rounded-lg">
@@ -407,8 +449,8 @@ function WatchContent() {
           <div className="min-w-0">
             <h1 className="text-sm font-medium text-content truncate">{videoTitle}</h1>
             <p className="text-xs text-faint">
-              {source.name}
-              {episodes.length > 0 && currentIndex >= 0 && ` · 第 ${currentIndex + 1}/${episodes.length} 集`}
+              {source?.name ?? '来源不可用'}
+              {episodes.length > 1 && currentIndex >= 0 && ` · ${labelAt(currentIndex)}`}
             </p>
           </div>
           <div className="ml-auto flex items-center gap-2">
@@ -456,8 +498,8 @@ function WatchContent() {
                     } catch { setFeedback('偏好保存失败'); close(); }
                   }}
                   episodeKey={`${sourceKey}:${vodId}:${currentIndex}`}
-                  nextUrl={currentIndex + 1 < episodes.length ? episodes[currentIndex + 1] : undefined}
-                  nextEpisodeKey={currentIndex + 1 < episodes.length ? `${sourceKey}:${vodId}:${currentIndex + 1}` : undefined}
+                  nextUrl={next && !next.cross ? episodes[next.index] : undefined}
+                  nextEpisodeKey={next && !next.cross ? `${sourceKey}:${vodId}:${next.index}` : undefined}
                   getRestorePosition={getRestorePosition}
                   onEnded={handleEnded}
                   onQuality={(height) => {
@@ -473,9 +515,12 @@ function WatchContent() {
                   {detailQuery.isLoading || (origin && episodes.length > 0 && resolved?.identity !== identity) ? (
                     <Spinner size="lg" />
                   ) : (
-                    <p className="text-faint text-sm">
-                      {detailQuery.isError ? '视频加载失败，请尝试其他资源' : origin ? '无法核对原分集，位置已保留。请手动选集独立播放。' : '无可用播放地址'}
-                    </p>
+                    <div className="text-center text-sm text-white/90">
+                      <p>{!source ? '原点播源已移除' : detailQuery.isError ? '视频加载失败' : origin ? '无法核对原分集，位置已保留' : '无可用播放地址'}</p>
+                      {saved && <p className="my-2">{saved.totalEpisodes > 1 && episodeLabel(saved.episodeIndex, saved.episodeLabel, saved.binding)} · {formatTime(saved.playbackPosition)}</p>}
+                      <button className="btn-primary mt-3" onClick={() => open('source')}>手动换源</button>
+                      {overlays}
+                    </div>
                   )}
                 </div>
               )}
@@ -485,15 +530,15 @@ function WatchContent() {
             <div className="flex flex-wrap items-center gap-2 mt-3">
               <button
                 className="btn-ghost btn-sm"
-                disabled={currentIndex <= 0}
-                onClick={() => goEpisode(currentIndex - 1)}
+                disabled={prevIndex === undefined}
+                onClick={() => prevIndex !== undefined && goEpisode(prevIndex)}
               >
                 上一集
               </button>
               <button
                 className="btn-ghost btn-sm"
-                disabled={currentIndex < 0 || episodes.length === 0 || currentIndex >= episodes.length - 1}
-                onClick={() => goEpisode(currentIndex + 1)}
+                disabled={nextIndex === undefined}
+                onClick={() => nextIndex !== undefined && goEpisode(nextIndex)}
               >
                 下一集
               </button>
@@ -538,11 +583,11 @@ function WatchContent() {
                 <EmptyState variant="plain" title={detailQuery.isError ? '获取剧集失败' : '暂无剧集信息'} />
               )
             ) : (
-              <div className="grid grid-cols-5 lg:grid-cols-4 gap-1.5 max-h-[65vh] overflow-y-auto scrollbar-thin pr-1">
+              <div className="grid grid-cols-4 lg:grid-cols-3 gap-1.5 max-h-[65vh] overflow-y-auto scrollbar-thin pr-1">
                 {orderedEpisodes.map((realIndex) => (
                   <EpisodeButton
                     key={realIndex}
-                    index={realIndex}
+                    label={labelAt(realIndex)}
                     active={realIndex === currentIndex}
                     onClick={() => goEpisode(realIndex)}
                   />
@@ -562,7 +607,7 @@ function WatchContent() {
 }
 
 /** 集数按钮：激活时自动滚动进可视区（长剧列表） */
-function EpisodeButton({ index, active, onClick }: { index: number; active: boolean; onClick: () => void }) {
+function EpisodeButton({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
   const ref = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -575,7 +620,7 @@ function EpisodeButton({ index, active, onClick }: { index: number; active: bool
       className={cn('btn btn-sm !px-1', active ? 'episode-active' : 'btn-ghost')}
       onClick={onClick}
     >
-      {index + 1}
+      {label}
     </button>
   );
 }

@@ -6,6 +6,8 @@ import Link from 'next/link';
 import {
   listViewings, viewingDb, previewCorrection, applyCorrection, undoCorrection, type Viewing,
 } from '@/lib/viewing';
+import { episodeLabel, episodeNumber } from '@/lib/episode-label';
+import { workKey } from '@/lib/library';
 import { LibraryActions } from './library-actions';
 import { Drawer } from './drawer';
 import { ConfirmDialog } from './confirm-dialog';
@@ -64,9 +66,9 @@ export function HistoryPanel({ open, onClose }: { open: boolean; onClose: () => 
       const b = row.binding && row.binding !== 'auto' ? row.binding : null;
       const date = new Date(row.timestamp).toLocaleDateString();
       const text = [date, row.title, row.sourceKey, b?.work, b?.cut,
-        b ? '第' + b.season + '季' : '', '第' + (b?.episode ?? row.episodeIndex + 1) + '集'];
+        b ? '第' + b.season + '季' : '', episodeLabel(row.episodeIndex,row.episodeLabel,row.binding)];
       if (keyword && !text.join(' ').toLowerCase().includes(keyword)) continue;
-      const key = timeline ? date : b ? 'work/' + b.work : JSON.stringify([row.sourceKey, row.vodId]);
+      const key = timeline ? date : workKey(row);
       map.set(key, [...map.get(key) ?? [], row]);
     }
     return Array.from(map.entries());
@@ -257,7 +259,7 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
           <div className="min-w-0 flex-1">
             <div className="text-sm font-medium text-content truncate">{item.title}</div>
             <div className="text-xs text-faint mt-0.5 flex items-center gap-1.5 flex-wrap">
-              {item.totalEpisodes > 0 && <span>第 {item.episodeIndex + 1}/{item.totalEpisodes} 集</span>}
+              {item.totalEpisodes > 0 && <span>源第 {item.episodeIndex + 1} 项 / 共 {item.totalEpisodes} 项</span>}
               {hasPercent && <span>· {formatTime(item.playbackPosition)}</span>}
               <span>· {formatRelativeTime(item.timestamp)}</span>
             </div>
@@ -287,10 +289,11 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
 }
 
 function originalFact(item: Viewing) {
-  const { main, timeline, binding, ...row } = item;
+  const { main, timeline, binding, sharedWork, ...row } = item;
   void main;
   void timeline;
   void binding;
+  void sharedWork;
   return row;
 }
 
@@ -311,10 +314,10 @@ function Session({ item, all, historical }: { item: Viewing; all: Viewing[]; his
     <h4 className="text-sm font-semibold break-words">{binding?.work ?? item.title}</h4>
     <p className="text-xs text-muted my-1 break-words">
       {binding ? `第 ${binding.season} 季 · 第 ${binding.episode} 集 · ${binding.cut}`
-        : item.totalEpisodes > 1 ? `源内第 ${item.episodeIndex + 1} 集` : '独立记录'}
+        : item.totalEpisodes > 1 ? episodeLabel(item.episodeIndex,item.episodeLabel) : '独立记录'}
       {' · '}{item.sourceKey} · {new Date(item.timestamp).toLocaleString()}
       {item.binding === null && ' · 已解绑'}
-      {item.watched ? ' · 已看' : item.intent === 'rewatch' ? ' · 重看' : !item.eligible && ' · 试看'}
+      {item.watched ? ' · 已看' : item.rewatchRound || item.intent === 'rewatch' ? ' · 重看' : !item.eligible && ' · 试看'}
     </p>
     <div className="flex gap-3 flex-wrap text-xs items-center py-1">
       {local ? <span>在下载中打开 · {formatTime(item.playbackPosition)}</span> :
@@ -322,6 +325,7 @@ function Session({ item, all, historical }: { item: Viewing; all: Viewing[]; his
           '&intent=trial&position=' + item.playbackPosition)}>
           {resume ? '继续观看' : '回看'} · {formatTime(item.playbackPosition)}
         </Link>}
+      {!local && !item.main && item.eligible && <Link href={href + '&intent=resume&resumeEvent=' + item.id}>从此轮继续</Link>}
       {!local && <Link href={href + '&intent=rewatch'}>重新观看</Link>}
       <button onClick={() => setEdit(!edit)}>{edit ? '取消纠正' : '纠正匹配'}</button>
       <button aria-expanded={actions} onClick={() => setActions(!actions)}>更多</button>
@@ -343,8 +347,8 @@ function Session({ item, all, historical }: { item: Viewing; all: Viewing[]; his
 function Correction({ item, all, close }: { item: Viewing; all: Viewing[]; close: () => void }) {
   const binding = item.binding && item.binding !== 'auto' ? item.binding : null;
   const [work, setWork] = useState(binding?.work ?? item.title);
-  const [season, setSeason] = useState(binding?.season ?? 1);
-  const [episode, setEpisode] = useState(binding?.episode ?? item.episodeIndex + 1);
+  const [season, setSeason] = useState(binding?.season ?? episodeNumber(item.episodeLabel)?.season ?? 1);
+  const [episode, setEpisode] = useState(binding?.episode ?? episodeNumber(item.episodeLabel)?.episode ?? 1);
   const [cut, setCut] = useState(binding?.cut ?? '');
   const [scope, setScope] = useState('one');
   const [plan, setPlan] = useState<Awaited<ReturnType<typeof previewCorrection>>>();
