@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { updateTarget, arrangeCards, libraryCards, pendingUpdates, listCards, matchCard, moveCards, type Card } from './library-wall-model';
+import { homeUpdate, updateTarget, arrangeCards, libraryCards, pendingUpdates, listCards, matchCard, moveCards, type Card } from './library-wall-model';
 import type { Viewing } from '@/lib/viewing';
 
 const cards: Card[] = ['a', 'b', 'c'].map((id, i) => ({
@@ -57,7 +57,7 @@ it('preserves new episode counts on open, decreases only on completion, keeps fo
 
 it('opens the notified season without borrowing a resume, even across reload, ignore and detachment',async()=>{
   const {associate,sourceId,emptyLibrary,consolidate,editSeries,isLibrary,detachSource}=await import('@/lib/library');
-  const {observeRelease}=await import('@/lib/follow');
+  const {observeRelease,releaseSnapshot}=await import('@/lib/follow');
   const refs=[1,2,3].map(n=>({sourceKey:'sample',vodId:String(n),name:'晴空 第'+n+'季'}));
   const [A,B,C]=refs.map(sourceId),[a,b,c]=refs.map(r=>'豆瓣/'+r.vodId);
   const initial=refs.reduce((data,r)=>associate(data,{key:'豆瓣/'+r.vodId,title:r.name,isTv:true},r,true),emptyLibrary);
@@ -72,7 +72,8 @@ it('opens the notified season without borrowing a resume, even across reload, ig
   const hashes=['a','b','c','d'].map(id=>id.repeat(64));
   lib.entries[c]=observeRelease(lib.entries[c],hashes.slice(0,2),2);
   for(const count of [3,4]){
-    lib.entries[c]=observeRelease(lib.entries[c],hashes.slice(0,count),count);
+    const origins=hashes.slice(0,count);
+    lib.entries[c]=releaseSnapshot(observeRelease(lib.entries[c],origins,count),origins,false);
     lib=JSON.parse(JSON.stringify(lib));
     expect(isLibrary(lib)).toBe(true);
     const [card]=libraryCards([first],lib);
@@ -82,6 +83,13 @@ it('opens the notified season without borrowing a resume, even across reload, ig
     expect(target).toMatchObject({ref:C,key:c,entry:{title:refs[2].name,latest:count,updateOrigins:[hashes[count-1]]}});
     expect(target?.row).toBeUndefined();
     expect(target?.previous).toBe(first);
+    const updates=new Map([[card.id,card]]);
+    expect(homeUpdate([first],lib,updates,first)).toBeUndefined();
+    const finished={...first,watched:true};
+    const [released]=libraryCards([finished],lib);
+    const home=homeUpdate([finished],lib,new Map([[released.id,released]]),finished);
+    expect(home).toMatchObject({batchKey:c,pendingEpisode:count});
+    expect(updateTarget(home!,lib)).toMatchObject({ref:C,previous:finished});
     const existing=updateTarget(libraryCards([first,third],lib)[0],lib);
     expect(existing?.row).toBe(third);
     expect(existing?.previous).toBe(first);
@@ -93,6 +101,7 @@ it('opens the notified season without borrowing a resume, even across reload, ig
     expect(updateTarget(card,editSeries(lib,b,{follow:false}))).toBeUndefined();
     lib.entries[c].ignored=count;
     expect(updateTarget(card,lib)).toBeUndefined();
+    expect(homeUpdate([finished],lib,updates,finished)).toBeUndefined();
     expect(pendingUpdates(libraryCards([first],lib)[0])).toBe(0);
     expect(lib.entries[c].episodeMarks).toBeUndefined();
     expect(first.playbackPosition).toBe(1390);

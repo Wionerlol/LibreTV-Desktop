@@ -28,3 +28,7 @@ export function liveStatus(online: boolean, code?: number) {
   if (code === 401 || code === 403) return '频道未授权或授权已过期，请核对订阅';
   if (code === 404 || code === 410) return '频道地址已失效，请刷新订阅或选择其他频道';
 }
+
+export function liveStartupError(error: string, online: boolean) {
+  return error || liveStatus(online) || '频道加载超时，请重试或选择其他频道';
+}

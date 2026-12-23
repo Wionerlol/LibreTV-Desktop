@@ -69,25 +69,55 @@ async function listen(server) {
 async function shutdown() {
   shuttingDown = true;
   const listener = desktop?.server;
+  const started = performance.now();
+  const pendingStages = new Set();
+  const completedStages = [];
+  const failedStages = [];
   let deadlineReached = false;
   let timer;
+  const progress = (name, status) => log('shutdown-stage', {
+    name, status, elapsedMs: Math.round(performance.now() - started),
+    ...desktop?.drainStatus(), downloads: closeDownloads?.pendingCount() ?? 0,
+  });
+  const summary = () => ({
+    elapsedMs: Math.round(performance.now() - started), pendingStages: [...pendingStages],
+    completedStages: [...completedStages], failedStages: [...failedStages],
+    ...desktop?.drainStatus(), downloads: closeDownloads?.pendingCount() ?? 0,
+  });
   const limit = new Promise((resolve) => {
     timer = setTimeout(() => {
       deadlineReached = true;
-      log('shutdown-deadline');
+      log('shutdown-deadline', summary());
       listener?.closeAllConnections();
       resolve();
     }, 4_000);
   });
+  async function runStage(name, operation) {
+    pendingStages.add(name);
+    progress(name, 'started');
+    try {
+      await operation();
+      completedStages.push(name);
+      progress(name, 'completed');
+    } catch (error) {
+      failedStages.push(name);
+      progress(name, 'failed');
+      throw error;
+    } finally {
+      pendingStages.delete(name);
+    }
+  }
   // Next seals its background-task awaiter when it closes. Requests still
   // unwinding after a renderer disconnect must finish before that happens.
   const closeNext = async () => {
-    await desktop?.drain();
-    if (!deadlineReached) await nextApp?.close();
+    if (desktop) await runStage('request-drain', () => desktop.drain((step) => progress(step, 'completed')));
+    if (!deadlineReached && nextApp) await runStage('next-close', () => nextApp.close());
   };
-  await Promise.race([Promise.allSettled([closeNext(), closeDownloads?.()]), limit]);
+  await Promise.race([
+    Promise.allSettled([closeNext(), closeDownloads && runStage('downloads-close', closeDownloads)]), limit,
+  ]);
   clearTimeout(timer);
-  log('shutdown', { listenerClosed: !listener?.listening });
+  log('shutdown', { ...summary(), listenerClosed: !listener?.listening });
   shutdownFinished = true;
   if (exitCode) app.exit(exitCode);
   else app.quit();

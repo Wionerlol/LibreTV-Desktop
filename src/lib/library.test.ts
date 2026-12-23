@@ -111,6 +111,12 @@ it('lets a fully watched linked series yield the hero even when the last play wa
   seasons:{[a]:{fromSource:first,toSource:next,next:b},[b]:{fromSource:next,toSource:last,next:c}}};
   expect(pinCaughtUp(rows,data)).toBe(true);
   expect(resumeRows(rows,data).hero).toBeUndefined();
+  expect(resumeRows(rows,{...data,pin:undefined}).hero).toBeUndefined();
+  const terminal={...data,entries:Object.fromEntries(Object.entries(data.entries).map(([key,entry])=>
+    [key,{...entry,endedOrigins:entry.releasedOrigins}]))};
+  const completed=reconcileViewingLibrary(rows,terminal);
+  expect(completed.pin).toBeUndefined();
+  expect(resumeRows(rows,completed).hero).toBeUndefined();
   const third={...data.entries[c],releasedOrigins:['s3e1','s3e2','new'],updateOrigins:['new'],latest:3};
   const fresh={...data,entries:{...data.entries,[c]:third}};
   expect(pinCaughtUp(rows,fresh)).toBe(false);

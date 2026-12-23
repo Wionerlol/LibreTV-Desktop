@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { inspectEpisodes } from './catalog-playback';
 import {
-  applyCorrection, exportViewing, listViewings, previewCorrection, removeViewing, resolveMediaOrigin,
+  applyCorrection, exportViewing, linkEquivalent, listViewings, previewCorrection, removeViewing, resolveMediaOrigin,
   restoreViewing, startViewing, undoCorrection, viewingDb, viewingOrigin,
   type Input,
 } from './viewing';
@@ -23,6 +23,68 @@ vi.mock('dexie', () => {
     version() { return { stores() {} }; }
     async transaction(...args: (() => unknown)[]) { return args.at(-1)!(); }
   } };
+});
+
+it.each([false,true])('guards a confirmed paused switch when the address is reused (backup restore %s)', async reimport => {
+  const original = media(8);
+  const target = { ...original, sourceKey:'alt', vodId:'2' };
+  const from = await viewingOrigin(original);
+  const to = await viewingOrigin(target);
+  await play(original, 1390);
+  await linkEquivalent(from, to, target);
+  const paused = Object.assign(new EventTarget(), {
+    currentTime:1390, paused:true, duration:2700, playbackRate:1, seeking:false,
+  });
+  const detach = startViewing(target).attach(paused as unknown as HTMLVideoElement, error => { throw error; });
+  await detach();
+  const backup = await exportViewing();
+  expect(backup.facts).toHaveLength(1);
+  expect(backup.omitted).toBe(0);
+  if (reimport) {
+    await reset();
+    expect(await importBackup(backup)).toEqual({ added:3, existing:0, invalid:0, conflicts:0 });
+  }
+  expect(await resolveMediaOrigin(target)).toBe(to);
+  expect(await startViewing(target).restore()).toBe(1390);
+  const changed = [
+    { ...target, episodeLabel:'S01E09' },
+    { ...target, episodeLabel:'S02E08' },
+    { ...target, proof:{ ...target.proof, director:'乙' } },
+    { ...target, proof:{ ...target.proof, cut:'加长版' } },
+  ];
+  for (const replacement of changed) {
+    expect(await resolveMediaOrigin(replacement)).not.toBe(to);
+    expect(await startViewing(replacement).restore()).toBe(0);
+    await play(replacement, 240);
+    expect(await startViewing(original).restore()).toBe(1390);
+    expect(await startViewing(target).restore()).toBe(1390);
+  }
+});
+
+it('preserves old confirmations without using an unplayed address as evidence', async () => {
+  const original = media(8);
+  const target = { ...original, sourceKey:'alt', vodId:'2' };
+  const from = await viewingOrigin(original);
+  const to = await viewingOrigin(target);
+  await play(original, 1390);
+  await linkEquivalent(from,to,target);
+  const backup = await exportViewing();
+  for (const rule of backup.rules)
+    for (const revision of rule.revisions) delete revision.confirmedMedia;
+  await reset();
+  expect((await importBackup(backup)).added).toBe(3);
+  expect(await startViewing(target).restore()).toBe(0);
+  expect(await startViewing(original).restore()).toBe(1390);
+});
+
+it('requires media evidence before confirming an unplayed source', async () => {
+  const original = media(8);
+  const target = { ...original, sourceKey:'alt', vodId:'2', proof:{title}, episodeLabel:undefined };
+  await play(original,1390);
+  expect(await linkEquivalent(await viewingOrigin(original),await viewingOrigin(target),target)).toBe(false);
+  expect(await viewingDb.rules.toArray()).toHaveLength(0);
+  expect(await startViewing(target).restore()).toBe(0);
+  expect(await startViewing(original).restore()).toBe(1390);
 });
 
 const sourceKey = 'src';

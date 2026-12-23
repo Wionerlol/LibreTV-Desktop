@@ -38,7 +38,10 @@ type Facts = HistoryEntry & {
   sustained: boolean;
 };
 export type Viewing = Facts & { main: boolean; timeline: string; sharedWork?: string; binding?: Target };
-type Revision = { id: string; target: Target; single: boolean; shared?: { key: string; work: string } };
+type Revision = {
+  id: string; target: Target; single: boolean; shared?: { key: string; work: string };
+  confirmedMedia?: string;
+};
 type Rule = {
   origin: string;
   revisions: Revision[];
@@ -98,6 +101,10 @@ export function mediaProof(info?:Partial<VideoInfo>):MediaProof {
     cut:cuts(info?.typeName,info?.remarks) || undefined};
 }
 
+export function mediaEvidence(input: Pick<Input, 'title' | 'proof' | 'episodeLabel'>) {
+  return JSON.stringify([input.proof, input.episodeLabel]);
+}
+
 // Spaces inside a name are not provider list delimiters.
 export function sameDirector(a?:string,b?:string){
   const names=(text?:string)=>(text ?? '').split(/[、,，/|;；\n]+/)
@@ -131,10 +138,13 @@ export async function resolveMediaOrigin(input: Input, rows?: Viewing[], rules?:
   return (await inspectMediaOrigin(input, state.rows, state.rules)).origin;
 }
 
-function requiresOriginalRecord(rule?: Rule) {
-  if (!rule || rule.sourceState === 'confirmed-before-play') return false;
+function requiresOriginalRecord(rule?: Rule, evidence?: string) {
+  if (!rule) return false;
   const revision = rule.revisions.at(-1);
-  return rule.sourceState === 'removed' || !!revision && (revision.target !== 'auto' || !!revision.shared);
+  if (rule.sourceState === 'removed') return true;
+  if (!revision || revision.target === 'auto' && !revision.shared) return false;
+  // An older confirmation without media evidence cannot anchor an address.
+  return rule.sourceState !== 'confirmed-before-play' || !evidence || revision.confirmedMedia !== evidence;
 }
 
 export async function inspectMediaOrigin(input: Input, rows: Viewing[], rules: ViewingRules) {
@@ -149,7 +159,8 @@ export async function inspectMediaOrigin(input: Input, rows: Viewing[], rules: V
   const compatible:string[]=[];
   const confirmed:string[]=[];
   const direct=new Set<string>();
-  const unverified = (origin: string) => !groups.has(origin) && requiresOriginalRecord(rules.get(origin));
+  const evidence = await mediaDigest(mediaEvidence(input));
+  const unverified = (origin: string) => !groups.has(origin) && requiresOriginalRecord(rules.get(origin), evidence);
   const result = (origin: string) => ({
     origin,
     raw: address,
@@ -384,8 +395,9 @@ export function applyCorrection(plan: Awaited<ReturnType<typeof previewCorrectio
 
 // A confirmed pair shares only this media timeline. Never invent a season,
 // episode or cut from a title, and never override a detached origin.
-export async function linkEquivalent(from: string, to: string) {
+export async function linkEquivalent(from: string, to: string, targetMedia: Pick<Input, 'title' | 'proof' | 'episodeLabel'>) {
   if (!validOrigin(from) || !validOrigin(to) || from === to) throw new Error('请核对来源');
+  const evidence = await mediaDigest(mediaEvidence(targetMedia));
   await pendingWrites;
   return viewingDb.transaction('rw', viewingDb.rules, viewingDb.facts, async () => {
     const [a,b] = await viewingDb.rules.bulkGet([from,to]);
@@ -402,6 +414,14 @@ export async function linkEquivalent(from: string, to: string) {
     const rows = await listViewings();
     const current = rows.find(r => r.origin === from);
     if (!current) throw new Error('请先播放当前分集后再确认同版');
+    const beforePlay = !rows.some(row => row.origin === to);
+    const proof = targetMedia.proof;
+    if (beforePlay && (!proof?.title ||
+        !(proof.year || proof.director || proof.cut || episodeNumber(targetMedia.episodeLabel)))) {
+      // A successful manual cutover can use this position once. Sparse
+      // metadata cannot grant an unplayed address a persistent timeline.
+      return false;
+    }
     const shared = target ? undefined : left?.shared ?? right?.shared ?? {
       key: recordId(), work: JSON.stringify([current.sourceKey,current.vodId]),
     };
@@ -410,10 +430,13 @@ export async function linkEquivalent(from: string, to: string) {
       const old = rule?.revisions.at(-1);
       if (old?.shared || explicit(old)) continue;
       const next: Rule = rule ?? { origin, revisions: [] };
-      if (!rows.some(row => row.origin === origin)) next.sourceState = 'confirmed-before-play';
-      next.revisions.push({ id, single:true, target:target ?? 'auto', shared });
+      const pending = origin === to && beforePlay;
+      if (pending) next.sourceState = 'confirmed-before-play';
+      next.revisions.push({ id, single:true, target:target ?? 'auto', shared,
+        confirmedMedia:pending ? evidence : undefined });
       await viewingDb.rules.put(next);
     }
+    return true;
   });
 }
 
@@ -483,11 +506,13 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
     return nextPromise ??= resolveMediaOrigin({...input, episodeLabel:input.nextLabel, episodeIndex:i, mediaUrl:input.episodeUrls[i]});
   }
   const readOrigin = () => originPromise ??= resolveMediaOrigin(input);
-  function verify(origin:string,key:string,rows:Viewing[],rule?:Rule) {
+  let evidencePromise: Promise<string> | undefined;
+  const readEvidence = () => evidencePromise ??= mediaDigest(mediaEvidence(input));
+  function verify(origin:string,key:string,rows:Viewing[],rule:Rule|undefined,evidence:string) {
     const group = rows.filter(row => row.origin === origin);
     if(input.expectedOrigin && input.expectedOrigin!==origin ||
        input.expectedTimeline && input.expectedTimeline!==key ||
-       !group.length && requiresOriginalRecord(rule) ||
+       !group.length && requiresOriginalRecord(rule,evidence) ||
        !matchesHistory(group.filter(row => row.eligible),input))
       throw Error('媒体归属或时间线已变化，请重新核对');
   }
@@ -497,7 +522,7 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
     const { rows, rules } = await readViewingState();
     const rule = rules.get(origin);
     const key = rule?.revisions.at(-1)?.shared?.key ?? timeline(origin, rule?.revisions.at(-1)?.target);
-    verify(origin,key,rows,rule);
+    verify(origin,key,rows,rule,await readEvidence());
     return rows.find(r => r.timeline === key &&
       (resumeEvent ? r.id === resumeEvent && r.origin === origin && r.eligible : r.main));
   }
@@ -531,11 +556,12 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
           const origin = await readOrigin();
           const address=await viewingOrigin(input);
           const successor = await nextOrigin();
+          const evidence = await readEvidence();
           await viewingDb.transaction('rw', viewingDb.facts, viewingDb.rules, async () => {
             const rows = await listViewings();
             const rule = await viewingDb.rules.get(origin);
             const key = rule?.revisions.at(-1)?.shared?.key ?? timeline(origin, rule?.revisions.at(-1)?.target);
-            verify(origin,key,rows,rule);
+            verify(origin,key,rows,rule,evidence);
             const selected = intent === 'resume' && resumeEvent && !seeking
               ? rows.find(r => r.id === resumeEvent && r.origin === origin && r.timeline === key && r.eligible)
               : undefined;
@@ -633,7 +659,8 @@ const validRule = (rule: Rule) => validOrigin(rule?.origin) && only(rule, ['orig
   (rule.sourceState === undefined || rule.sourceState === 'removed' || rule.sourceState === 'confirmed-before-play') &&
   (rule.members===undefined || Array.isArray(rule.members) && rule.members.every(uuid) &&
     rule.members.some(id=>id.replaceAll('-','')===rule.origin.slice(32))) && Array.isArray(rule.revisions) &&
-  rule.revisions.every(r => uuid(r?.id) && only(r, ['id', 'target', 'single','shared']) &&
+  rule.revisions.every(r => uuid(r?.id) && only(r, ['id', 'target', 'single','shared','confirmedMedia']) &&
+    (r.confirmedMedia === undefined || validOrigin(r.confirmedMedia)) &&
     (r.shared === undefined || r.target === 'auto' && validShared(r.shared)) && typeof r.single === 'boolean' &&
     (r.target === 'auto' || r.target === null || validBinding(r.target) &&
       only(r.target, ['work', 'season', 'episode', 'cut']) && safeText(r.target.work) && safeText(r.target.cut)));

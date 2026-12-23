@@ -132,3 +132,142 @@ it.each(['changed ID', 'updated snapshot', 'removed mapping', 'unchanged'] as co
     expect(cacheWrites.mock.calls.map(([key]) => key)).not.toContain('last-external-rating:Bangumi:' + ids[0]);
   }
 );
+
+it.each([
+  ['mapping', 'tt7654321', '312', false],
+  ['subject', 'tt7654321', '312', false],
+  ['subject', row.imdb.value, '311', false],
+  ['mapping', 'tt7654321', '312', true],
+] as const)('keeps the later verified batch when %s is delayed (%s, %s, old first=%s)', async (delay, imdb, bgm, oldFirst) => {
+  const cache = new Map<string, unknown>();
+  vi.mocked(getCache).mockImplementation(key => cache.get(key));
+  vi.mocked(setCache).mockImplementation((key, value) => { cache.set(key, value); });
+
+  const pause = Promise.withResolvers<void>();
+  const paused = Promise.withResolvers<void>();
+  const newerMapping = Promise.withResolvers<void>();
+  let mappings = 0;
+  let firstSubject = true;
+  const newerRow = {
+    ...row, bgm: { value: bgm }, imdb: { value: imdb },
+    score: { value: '7.5/10' }, date: { value: '2025-05-01T00:00:00Z' },
+  };
+  vi.mocked(fetchUpstreamJson).mockImplementation(async url => {
+    if (new URL(url).hostname === 'query.wikidata.org') {
+      const generation = ++mappings;
+      if (generation > 2) throw Error('mapping timeout');
+      if (generation === 1 && delay === 'mapping') {
+        paused.resolve();
+        await pause.promise;
+      }
+      if (generation === 2 && oldFirst) await newerMapping.promise;
+      return { results: { bindings: [generation === 1 ? row : newerRow] } };
+    }
+    const isOld = firstSubject && (delay === 'subject' || oldFirst);
+    firstSubject = false;
+    if (delay === 'subject' && isOld) {
+      paused.resolve();
+      await pause.promise;
+    }
+    return { id: Number(url.split('/').at(-1)), type: 2, rating: { total: 120, score: isOld ? 8.4 : 7.5 } };
+  });
+  const signal = new AbortController().signal;
+  const older = externalRatings(ids, signal);
+  await paused.promise;
+  const newer = externalRatings([...ids, '2345678'], signal);
+  if (oldFirst) {
+    pause.resolve();
+    expect((await older).items[ids[0]].IMDb?.value).toBe(8.4);
+    newerMapping.resolve();
+  }
+  const result = await newer;
+  pause.resolve();
+  const olderResult = await older;
+
+  const current = result.items[ids[0]];
+  expect(current).toMatchObject({ IMDb: { id: imdb, value: 7.5 }, Bangumi: { id: bgm, value: 7.5 } });
+  if (!oldFirst) expect(olderResult.items[ids[0]]).toEqual(current);
+  const cached = await externalRatings(ids, signal);
+  expect(cached.items[ids[0]]).toEqual(current);
+  cache.delete('external-rating:' + ids[0]);
+  const fallback = await externalRatings(ids, signal);
+  expect(fallback).toEqual({ partial: true, items: {
+    [ids[0]]: {
+      IMDb: { ...current.IMDb, cached: true },
+      Bangumi: { ...current.Bangumi, cached: true },
+    },
+  } });
+});
+
+it('protects the new mapping while its provider job waits behind other works', async () => {
+  const cache = new Map<string, unknown>();
+  vi.mocked(getCache).mockImplementation(key => cache.get(key));
+  vi.mocked(setCache).mockImplementation((key, value) => { cache.set(key, value); });
+  const oldSubject = Promise.withResolvers<void>();
+  const oldPending = Promise.withResolvers<void>();
+  const queuedSubjects = Promise.withResolvers<void>();
+  const queueOccupied = Promise.withResolvers<void>();
+  let mappingCount = 0;
+  const newer = {
+    ...row, bgm: { value: '312' }, score: { value: '7.5/10' }, date: { value: '2025-05-01T00:00:00Z' },
+  };
+  const extra = ['111', '222'];
+  vi.mocked(fetchUpstreamJson).mockImplementation(async url => {
+    if (new URL(url).hostname === 'query.wikidata.org') {
+      const bindings = ++mappingCount === 1 ? [row] : [...extra.map(id => ({
+        id: { value: id }, entity: { value: 'https://www.wikidata.org/entity/Q' + id }, bgm: { value: id },
+      })), newer];
+      return { results: { bindings } };
+    }
+    const id = Number(url.split('/').at(-1));
+    if (id === 311) { oldPending.resolve(); await oldSubject.promise; }
+    if (id === 222) queueOccupied.resolve();
+    if (id === 111 || id === 222) await queuedSubjects.promise;
+    return { id, type: 2, rating: { total: 100, score: id === 311 ? 8.8 : 7.5 } };
+  });
+  const signal = new AbortController().signal;
+  const first = externalRatings(ids, signal);
+  await oldPending.promise;
+  const second = externalRatings([...extra, ...ids], signal);
+  await queueOccupied.promise;
+  oldSubject.resolve();
+  const stillPending = await first;
+  queuedSubjects.resolve();
+  const resolved = await second;
+  expect(stillPending).toMatchObject({ partial: true, items: { [ids[0]]: { IMDb: { value: 7.5, cached: true } } } });
+  expect(stillPending.items[ids[0]].Bangumi).toBeUndefined();
+  expect(resolved.items[ids[0]].Bangumi).toMatchObject({ id: '312', value: 7.5 });
+});
+
+it('rechecks early results before sending a batch delayed by another work', async () => {
+  const cache = new Map<string, unknown>();
+  vi.mocked(getCache).mockImplementation(key => cache.get(key));
+  vi.mocked(setCache).mockImplementation((key, value) => { cache.set(key, value); });
+  const secondWork = Promise.withResolvers<void>();
+  const blocked = Promise.withResolvers<void>();
+  const other = '2345678';
+  let mappings = 0;
+  vi.mocked(fetchUpstreamJson).mockImplementation(async url => {
+    if (new URL(url).hostname === 'query.wikidata.org') {
+      if (++mappings === 1) return { results: { bindings: [row, {
+        id: { value: other }, entity: { value: 'https://www.wikidata.org/entity/Q45' }, bgm: { value: '222' },
+      }] } };
+      return { results: { bindings: [{
+        ...row, bgm: { value: '312' }, score: { value: '7.5/10' }, date: { value: '2025-05-01T00:00:00Z' },
+      }] } };
+    }
+    const id = Number(url.split('/').at(-1));
+    if (id === 311) throw Error('old Bangumi timeout');
+    if (id === 222) { blocked.resolve(); await secondWork.promise; }
+    return { id, type: 2, rating: { score: 7.5, total: 100 } };
+  });
+  const signal = new AbortController().signal;
+  const older = externalRatings([...ids, other], signal);
+  await blocked.promise;
+  const newer = await externalRatings(ids, signal);
+  secondWork.resolve();
+  const late = await older;
+  expect(late.partial).toBe(false);
+  expect(late.items[ids[0]]).toEqual(newer.items[ids[0]]);
+  expect(late.items[other].Bangumi).toMatchObject({ id: '222', value: 7.5 });
+});

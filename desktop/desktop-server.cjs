@@ -553,16 +553,23 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     }
   }
 
-  async function drain() {
+  const drainStatus = () => ({
+    listenerListening: server.listening, sockets: peers.size,
+    handlers: activeHandlers.size, appRequests: appActive, mediaRequests: mediaActive,
+  });
+
+  async function drain(observe = () => {}) {
     draining = true;
     // Cancel outstanding renderer requests before waiting for Next to finish.
     // Their handlers still drain, including any queued persistence work.
     sessionLifecycle.abort();
+    observe('renderer-abort');
     if (server.listening) await new Promise((resolve) => server.close(resolve));
+    observe('listener-close');
     await Promise.allSettled(activeHandlers);
   }
 
-  return { server, bindMedia: (handler) => { localMedia = handler; }, bindWindow, load, bootstrap, drain, enable: (handler) => { handleRequest = handler; } };
+  return { server, bindMedia: (handler) => { localMedia = handler; }, bindWindow, load, bootstrap, drain, drainStatus, enable: (handler) => { handleRequest = handler; } };
 }
 
 module.exports = { HOST, PORT, ORIGIN, createDesktopServer };

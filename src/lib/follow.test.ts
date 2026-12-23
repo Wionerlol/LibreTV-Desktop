@@ -171,3 +171,34 @@ it('accepts a release URL rotation after a watched episode without transferring 
   expect(snapshot.episodeMarks).toBeUndefined();
   expect(watched.origin).not.toBe(origins[2]);
 });
+
+it.each([false,true])('tracks releases after two changes of the last played address, reversed=%s', async reversed=>{
+  const detail=(count:number,address:string)=>{
+    const episodeInfo=Array.from({length:count},(_,i)=>({label:'S03E0'+(i+1)}));
+    episodeInfo.push({label:'SP1'});
+    const episodes=episodeInfo.map(({label})=>label==='S03E03' ? address : label);
+    if(reversed){episodes.reverse();episodeInfo.reverse();}
+    return {episodes,episodeInfo,videoInfo:{sourceKey:'a',sourceName:'A',title:row.title}};
+  };
+  const make=(d:ReturnType<typeof detail>)=>releasedSeason(emptyLibrary,sourceId(row),d,async()=>[],undefined,[]);
+  const first=await make(detail(3,'first-address'));
+  const second=await make(detail(3,'second-address'));
+  const watched={...row,main:true,watched:true,episodeLabel:'S03E03',regularCount:3,origin:second.origins[2]};
+  const older={...watched,origin:first.origins[2],watched:false};
+  let saved={...entry,follow:true,observed:2,latest:3,updateOrigins:[second.origins[2]],
+    releasedOrigins:second.origins,releaseAliases:{[second.origins[2]]:older.origin}};
+  for(const count of [4,4,5]){
+    const offered=detail(count,'third-address');
+    const {origins}=await make(offered);
+    const series=await numberedSeries(watched,offered,origins,saved);
+    expect(series?.count).toBe(count);
+    const aliases=releasePlaybackAliases(saved,origins,offered,[watched,older]);
+    expect(aliases).toEqual({[origins[2]]:watched.origin});
+    const updates=await updateOrigins(watched,saved,offered.episodes,reversed,origins);
+    saved=JSON.parse(JSON.stringify(releaseSnapshot({...followChange(saved,watched,series!,count),
+      updateOrigins:updates ?? saved.updateOrigins},origins,false,aliases)));
+    expect(saved.updateOrigins.filter(id=>!saved.releaseAliases[id])).toEqual(origins.slice(3));
+  }
+  expect(watched).toMatchObject({origin:second.origins[2],watched:true});
+  expect(older).toMatchObject({origin:first.origins[2],watched:false});
+});

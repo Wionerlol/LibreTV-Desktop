@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { liveSession, liveStatus, releaseVideo } from './live-session';
+import { liveSession, liveStartupError, liveStatus, releaseVideo } from './live-session';
 
 it('连续切台中的旧回调与旧代理请求不能重获播放权', async () => {
   const play = vi.fn();
@@ -49,4 +49,15 @@ it('区分断网、授权失效与地址过期', () => {
   expect(liveStatus(true, 403)).toContain('授权');
   expect(liveStatus(true, 410)).toContain('地址');
   expect(liveStatus(true, 502)).toBeUndefined();
+});
+
+it.each([401, 403, 404, 410])('起播超时保留更具体的 HTTP %d 提示', status => {
+  const error = liveStatus(true, status)!;
+  expect(error).toBeTruthy();
+  expect(liveStartupError(error, true)).toBe(error);
+});
+
+it('没有起播错误时仍提示断网或加载超时', () => {
+  expect(liveStartupError('', false)).toContain('断开');
+  expect(liveStartupError('', true)).toContain('超时');
 });

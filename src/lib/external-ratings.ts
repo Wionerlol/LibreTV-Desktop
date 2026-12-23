@@ -7,6 +7,8 @@ type Mapping = { bgm?: string; IMDb?: Rating };
 const headers = { 'User-Agent': 'LibreTV (+https://github.com/LibreSpark/LibreTV)', Accept: 'application/json' };
 const numericId = /^[1-9]\d{0,10}$/;
 const ttl = 6 * 60 * 60_000;
+const activeMappings = new Map<string, { latest: number; requests: number }>();
+let mappingRequest = 0;
 
 export function parseRatingIds(raw: string | null) {
   if (!raw || raw.length > 600) return;
@@ -73,65 +75,112 @@ export async function externalRatings(ids: string[], signal: AbortSignal) {
   if (!ids.length || ids.length > 50 || !ids.every(id => numericId.test(id))) throw new Error('Invalid IDs');
   const items: Record<string,Ratings> = {};
   const missing: string[] = [];
+  const key = (id: string) => 'external-rating:' + id;
   const lastKey = (id: string, platform: keyof Ratings) => 'last-external-rating:' + platform + ':' + id;
-  for (const id of ids) {
-    const cached = getCache<Ratings>('external-rating:' + id);
+  for (const id of new Set(ids)) {
+    const cached = getCache<Ratings>(key(id));
     if (cached) items[id] = cached;
     else missing.push(id);
   }
-  let partial = false;
-  if (!missing.length) return { items, partial };
+  if (!missing.length) return { items, partial: false };
+  const incomplete = new Set<string>();
+  const request = ++mappingRequest;
+  const pending = new Map(missing.map(id => {
+    const active = activeMappings.get(id) ?? { latest: 0, requests: 0 };
+    active.requests++;
+    activeMappings.set(id, active);
+    return [id, active] as const;
+  }));
   const deadline = AbortSignal.any([signal,AbortSignal.timeout(15500)]);
+  const reuseVerified = (id: string) => {
+    const cached = getCache<Ratings>(key(id));
+    if (cached) {
+      items[id] = cached;
+      incomplete.delete(id);
+      return;
+    }
+    incomplete.add(id);
+    const saved: Ratings = {};
+    for (const platform of ['Bangumi', 'IMDb'] as const) {
+      const previous = getCache<Rating>(lastKey(id, platform));
+      if (previous && previous.value !== null) saved[platform] = { ...previous, cached: true };
+    }
+    if (saved.IMDb || saved.Bangumi) items[id] = saved;
+    else delete items[id];
+  };
   try {
     const params = new URLSearchParams({query:query(missing), format:'json'});
     const data = await fetchUpstreamJson<{results:{bindings:Row[]}}>('https://query.wikidata.org/sparql?' + params,
       {headers,signal:deadline,timeoutMs:7500,cache:'no-store'});
     const links = readMappings(missing,data.results.bindings);
-    const queue = [...missing];
+    // Publish the whole verified batch before the rate-limited provider
+    // queue runs. Other requests may finish while an item is still queued.
+    const queue = missing.flatMap(id => {
+      const active = pending.get(id)!;
+      if (active.latest > request) {
+        reuseVerified(id);
+        return [];
+      }
+      active.latest = request;
+      if (getCache<Ratings>(key(id))) setCache(key(id), undefined, 0);
+      const link = links[id];
+      const ratings: Ratings = {};
+      const imdbKey = lastKey(id, 'IMDb');
+      const previousIMDb = getCache<Rating>(imdbKey);
+      if (link?.IMDb) {
+        ratings.IMDb = previousIMDb?.id === link.IMDb.id && previousIMDb.at > link.IMDb.at
+          ? previousIMDb : link.IMDb;
+      }
+      // Record IMDb independently of any subsequent Bangumi failure.
+      if (ratings.IMDb || previousIMDb) setCache(imdbKey, ratings.IMDb, ttl * 4);
+      const bangumiKey = lastKey(id, 'Bangumi');
+      const prior = getCache<Rating>(bangumiKey);
+      if (prior && prior.id !== link?.bgm) setCache(bangumiKey, undefined, ttl * 4);
+      return [{ id, active, ratings, bangumiKey, prior, bgm: link?.bgm }];
+    });
     async function resolve() {
       while (queue.length) {
-        const id = queue.shift()!;
-        const link = links[id];
-        const ratings: Ratings = {};
-        if (link?.IMDb) ratings.IMDb = link.IMDb;
-        // A successful mapping resolves IMDb independently of Bangumi.
-        // Preserve that result even when the Bangumi request times out.
-        const imdbKey = lastKey(id, 'IMDb');
-        if (link?.IMDb || getCache<Rating>(imdbKey)) setCache(imdbKey, link?.IMDb, ttl * 4);
-        const bangumiKey = lastKey(id, 'Bangumi');
-        const prior = getCache<Rating>(bangumiKey);
-        if (prior && prior.id !== link?.bgm) setCache(bangumiKey, undefined, ttl * 4);
-        if (link?.bgm) {
+        const { id, active, ratings, bangumiKey, prior, bgm } = queue.shift()!;
+        if (active.latest > request) {
+          reuseVerified(id);
+          continue;
+        }
+        if (bgm) {
           try {
             const subject = await fetchUpstreamJson<Parameters<typeof readBangumi>[1]>(
-              'https://api.bgm.tv/v0/subjects/' + link.bgm,{headers,signal:deadline,timeoutMs:8000,cache:'no-store'});
-            ratings.Bangumi = readBangumi(link.bgm,subject);
+              'https://api.bgm.tv/v0/subjects/' + bgm,{headers,signal:deadline,timeoutMs:8000,cache:'no-store'});
+            if (active.latest > request) {
+              reuseVerified(id);
+              continue;
+            }
+            ratings.Bangumi = readBangumi(bgm,subject);
             setCache(bangumiKey, ratings.Bangumi, ttl * 4);
           } catch {
-            partial = true;
+            if (active.latest > request) {
+              reuseVerified(id);
+              continue;
+            }
+            incomplete.add(id);
             // Never keep a cached rating after a changed identifier.
-            if (prior?.id === link.bgm && prior.value!==null) ratings.Bangumi = {...prior,cached:true};
+            if (prior?.id === bgm && prior.value!==null) ratings.Bangumi = {...prior,cached:true};
             if (ratings.IMDb || ratings.Bangumi) items[id] = ratings;
             continue;
           }
         }
         items[id] = ratings;
-        setCache('external-rating:' + id,ratings,ttl);
+        setCache(key(id),ratings,ttl);
       }
     }
     await Promise.all([resolve(),resolve()]);
   } catch {
-    partial = true;
-    // The identity service failed. Preserve only previously verified mappings
-    // and their original timestamps, never a new claim of missing scores.
-    for (const id of missing) {
-      const saved:Ratings={};
-      for(const platform of ['Bangumi','IMDb'] as const){
-        const rating=getCache<Rating>(lastKey(id, platform));
-        if(rating && rating.value!==null) saved[platform]={...rating,cached:true};
-      }
-      if(saved.IMDb || saved.Bangumi) items[id]=saved;
+    // A failed mapping leaves previously verified evidence intact.
+    for (const id of missing) reuseVerified(id);
+  } finally {
+    for (const [id, active] of pending) {
+      // Another work may have delayed this response after id was resolved.
+      if (active.latest > request) reuseVerified(id);
+      if (--active.requests === 0) activeMappings.delete(id);
     }
   }
-  return { items, partial };
+  return { items, partial: incomplete.size > 0 };
 }

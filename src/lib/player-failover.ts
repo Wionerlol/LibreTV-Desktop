@@ -22,8 +22,9 @@ export function failoverCandidates(rows: Viewing[], origin: string, enabled: str
 }
 
 export function canRecover(video: Pick<HTMLVideoElement, 'paused' | 'ended' | 'seeking' | 'currentTime'>,
-  position: number, online: boolean) {
-  return online && !video.paused && !video.ended && !video.seeking &&
+  position: number, online: boolean, acceptedSuggestion = false) {
+  // Explicitly accepting a switch remains valid if the viewer pauses during preparation.
+  return online && (acceptedSuggestion || !video.paused) && !video.ended && !video.seeking &&
     Number.isFinite(position) && position > 0 && video.currentTime === position;
 }
 

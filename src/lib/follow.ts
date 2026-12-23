@@ -157,12 +157,15 @@ export function releasePlaybackAliases(entry:Entry,origins:string[],detail:Video
     .map(row=>[row.origin,row]));
   return Object.fromEntries(previous.flatMap((old,i)=>{
     const current=origins[i];
-    const prior=entry.releaseAliases?.[old] ?? old;
-    if(available.has(prior))return [];
-    const fact=facts.get(prior);
-    const number=episodeNumber(fact?.episodeLabel);
     const label=labels.get(i+1);
-    return fact && number?.episode===i+1 && label && mediaMatches(fact,{title:fact.title,proof,episodeLabel:label}) ?
-      [[current,prior]] : [];
+    if(!label)return [];
+    const prior=[old,entry.releaseAliases?.[old]].find(origin=>{
+      const fact=origin && facts.get(origin);
+      return fact && episodeNumber(fact.episodeLabel)?.episode===i+1 &&
+        mediaMatches(fact,{title:fact.title,proof,episodeLabel:label});
+    });
+    // Once the current address has its own verified fact, a previously
+    // rotated address must not keep owning the release slot.
+    return prior && !available.has(prior) ? [[current,prior]] : [];
   }));
 }

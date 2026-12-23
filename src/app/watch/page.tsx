@@ -231,7 +231,8 @@ function WatchContent() {
   [searchParams,episodes,items]);
 
   const prepare = useCallback(async (href: string, sameCut: boolean, auto = false, previous?: number,
-    verify?: () => Promise<boolean>, expectedEvidence?:string, returning=false) => {
+    verify?: (checked: NonNullable<Awaited<ReturnType<typeof verifyTransition>>>) => Promise<boolean>,
+    expectedEvidence?:string, returning=false) => {
     const params = new URL(href, location.href).searchParams;
     const target = params.get('url');
     if (!target || !params.get('origin')) return false;
@@ -281,8 +282,8 @@ function WatchContent() {
         }
         return checked;
       };
-      if(auto && !inSeries && (!verify || !await verify()))return changed();
       const before=await inspect();
+      if(auto && !inSeries && (!verify || !await verify(before)))return changed();
       // Confirm a frame can be decoded before giving up the current player.
       const resumeAt = sameCut && !original?.currentTime ? previous ?? await getRestorePosition() : undefined;
       if (controller.signal.aborted) return false;
@@ -291,7 +292,7 @@ function WatchContent() {
       const after=await inspect();
       if(after.evidence!==before.evidence || after.revision!==before.revision)return changed();
       if (controller.signal.aborted || original !== video.current || pending.current!==controller)return false;
-      if (verify && !await verify()) {
+      if (verify && !await verify(after)) {
         if(auto)return changed();
         return false;
       }
@@ -299,7 +300,7 @@ function WatchContent() {
           (auto && (!original?.ended || !useAppStore.getState().autoplayNext))) return false;
       if (auto) triedRecovery.current = false;
       point.current = { url: target, origin:after.origin, evidence:after.evidence, position: sameCut ? original?.currentTime || resumeAt : previous,
-        paused: !auto && !!original?.paused && !original.ended && !original.error && original.readyState >= 2 };
+        paused: !auto && !!original?.paused && !original.ended && !original.error && (sameCut || original.readyState >= 2) };
       if (!auto && currentUrl && current && original?.currentTime) {
         const back = new URLSearchParams(searchParams.toString());
         back.set('url', currentUrl);
@@ -477,7 +478,7 @@ function WatchContent() {
     const startup = reason === 'startup';
     const failed = () => startup
       ? canRecoverStartup(original, navigator.onLine, !!saved)
-      : !!original && (canRecover(original, buffering ? original.currentTime : position, navigator.onLine) ||
+      : !!original && (canRecover(original, buffering ? original.currentTime : position, navigator.onLine, buffering && !!accepted) ||
         (reason === 'terminal' && !!original.error && !original.seeking && !original.ended &&
           navigator.onLine && original.currentTime === position && position > 0));
     if ((!buffering && triedRecovery.current) || mode === 'trial' || !failed()) {
@@ -565,15 +566,22 @@ function WatchContent() {
           if (conflict || (!detail && !saved) || mode === 'trial') throw new Error('当前无法核实记录，请先独立播放');
 
           let linkFailed = false;
-          const changed = await prepare(href, true, false, saved?.playbackPosition, async () => {
+          let linked = true;
+          const changed = await prepare(href, true, false, saved?.playbackPosition, async (checked) => {
             const request = pending.current;
             const from = saved?.origin ?? current?.origin;
             if(!from)return false;
             if (!request || request.signal.aborted || pending.current !== request) return false;
-            try { await linkEquivalent(from, to); return true; }
+            const info = checked.detail.videoInfo;
+            try {
+              linked = await linkEquivalent(from,to,{title:info.title ?? '', proof:mediaProof(info),
+                episodeLabel:checked.detail.episodeInfo?.[checked.index]?.label});
+              return true;
+            }
             catch { linkFailed = true; return false; }
           },evidence);
           if (linkFailed) throw new Error('无法关联当前记录，请检查纠错与解绑状态，或选择独立播放');
+          if (changed && !linked) setFeedback('已按本次选定的位置切换，片源资料不足，进度将分别保存');
           return changed;
         }} />
     )}

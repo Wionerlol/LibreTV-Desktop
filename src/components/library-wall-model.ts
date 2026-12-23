@@ -13,6 +13,7 @@ export type Card = Entry & {
   batchKey?: string;
   batchTitle?: string;
   batchRow?: Viewing;
+  pendingEpisode?: number;
 };
 export const tabs = ['全部', '想看', '在看', '追更', '收藏', '已看'] as const;
 export type Filter = {
@@ -84,6 +85,8 @@ export function libraryCards(rows: Viewing[], data: Library): Card[] {
       const remaining=season.updateOrigins?.length ? new Set(pending?.map(origin=>timelines.get(origin) ?? origin)).size : undefined;
       if(remaining===0)return [];
       return [{batchKey:key,batchTitle:season.title,batchRow:bySeason.get(key),remaining,
+        pendingEpisode:pending?.length && season.releasedOrigins?.includes(pending[0]) ?
+          season.releasedOrigins.indexOf(pending[0])+1 : undefined,
         latest:season.latest,updated:season.updated,ignored:season.ignored}];
     }).sort((a,b)=>(b.updated ?? 0)-(a.updated ?? 0));
     const title = row && data.seasons?.[id] ? row.title : entry.title;
@@ -107,6 +110,21 @@ export function updateTarget(card:Card,data:Library) {
   const previous=card.row;
   return {key,entry,row,ref:row ? sourceId(row) : followSource(data,key),
     previous:previous && workKey(previous,data)===card.id && rowKey(data,previous)!==key ? previous : undefined};
+}
+
+export function homeUpdate(rows:Viewing[],data:Library,updates:Map<string,Card>,row?:Viewing,pinned=false) {
+  if(row && playbackState(rows)(row,rowEntry(data,row)).playing)return;
+  const id=row ? workKey(row,data) : pinned ? data.pin : undefined;
+  const cards=id ? [updates.get(id)] :
+    [...updates.values()].filter(card=>!data.entries[card.id]?.hidden)
+      .sort((a,b)=>(b.updated ?? 0)-(a.updated ?? 0));
+  return cards.find(card=>{
+    if(!card)return false;
+    const target=updateTarget(card,data);
+    // The normal resume action already handles a successor in the same
+    // season. For any other season, use its reminder and source reference.
+    return !!target?.ref && (!row || rowKey(data,row)!==target.key);
+  });
 }
 
 export function pendingUpdates(card: Card) {

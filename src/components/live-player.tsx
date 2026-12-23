@@ -1,6 +1,6 @@
 'use client';
 
-import { liveSession, liveStatus, releaseVideo } from './live-session';
+import { liveSession, liveStartupError, liveStatus, releaseVideo } from './live-session';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import Artplayer from 'artplayer';
 import Hls, { type HlsConfig } from 'hls.js';
@@ -405,7 +405,7 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel, channelLi
     // 15s 内未起播则提示
     const startTimer = setTimeout(() => {
       if (!playbackStarted && session.active()) {
-        setError(liveStatus(navigator.onLine) || '频道加载超时，请重试或选择其他频道');
+        setError(previous => liveStartupError(previous, navigator.onLine));
       }
     }, 15000);
 

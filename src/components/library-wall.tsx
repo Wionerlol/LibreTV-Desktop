@@ -457,13 +457,18 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
   </section>;
 }
 
-export function FollowReminder({card,library,badge=false}:{card:Card;library:Library;badge?:boolean}) {
+export function FollowReminder({card,library,badge=false,primary=false}:{
+  card:Card;library:Library;badge?:boolean;primary?:boolean;
+}) {
   const [open,setOpen]=useState(false);
   const target=updateTarget(card,library);
   if(!target)return null;
   return <>
-    <button className={badge ? 'absolute inset-x-2 top-2 truncate rounded bg-sky-700 px-2 text-sm text-white' : 'text-accent'}
-      onClick={()=>setOpen(true)}>{target.entry.title} · 更新至第 {target.entry.latest} 集</button>
+    <button className={primary ? 'rounded-full bg-white text-black font-semibold px-6 py-3' :
+      badge ? 'absolute inset-x-2 top-2 truncate rounded bg-sky-700 px-2 text-sm text-white' : 'text-accent'}
+      onClick={()=>setOpen(true)}>{primary ?
+        card.pendingEpisode ? '查找第'+card.pendingEpisode+'集片源' : '查看本季更新' :
+        target.entry.title+' · 更新至第 '+target.entry.latest+' 集'}</button>
     {open && <UpdateDetail key={target.ref} target={target} library={library} close={()=>setOpen(false)}/>}
   </>;
 }

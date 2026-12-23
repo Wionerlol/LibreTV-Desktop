@@ -290,8 +290,16 @@ function Assert-NormalExit([System.Diagnostics.Process] $Process, [string] $Prof
     Assert-Observed ($Process.WaitForExit(15000) -and $Process.ExitCode -eq 0) 'Normal close did not return exit 0'
     $events = @(Get-Events $ProfileId $Process.Id)
     Assert-Observed ($events.stage -contains 'smoke-close-requested') 'Application did not acknowledge the controller close request'
-    Assert-Observed ($events.stage -notcontains 'shutdown-deadline' -and ($events | Where-Object stage -eq 'shutdown').listenerClosed -eq $true) 'Application did not report a graceful listener close'
+    $shutdown = $events | Where-Object stage -eq 'shutdown' | Select-Object -Last 1
+    $deadline = $events | Where-Object stage -eq 'shutdown-deadline' | Select-Object -Last 1
+    $terminal = if ($deadline) { $deadline } else { $shutdown }
+    $trace = if ($null -ne $terminal.elapsedMs) {
+        " elapsed=$($terminal.elapsedMs)ms pending=[$($terminal.pendingStages -join ',')] failed=[$($terminal.failedStages -join ',')]" +
+        " sockets=$($terminal.sockets) handlers=$($terminal.handlers) app=$($terminal.appRequests) media=$($terminal.mediaRequests) downloads=$($terminal.downloads)"
+    } else { '' }
+    Assert-Observed (!$deadline -and $shutdown.listenerClosed -eq $true -and !$shutdown.failedStages.Count) "Application did not report a graceful listener close.$trace"
     Assert-Released $Process.Id
+    if ($trace -and $case -eq 'renderer-compatibility') { Write-Host "Renderer compatibility shutdown (PID $($Process.Id)):$trace" }
 }
 
 function Record-Pass([int] $MainId, [string] $Observation) {

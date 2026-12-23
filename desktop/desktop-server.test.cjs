@@ -172,13 +172,20 @@ test('shutdown waits for an admitted Next handler after the renderer socket and 
     await started.promise;
     abort.abort();
     await disconnected.promise;
-    await new Promise((resolve) => f.bridge.server.close(resolve));
-    assert.equal(f.bridge.server.listening, false);
-    const drain = f.bridge.drain().then(() => { drained = true; });
-    await wait(0);
+    const observation = Promise.withResolvers();
+    const reports = [];
+    const drain = f.bridge.drain((step) => {
+      reports.push({ step, ...f.bridge.drainStatus() });
+      if (step === 'listener-close') observation.resolve();
+    }).then(() => { drained = true; });
+    await observation.promise;
+    assert.deepEqual(reports.map(({ step }) => step), ['renderer-abort', 'listener-close']);
+    assert.equal(reports[1].listenerListening, false);
+    assert.equal(reports[1].handlers, 1);
     assert.equal(drained, false);
     finish.resolve();
     await drain;
+    assert.equal(f.bridge.drainStatus().handlers, 0);
     assert.equal(drained, true);
     await response;
   } finally {

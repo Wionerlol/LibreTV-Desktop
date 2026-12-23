@@ -1,7 +1,7 @@
 import { episodeNumber, stepEpisode } from './episode-label';
 import type { SearchResultItem, VideoDetail } from './types';
 import { seasonNumber, type Work } from './catalog';
-import { inspectMediaOrigin, mediaProof, sameDirector, readViewingState, type Viewing, type ViewingRules } from './viewing';
+import { inspectMediaOrigin, mediaEvidence, mediaProof, sameDirector, readViewingState, type Viewing, type ViewingRules } from './viewing';
 
 export function candidateId(item:SearchResultItem) {
   return JSON.stringify([item.sourceKey,item.vodId]);
@@ -46,7 +46,7 @@ export async function inspectEpisodes(sourceKey:string,vodId:string,detail:Video
       episodeUrls:detail.episodes,totalEpisodes:detail.episodes.length};
     const resolved = await inspectMediaOrigin(input, history, state.rules);
     const prior = history.find(row => row.origin === resolved.origin && (row.eligible || row.main));
-    return { ...resolved, prior, evidence: JSON.stringify([proof, episodeLabel]) };
+    return { ...resolved, prior, evidence: mediaEvidence(input) };
   }));
 }
 

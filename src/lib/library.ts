@@ -293,6 +293,11 @@ export function releaseWatched(entry:Entry,origin:string,seen:(origin:string)=>b
   return entry.episodeMarks?.[origin] ?? (seen(origin) || !!prior && entry.episodeMarks?.[prior]!==false && seen(prior));
 }
 
+function ignoredRelease(entry:Entry,index:number,snapshotLength:number) {
+  const baseline=entry.observed ?? Math.max(0,(entry.latest ?? snapshotLength)-(entry.updateOrigins?.length ?? 0));
+  return index>=baseline && index<(entry.ignored ?? 0);
+}
+
 export function pinCaughtUp(rows:Viewing[],library:Library,terminal=false) {
   const id=library.pin;
   if(!id)return false;
@@ -300,10 +305,9 @@ export function pinCaughtUp(rows:Viewing[],library:Library,terminal=false) {
   return seasons.length>0 && seasons.every(key=>{
     const entry=library.entries[key];
     const snapshot=terminal ? entry.endedOrigins : entry.releasedOrigins ?? entry.endedOrigins;
-    const baseline=entry.observed ?? Math.max(0,(entry.latest ?? snapshot?.length ?? 0)-(entry.updateOrigins?.length ?? 0));
     const finished=new Set(rows.filter(r=>r.main && r.watched && rowKey(library,r)===key).map(r=>r.origin));
     return !!snapshot?.length && snapshot.every((origin,i)=>
-      !terminal && i>=baseline && i<(entry.ignored ?? 0) ||
+      !terminal && ignoredRelease(entry,i,snapshot.length) ||
       releaseWatched(entry,origin,id=>finished.has(id)));
   });
 }
@@ -342,17 +346,26 @@ export function resumeRows(rows: Viewing[], library: Library) {
     const { playing } = state(row, entry);
     if(key===library.pin && caughtUp && !playing)return false;
     const next = row.nextOrigin && row.binding !== null && row.totalEpisodes > 1 &&
-      !(entry?.episodeMarks?.[row.nextOrigin] ?? finished.has(row.nextOrigin));
+      !(entry ? releaseWatched(entry,row.nextOrigin,id=>finished.has(id)) : finished.has(row.nextOrigin));
     const season=catalogSource(library,row);
-    const linkedSeason=season && (row.binding===undefined || row.binding==='auto') &&
-      (!row.sharedWork || row.sharedWork===sourceId(row)) && library.seasons?.[season]?.fromSource===sourceId(row);
+    const route=season ? library.seasons?.[season] : undefined;
+    const linkedSeason=route?.fromSource===sourceId(row) && (row.binding===undefined || row.binding==='auto') &&
+      (!row.sharedWork || row.sharedWork===sourceId(row));
+    const successor=linkedSeason ? library.entries[route.next] : undefined;
+    const successorOrigins=successor?.releasedOrigins ?? successor?.endedOrigins;
+    const linkedResume=linkedSeason && (!successor || !successorOrigins?.length || successorOrigins.some((origin,i)=>
+      !ignoredRelease(successor,i,successorOrigins.length) && !releaseWatched(successor,origin,id=>finished.has(id))));
+    const seriesRelease=linkedSeason && Object.entries(library.entries).some(([id,other])=>
+      id!==season && canonicalKey(library,id)===key && other.follow && (other.latest ?? 0)>(other.ignored ?? 0) &&
+      other.updateOrigins?.some(origin=>!releaseWatched(other,origin,id=>finished.has(id))));
     const release = !!entry?.follow && !!entry.latest && entry.latest > (entry.ignored ?? 0) &&
       (entry.updateOrigins?.length ? entry.updateOrigins.some(origin=>!releaseWatched(entry,origin,id=>finished.has(id))) :
         entry.latest > (row.regularCount ?? row.totalEpisodes));
     const pinnedRelease=key===library.pin && !entry?.follow && entry?.releasedOrigins?.some((origin,i)=>
       i>=Math.max(row.regularCount ?? row.totalEpisodes,entry.ignored ?? 0) &&
       !releaseWatched(entry,origin,id=>finished.has(id)));
-    return (!hidden || key === library.pin) && (playing || !entry?.watched && (next || release || pinnedRelease || linkedSeason));
+    return (!hidden || key === library.pin) && (playing ||
+      !entry?.watched && (next || release || pinnedRelease || linkedResume || seriesRelease));
   });
   // The latest unfinished title keeps the first slot. New episodes affect
   // ordering only, never the saved position or playback availability.

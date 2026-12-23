@@ -116,10 +116,10 @@ it('preserves origin, playback, correction and backup on HTTP without secure-con
 });
 
 it('links only the confirmed pair, restores the round offline, and preserves unlinks after backup',async()=>{
-  const other = {...input,sourceKey:'other'};
+  const other = {...input,sourceKey:'other',proof:{title:input.title,year:'2020'}};
   const a = await viewingOrigin(input), b = await viewingOrigin(other);
   await play(1390,'rewatch').detach();
-  await linkEquivalent(a,b);
+  await linkEquivalent(a,b,other);
   expect(await startViewing(other).restore()).toBe(1390);
   const offline = {...other,episodeUrls:[other.mediaUrl]};
   const watch = play(1390.2,'resume',offline);
@@ -138,7 +138,7 @@ it('links only the confirmed pair, restores the round offline, and preserves unl
   await play(900,'trial').detach();
   expect(await startViewing(input).restore()).toBeCloseTo(2100.2);
   await applyCorrection(await previewCorrection([b],null));
-  await expect(linkEquivalent(a,b)).rejects.toThrow('解绑');
+  await expect(linkEquivalent(a,b,other)).rejects.toThrow('解绑');
   await restoreViewing(shared,false);
   expect(await startViewing(input).restore()).toBe(1390);
   expect(await startViewing(other).restore()).toBeCloseTo(2100.2);
@@ -169,7 +169,7 @@ it('refuses to align conflicting seasons or cuts and ignores delayed callbacks a
   await applyCorrection(await previewCorrection([a],common));
   for (const bad of [{season:2},{episode:9},{cut:'加长'}]){
     await applyCorrection(await previewCorrection([b],{...common,...bad}));
-    await expect(linkEquivalent(a,b)).rejects.toThrow('不同关联');
+    await expect(linkEquivalent(a,b,other)).rejects.toThrow('不同关联');
     expect(await startViewing(other).restore()).toBe(50);
     expect(await startViewing(input).restore()).toBe(1350);
   }
@@ -506,9 +506,9 @@ it.each([0,0.25])('protects progress on first seek after %f seconds, including s
 });
 
 it.each(['trial','rewatch'] as const)('E-62 separates a linked source %s from the original position',async intent=>{
-  const other={...input,sourceKey:'alt'};
+  const other={...input,sourceKey:'alt',proof:{title:input.title,year:'2020'}};
   await play(1390,'rewatch').detach();
-  await linkEquivalent(await viewingOrigin(input),await viewingOrigin(other));
+  await linkEquivalent(await viewingOrigin(input),await viewingOrigin(other),other);
   await play(120,intent,other).detach();
   for(const media of [input,other])expect(await startViewing(media).restore()).toBe(intent==='trial'?1390:120);
   const rows=await listViewings();

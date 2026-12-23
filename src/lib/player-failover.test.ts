@@ -62,3 +62,13 @@ it('distinguishes exhausted startup failures from playable paused media and lost
   expect(canRecoverStartup(null,true,false)).toBe(false);
   expect(canRecoverStartup(null,false,true)).toBe(false);
 });
+
+it('preserves a deliberate switch while paused without enabling automatic failover', () => {
+  const video = { currentTime: 1390, paused: true, ended: false, seeking: false };
+  expect(canRecover(video, 1390, true)).toBe(false);
+  expect(canRecover(video, 1390, true, true)).toBe(true);
+  expect(canRecover(video, 1390, false, true)).toBe(false);
+  for (const change of [{ended:true}, {seeking:true}, {currentTime:0}]) {
+    expect(canRecover({...video,...change}, 1390, true, true)).toBe(false);
+  }
+});
