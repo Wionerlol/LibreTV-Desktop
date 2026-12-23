@@ -11,7 +11,7 @@ import { api } from '@/lib/client-api';
 import { viewingDb, listViewings, mediaMatches, mediaProof, type Viewing } from '@/lib/viewing';
 import { libraryCards, pendingUpdates } from './library-wall-model';
 import { atSeasonEnd, episodeLabel, episodeNumber, stepEpisode } from '@/lib/episode-label';
-import { recoverSeasonMarks, pinCaughtUp, pinComplete, rowEntry, rowKey, playbackState, resumeRows, workKey } from '@/lib/library';
+import { pinCaughtUp, reconcileViewingLibrary, rowEntry, playbackState, resumeRows, workKey } from '@/lib/library';
 import { buildWatchUrl, formatTime } from '@/lib/utils';
 import { enabledSource, useAppStore, resolveSource } from '@/lib/store';
 import { FollowReminder, LibraryWall } from './library-wall';
@@ -160,26 +160,10 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
 
   useEffect(()=>{
     if(!rows || failed) return;
-    if(recoverSeasonMarks(library,rows)!==library){
-      save(data=>recoverSeasonMarks(data,rows));
-      return;
-    }
-    const changes: Record<string,typeof library.entries[string]> = {};
-    for (const row of rows) {
-      const id = rowKey(library,row);
-      if (!row.sustained || changes[id]) continue;
-      const root=workKey(row,library);
-      const parent=library.entries[root];
-      if(parent?.hidden && row.timestamp>(parent.hiddenAt ?? Infinity))changes[root]={...parent,hidden:false};
-      const current = library.entries[id];
-      if (current && !(current.hidden && row.timestamp > (current.hiddenAt ?? Infinity))) continue;
-      changes[id] = current ? {...current,hidden:false} :
-        {title:row.title,pic:row.pic?.match(/^https?:\/\//i)?row.pic:undefined,added:row.timestamp};
-    }
-    const release = pinComplete(rows,library);
-    if(release || Object.keys(changes).length) save(data=>({...data,
-      pin:release && data.pin===library.pin ? undefined : data.pin,
-      entries:{...data.entries,...changes}}));
+    const reconcile=(data:typeof library)=>reconcileViewingLibrary(rows,data);
+    // IndexedDB can finish while the library hook still has its initial
+    // empty state. The save callback reads the current stored preferences.
+    if(reconcile(library)!==library)save(reconcile);
   },[rows,failed,library,save]);
 
   const detailItem = useMemo(()=>selected ? {sourceKey:selected.sourceKey,vodId:selected.vodId,name:selected.title,pic:selected.pic,

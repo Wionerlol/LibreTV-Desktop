@@ -308,6 +308,25 @@ export function pinCaughtUp(rows:Viewing[],library:Library,terminal=false) {
   });
 }
 
+export function reconcileViewingLibrary(rows:Viewing[],library:Library) {
+  const data=recoverSeasonMarks(library,rows);
+  const changes:Record<string,Entry>={};
+  for(const row of rows){
+    const id=rowKey(data,row);
+    if(!row.sustained || changes[id])continue;
+    const root=workKey(row,data);
+    const parent=data.entries[root];
+    if(parent?.hidden && row.timestamp>(parent.hiddenAt ?? Infinity))changes[root]={...parent,hidden:false};
+    const current=data.entries[id];
+    if(current && !(current.hidden && row.timestamp>(current.hiddenAt ?? Infinity)))continue;
+    changes[id]=current ? {...current,hidden:false} :
+      {title:row.title,pic:row.pic?.match(/^https?:\/\//i)?row.pic:undefined,added:row.timestamp};
+  }
+  const release=pinComplete(rows,data);
+  return release || Object.keys(changes).length ? {...data,pin:release ? undefined : data.pin,
+    entries:{...data.entries,...changes}} : data;
+}
+
 export function resumeRows(rows: Viewing[], library: Library) {
   const seen = new Set<string>();
   const state = playbackState(rows);

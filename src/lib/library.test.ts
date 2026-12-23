@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { libraryCards } from '@/components/library-wall-model';
-import { pinCaughtUp, pinComplete, recoverSeasonMarks, resumeRows, workKey, type Entry } from './library';
+import { emptyLibrary, pinCaughtUp, pinComplete, reconcileViewingLibrary, recoverSeasonMarks, resumeRows, workKey, type Entry } from './library';
 import type { Viewing } from './viewing';
 
 const first = { sourceKey:'a',vodId:'1',title:'电影',timeline:'t',origin:'o',
@@ -146,4 +146,17 @@ it('counts a verified previous address only in release status, while its watched
   const reset={...data,entries:{[key]:{...entry,episodeMarks:{...entry.episodeMarks,rotated:false,four:true}}}};
   expect(pinCaughtUp([row],reset)).toBe(false);
   expect(libraryCards([row],reset)[0]).toMatchObject({remaining:1});
+});
+
+it('preserves stored follow activity when playback loads before the library on a cold start',()=>{
+  const row={...resumed,watched:true,sustained:true,timestamp:100,totalEpisodes:8};
+  const key=workKey(row);
+  const entry={title:row.title,added:1,follow:true,star:true,latest:10,updateOrigins:['nine','ten']};
+  const persisted={entries:{[key]:entry},lists:[]};
+  const reconcile=(data:typeof emptyLibrary)=>reconcileViewingLibrary([row],data);
+  expect(reconcile(emptyLibrary).entries[key]).toMatchObject({added:100});
+  expect(reconcile(persisted)).toBe(persisted);
+  expect(resumeRows([row],reconcile(persisted)).current).toEqual([row]);
+  const hidden={...persisted,entries:{[key]:{...entry,hidden:true,hiddenAt:80}}};
+  expect(reconcile(hidden).entries[key]).toEqual({...hidden.entries[key],hidden:false});
 });
