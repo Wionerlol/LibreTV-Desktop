@@ -391,8 +391,24 @@ try {
         $events = Wait-Smoke $main $id
         Assert-Running $main $events
         $crashed = $main.Id
+        # Count unexpected reconnects only. Never accept or read a request.
+        $guard = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 17888)
+        $guard.ExclusiveAddressUse = $true
+        $crashClock = [Diagnostics.Stopwatch]::StartNew()
         $main.Kill()
         Assert-Observed ($main.WaitForExit(8000)) 'Force-killed Main did not exit'
+        try {
+            $guard.Start()
+            $boundMs = $crashClock.ElapsedMilliseconds
+            do {
+                Assert-Observed (!$guard.Pending()) 'Unexpected loopback reconnect after forced exit'
+                Start-Sleep -Milliseconds 50
+            } while ($crashClock.ElapsedMilliseconds - $boundMs -lt 2000)
+            Assert-Observed (!$guard.Pending()) 'Unexpected late reconnect after forced exit'
+            Write-Host "Post-crash loopback guard bound after ${boundMs}ms, zero pending connections over 2s"
+        } finally {
+            $guard.Stop()
+        }
         Assert-Released $crashed
         $main = Start-Smoke $id
         $events = Wait-Smoke $main $id

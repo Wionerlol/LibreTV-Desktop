@@ -164,11 +164,10 @@ function requestReply(send, body, headerTimeout, idleTimeout) {
   });
 }
 
-// Next's static sender waits for ServerResponse 'finish', not 'close'.
-// Keep bundled asset responses flowing if Chromium abandons the
-// request. Only the bounded renderer branch is cancelled. API/media streams
-// retain upstream cancellation and are never drained this way.
-function assetReply(request, reply, headers, signal) {
+// Next waits for 'finish' when sending assets and ending JSON responses.
+// Keep a finite reply flowing after the renderer abandons its branch.
+// Never use this for streaming APIs or media.
+function finiteReply(request, reply, headers, signal) {
   if (signal.aborted) {
     reply.resume();
     return response(502);
@@ -296,8 +295,20 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     // Closing a client socket can leave its async Next handler running.
     let mark;
     if (pathname === '/api/hot-list') {
+      // Closing the TCP client first races Next's final write. Before
+      // headers, cancel on the server side so Next sees destroyed immediately
+      // and its request signal cancels upstream. After headers, the chart JSON
+      // is already materialized and finiteReply drains it through 'finish'.
+      const signal = authority.signal;
+      const cancel = () => {
+        if (!res.headersSent) res.destroy();
+      };
+      if (signal.aborted) return res.destroy();
+      signal.addEventListener('abort', cancel, { once: true });
+      res.once('close', () => signal.removeEventListener('abort', cancel));
       const start = performance.now();
       const trace = {};
+      res.once('finish', () => mark('responseDoneMs'));
       mark = (field) => { trace[field] = Math.round(performance.now() - start); };
       chartRequests.push(trace);
       if (chartRequests.length > APP_ACTIVE_LIMIT) chartRequests.shift();
@@ -351,9 +362,10 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
       }
       // Only write the admission credential after both ends of this live TCP
       // connection have been correlated inside Main. No automatic retry.
-      admitted.set(peer, { bootstrap, cookie });
+      const chart = url.pathname === '/api/hot-list';
+      admitted.set(peer, { bootstrap, cookie, signal: chart ? signal : undefined });
       return await requestReply((resolve) => http.request({
-        hostname: HOST, port, path: url.pathname + url.search, method, signal,
+        hostname: HOST, port, path: url.pathname + url.search, method, signal: chart ? undefined : signal,
         createConnection: () => socket,
         headers: { ...headers, Host: AUTHORITY, Connection: 'close', [ADMISSION]: admission,
           ...(body ? { 'Content-Length': body.length } : {}) },
@@ -494,7 +506,9 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
         reply.destroy();
         return response(502);
       }
-      return asset ? assetReply(request, reply, headers, signal) : streamReply(request, reply, headers);
+      return asset || url.pathname === '/api/hot-list'
+        ? finiteReply(request, reply, headers, signal)
+        : streamReply(request, reply, headers);
     } catch (error) {
       reply?.destroy();
       if (error.status === 413 || error.status === 415) return response(error.status);

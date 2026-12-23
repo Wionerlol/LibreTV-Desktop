@@ -701,3 +701,36 @@ test('榜单退出诊断区分上游、连接关闭和处理器返回，不记�
   assert.ok(trace.transportErrorMs >= trace.headersMs);
   assert.equal(trace.transportDoneMs, undefined);
 });
+
+for (const started of [false, true]) {
+  test('榜单取消与 Next 返回交错时' + (started ? '已提交的有限响应可以完成' : '发送响应前同步关闭服务端'), {timeout: 4000}, async t => {
+    const ready = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let finished = false;
+    const f = await fixture(t, { routes: {
+      async '/api/hot-list'(_req, res) {
+        res.once('finish', () => { finished = true; });
+        if (started) res.write('{"items":');
+        ready.resolve(res);
+        await release.promise;
+        // Like pipeToNodeResponse, do not start writing after the socket closes.
+        if (res.destroyed) return;
+        res.end('[]}');
+      },
+    } });
+    if (!f) return;
+    const controller = new AbortController();
+    const pending = f.invoke(request('/api/hot-list', { signal: controller.signal }));
+    const res = await ready.promise;
+    if (started) await pending;
+    controller.abort();
+    const closedBeforeWrite = res.destroyed;
+    const draining = f.bridge.drain();
+    if (started) await wait(40);
+    release.resolve();
+    await Promise.all([draining, pending]);
+    assert.equal(closedBeforeWrite, !started);
+    assert.equal(finished, started);
+    assert.equal(f.bridge.drainStatus().handlers, 0);
+  });
+}
