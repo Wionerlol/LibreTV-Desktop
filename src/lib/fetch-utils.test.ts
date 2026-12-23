@@ -55,3 +55,26 @@ describe('fetchUpstream 安全跳转', () => {
     await expect(fetchUpstream(PUBLIC_URL)).rejects.toThrow(/重定向次数过多/);
   });
 });
+
+it('abandons a pending DNS check on disconnect without fetching after the late result', async () => {
+  const dns = await import('node:dns/promises');
+  let release!: () => void;
+  const resolver: { lookup(host: string, options: { all: true }): Promise<import('node:dns').LookupAddress[]> } = dns.default;
+  const lookup = vi.spyOn(resolver, 'lookup').mockImplementation(() =>
+    new Promise(resolve => { release = () => resolve([{ address:'93.184.216.34', family:4 }]); }));
+  const spy = mockFetch([]);
+  const abort = new AbortController();
+  try {
+    const result = fetchUpstream('https://fixture.invalid/list', { signal: abort.signal });
+    expect(lookup).toHaveBeenCalledOnce();
+    abort.abort();
+    await expect(Promise.race([result, new Promise(resolve => setTimeout(resolve, 100))]))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(spy).not.toHaveBeenCalled();
+  } finally {
+    release?.();
+    lookup.mockRestore();
+  }
+});

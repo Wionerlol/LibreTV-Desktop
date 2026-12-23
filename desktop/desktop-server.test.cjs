@@ -182,6 +182,7 @@ test('shutdown waits for an admitted Next handler after the renderer socket and 
     assert.deepEqual(reports.map(({ step }) => step), ['renderer-abort', 'listener-close']);
     assert.equal(reports[1].listenerListening, false);
     assert.equal(reports[1].handlers, 1);
+    assert.deepEqual(reports[1].handlerKinds, ['other-api']);
     assert.equal(drained, false);
     finish.resolve();
     await drain;

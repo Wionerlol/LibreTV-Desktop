@@ -188,7 +188,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
   const expected = Buffer.from(admission);
   const peers = new Map();
   const admitted = new WeakMap();
-  const activeHandlers = new Set();
+  const activeHandlers = new Map();
   let draining = false;
   let handleRequest;
   let localMedia;
@@ -239,7 +239,10 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     res.setHeader('Content-Security-Policy', CSP);
     // Closing a client socket can leave its async Next handler running.
     const handled = Promise.resolve().then(() => handleRequest(req, res));
-    activeHandlers.add(handled);
+    // Never include query strings, filenames or arbitrary paths in diagnostics.
+    const category = ['/api/hot-list', '/api/douban', '/api/bangumi/calendar', '/api/ratings'].includes(pathname)
+      ? pathname : pathname.startsWith('/api/') ? 'other-api' : 'page-or-asset';
+    activeHandlers.set(handled, category);
     try {
       await handled;
     } catch {
@@ -555,7 +558,8 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
 
   const drainStatus = () => ({
     listenerListening: server.listening, sockets: peers.size,
-    handlers: activeHandlers.size, appRequests: appActive, mediaRequests: mediaActive,
+    handlers: activeHandlers.size, handlerKinds: [...activeHandlers.values()],
+    appRequests: appActive, mediaRequests: mediaActive,
   });
 
   async function drain(observe = () => {}) {
@@ -566,7 +570,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     observe('renderer-abort');
     if (server.listening) await new Promise((resolve) => server.close(resolve));
     observe('listener-close');
-    await Promise.allSettled(activeHandlers);
+    await Promise.allSettled(activeHandlers.keys());
   }
 
   return { server, bindMedia: (handler) => { localMedia = handler; }, bindWindow, load, bootstrap, drain, drainStatus, enable: (handler) => { handleRequest = handler; } };
