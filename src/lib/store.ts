@@ -758,6 +758,7 @@ export const useAppStore = create<AppState>()(
             ...(imageTouched ? { imageProxyModeTouched: true } : null),
             selectedKeys: get().selectedKeys.filter((k) => !adultKeys.has(k)),
           });
+          if (patch.autoplayNext !== undefined) flushPendingPersist();
           return;
         }
         set({
@@ -765,6 +766,8 @@ export const useAppStore = create<AppState>()(
           ...(touched ? { recommendSourceTouched: true } : null),
           ...(imageTouched ? { imageProxyModeTouched: true } : null),
         });
+        // A deliberate playback-mode change must survive an immediate exit.
+        if (patch.autoplayNext !== undefined) flushPendingPersist();
       },
     }),
     {

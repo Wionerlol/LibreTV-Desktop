@@ -630,3 +630,35 @@ test('local playback stays inside an authenticated video request, with no fallba
   assert.equal(reads, 1);
   assert.ok(!h.events.some(row => row.addressed.startsWith(route)));
 });
+
+for (const phase of ['before headers', 'during body']) {
+  test('cancelled Next asset still reaches response finish ' + phase, async (t) => {
+    const started = Promise.withResolvers();
+    const unblock = Promise.withResolvers();
+    const events = [];
+    const path = '/_next/static/chunks/fixture.js';
+    const f = await fixture(t, { routes: {
+      async [path](_req, res) {
+        res.once('finish', () => events.push('finish'));
+        res.once('close', () => events.push('close'));
+        if (phase === 'during body') res.write('prefix');
+        started.resolve();
+        await unblock.promise;
+        res.end(Buffer.alloc(512 * 1024));
+      },
+    } });
+    if (!f) return;
+    const abort = new AbortController();
+    const pending = f.invoke(request(path, { signal: abort.signal }));
+    await started.promise;
+    if (phase === 'during body') await (await pending).body.cancel();
+    abort.abort();
+    const drain = f.bridge.drain();
+    await wait(25);
+    unblock.resolve();
+    await pending;
+    await drain;
+    assert.equal(events[0], 'finish');
+    assert.equal(f.bridge.drainStatus().handlers, 0);
+  });
+}

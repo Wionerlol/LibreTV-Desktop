@@ -390,3 +390,15 @@ describe('订阅整体开关', () => {
     expect(isInDisabledSubscription(store(), 'manual_0')).toBe(false);
   });
 });
+
+it('persists a manual episode choice before immediate exit even during throttled updates', () => {
+  const saved = new Map<string, string>();
+  vi.stubGlobal('localStorage', { setItem: (key: string, value: string) => saved.set(key, value) });
+  try {
+    useAppStore.setState({ autoplayNext: true });
+    store().updateSettings({ autoplayNext: false });
+    expect(JSON.parse(saved.get('libretv-settings') || '{}').state?.autoplayNext).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

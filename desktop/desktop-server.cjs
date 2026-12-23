@@ -4,7 +4,7 @@ const http = require('node:http');
 const https = require('node:https');
 const dns = require('node:dns/promises');
 const net = require('node:net');
-const { Readable } = require('node:stream');
+const { PassThrough, Readable } = require('node:stream');
 const { setTimeout: wait } = require('node:timers/promises');
 
 const HOST = '127.0.0.1';
@@ -81,6 +81,11 @@ function pathnameAllowed(method, pathname, bootstrap) {
     (method === 'DELETE' && pathname === '/api/auth');
 }
 
+function isBundledAsset(pathname) {
+  return pathname.startsWith('/_next/static/') || pathname.startsWith('/icons/') ||
+    ['/favicon.ico', '/player-poster.png', '/robots.txt'].includes(pathname);
+}
+
 function isApiPath(pathname) {
   const firstSegment = pathname.split('/', 2)[1];
   try {
@@ -155,6 +160,36 @@ function requestReply(send, body, headerTimeout, idleTimeout) {
     req.setTimeout(idleTimeout, () => req.destroy(new Error('Response stream stalled')));
     req.end(body);
   });
+}
+
+// Next's static sender waits for ServerResponse 'finish', not 'close'.
+// Keep bundled asset responses flowing if Chromium abandons the
+// request. Only the bounded renderer branch is cancelled. API/media streams
+// retain upstream cancellation and are never drained this way.
+function assetReply(request, reply, headers, signal) {
+  if (signal.aborted) {
+    reply.resume();
+    return response(502);
+  }
+  if (request.method === 'HEAD' || [204, 205, 304].includes(reply.statusCode)) {
+    return streamReply(request, reply, headers);
+  }
+  const branch = new PassThrough({ highWaterMark: STREAM_BUFFER });
+  branch.statusCode = reply.statusCode;
+  const discard = () => {
+    reply.unpipe(branch);
+    reply.resume();
+    branch.destroy();
+  };
+  signal.addEventListener('abort', discard, { once: true });
+  branch.once('close', () => {
+    signal.removeEventListener('abort', discard);
+    if (!reply.readableEnded) reply.resume();
+  });
+  reply.once('error', error => branch.destroy(error));
+  const result = streamReply(request, branch, headers);
+  reply.pipe(branch);
+  return result;
 }
 
 function streamReply(request, reply, headers) {
@@ -241,7 +276,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     const handled = Promise.resolve().then(() => handleRequest(req, res));
     // Never include query strings, filenames or arbitrary paths in diagnostics.
     const category = ['/api/hot-list', '/api/douban', '/api/bangumi/calendar', '/api/ratings'].includes(pathname)
-      ? pathname : pathname.startsWith('/api/') ? 'other-api' : 'page-or-asset';
+      ? pathname : pathname.startsWith('/api/') ? 'other-api' : isBundledAsset(pathname) ? 'bundled-asset' : 'page';
     activeHandlers.set(handled, category);
     try {
       await handled;
@@ -410,8 +445,9 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
         if (!localMedia) return response(403);
         return await localMedia(url.pathname.slice('/api/local-download/'.length), request, signal);
       }
+      const asset = isBundledAsset(url.pathname);
       reply = await localRequest(request.method, url, {
-        headers: cleanRequestHeaders(request.headers), body, cookie, signal,
+        headers: cleanRequestHeaders(request.headers), body, cookie, signal: asset ? undefined : signal,
       });
       const headers = cleanResponseHeaders(reply.headers);
       if (isApiPath(url.pathname)) {
@@ -425,7 +461,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
         reply.destroy();
         return response(502);
       }
-      return streamReply(request, reply, headers);
+      return asset ? assetReply(request, reply, headers, signal) : streamReply(request, reply, headers);
     } catch (error) {
       reply?.destroy();
       if (error.status === 413 || error.status === 415) return response(error.status);
