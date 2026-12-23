@@ -50,7 +50,7 @@ describe('cross-platform public rating snapshots',()=>{
 
   it('retains dated snapshots on outage but refuses stale scores after an ID change',async()=>{
     const prior={value:8.2,id:'311',at:123,votes:444};
-    vi.mocked(getCache).mockImplementation(key=>key.startsWith('last-') ? {Bangumi:prior} : undefined);
+    vi.mocked(getCache).mockImplementation(key=>key==='last-external-rating:Bangumi:'+ids[0] ? prior : undefined);
     vi.mocked(fetchUpstreamJson).mockRejectedValueOnce(new Error('timeout'));
     expect(await externalRatings(ids,new AbortController().signal)).toEqual({partial:true,items:{1291561:{Bangumi:{...prior,cached:true}}}});
     vi.mocked(fetchUpstreamJson).mockResolvedValueOnce({results:{bindings:[{...row,bgm:{value:'987'}}]}})
@@ -61,7 +61,7 @@ describe('cross-platform public rating snapshots',()=>{
 
 it.each(['mapping','bangumi'])('discards expired zero-vote evidence on %s timeout without mutating the cache',async service=>{
   const prior={value:null,id:'311',at:123,votes:0};
-  vi.mocked(getCache).mockImplementation(key=>key.startsWith('last-') ? {Bangumi:prior} : undefined);
+  vi.mocked(getCache).mockImplementation(key=>key==='last-external-rating:Bangumi:'+ids[0] ? prior : undefined);
   if(service==='bangumi') vi.mocked(fetchUpstreamJson).mockResolvedValueOnce({results:{bindings:[row]}});
   vi.mocked(fetchUpstreamJson).mockRejectedValueOnce(new Error('timeout'));
   const result=await externalRatings(ids,new AbortController().signal);
@@ -73,7 +73,7 @@ it.each(['mapping','bangumi'])('discards expired zero-vote evidence on %s timeou
 
 it.each(['311','312'])('honors the latest mapping across consecutive provider and mapping outages (%s)',async bgm=>{
   const prior={value:8.8,id:'311',at:123,votes:500};
-  const cache=new Map<string,unknown>([['last-external-rating:'+ids[0],{Bangumi:prior}]]);
+  const cache=new Map<string,unknown>([['last-external-rating:Bangumi:'+ids[0],prior]]);
   vi.mocked(getCache).mockImplementation(key=>cache.get(key));
   vi.mocked(setCache).mockImplementation((key,value)=>{ cache.set(key,value); });
   const signal=new AbortController().signal;
@@ -88,3 +88,47 @@ it.each(['311','312'])('honors the latest mapping across consecutive provider an
     .mockResolvedValueOnce({id:Number(bgm),type:2,rating:{score:7.5,total:100}});
   expect((await externalRatings(ids,signal)).items[ids[0]].Bangumi).toMatchObject({id:bgm,value:7.5});
 });
+
+it.each(['changed ID', 'updated snapshot', 'removed mapping', 'unchanged'] as const)(
+  'keeps the verified IMDb result across consecutive Bangumi and mapping failures (%s)',
+  async change => {
+    const cache = new Map<string, unknown>();
+    const cacheWrites = vi.mocked(setCache).mockImplementation((key, value) => { cache.set(key, value); });
+    vi.mocked(getCache).mockImplementation(key => cache.get(key));
+    const request = vi.mocked(fetchUpstreamJson);
+    const signal = new AbortController().signal;
+    const oldMapping = { ...row, score: { value: '8.8/10' } };
+    request.mockResolvedValueOnce({ results: { bindings: [oldMapping] } })
+      .mockResolvedValueOnce({ id: 311, type: 2, rating: { score: 8.1, total: 12 } });
+    const original = (await externalRatings(ids, signal)).items[ids[0]];
+    expect(original.IMDb).toMatchObject({ value: 8.8 });
+    cache.delete('external-rating:' + ids[0]);
+    cacheWrites.mockClear();
+
+    const updated = change === 'unchanged' ? oldMapping : {
+      ...oldMapping,
+      imdb: change === 'removed mapping' ? undefined : {
+        value: change === 'changed ID' ? 'tt7654321' : row.imdb.value,
+      },
+      score: { value: '7.5/10' },
+      date: { value: '2025-05-01T00:00:00Z' },
+    };
+    request.mockResolvedValueOnce({ results: { bindings: [updated] } })
+      .mockRejectedValueOnce(Error('Bangumi timeout')).mockRejectedValueOnce(Error('mapping timeout'));
+
+    const current = await externalRatings(ids, signal);
+    const retry = await externalRatings(ids, signal);
+    const expected = change === 'unchanged' ? original.IMDb : change === 'removed mapping' ? undefined : {
+      id: updated.imdb?.value,
+      value: 7.5,
+      votes: 120,
+      at: Date.parse(updated.date.value),
+    };
+    expect(current).toMatchObject({ partial: true });
+    expect(retry).toMatchObject({ partial: true });
+    expect(current.items[ids[0]].IMDb).toEqual(expected);
+    expect(retry.items[ids[0]].IMDb).toEqual(expected && { ...expected, cached: true });
+    expect(retry.items[ids[0]].Bangumi).toEqual({ ...original.Bangumi, cached: true });
+    expect(cacheWrites.mock.calls.map(([key]) => key)).not.toContain('last-external-rating:Bangumi:' + ids[0]);
+  }
+);

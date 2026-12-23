@@ -27,7 +27,7 @@ import { Icon } from '@/components/icon';
 import { useAuth } from '@/components/auth';
 import { readQuality, enabledSource, resolveSource, useAppStore } from '@/lib/store';
 import { qualityKey } from '@/lib/quality';
-import { listViewings, linkEquivalent, startViewing, viewingDb, mediaProof, resolveMediaOrigin } from '@/lib/viewing';
+import { readViewingState, listViewings, linkEquivalent, startViewing, viewingDb, mediaProof, resolveMediaOrigin } from '@/lib/viewing';
 import { readLibrary } from '@/lib/library';
 import { SeasonLink, compatibleSwitch, episodeHref, inspectEpisodes, nextSeasonHref, playbackConflict, verifyTransition } from '@/components/season-link';
 import { atSeasonEnd, episodeLabel, episodeNavigation } from '@/lib/episode-label';
@@ -198,8 +198,10 @@ function WatchContent() {
     if (mode === 'rewatch') return 0;
     if (mode==='trial') {
       if(!historical || !origin || !Number.isFinite(initial) || initial<=0)return 0;
-      const rows=await listViewings().catch(()=>[]);
-      if(await resolveMediaOrigin(input,rows)!==origin)return 0;
+      const state=await readViewingState().catch(()=>undefined);
+      if(!state)return 0;
+      const {rows,rules}=state;
+      if(await resolveMediaOrigin(input,rows,rules)!==origin)return 0;
       const prior=rows.filter(row=>row.origin===origin && row.playbackPosition===initial &&
         (!historyEvent || row.id===historyEvent));
       return prior.length===1 ? initial : 0;
@@ -630,7 +632,9 @@ function WatchContent() {
         <div className={cn('grid grid-cols-1 gap-4', episodes.length !== 1 && 'lg:grid-cols-[1fr_300px]')}>
           <div>
             <div className="isolate aspect-video bg-black rounded-lg overflow-hidden">
-              {currentUrl ? (
+              {/* Keep the existing fullscreen element across the destination
+                  lookup. An empty URL suspends decoding until identity is verified. */}
+              {currentUrl || (video.current && checkingOrigin && point.current?.origin === origin) ? (
                 <PlayerShell
                   url={currentUrl}
                   title={videoTitle}

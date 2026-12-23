@@ -16,7 +16,7 @@ import { EmptyState, ErrorState, LoadingState } from './states';
 import { useFocusTrap } from './use-focus-trap';
 import { enqueueDownload } from './download-manager';
 import { inspectEpisodes, playbackConflict } from './season-link';
-import { listViewings, viewingDb, mediaProof, type Viewing } from '@/lib/viewing';
+import { readViewingState, mediaProof, type Viewing } from '@/lib/viewing';
 import { followStatus, retryFollow } from '@/lib/follow-status';
 import { confirmedEnded, releaseSnapshot } from '@/lib/follow';
 import { markIdentities, markReleased, projectMarks, releasedSeason, type Released } from '@/lib/released';
@@ -245,12 +245,12 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
       setSpoilers(localStorage.getItem('libretv-spoilers') || 'strict');
     } catch { /* Default to strict on unavailable storage. */ }
     async function read() {
-      const rows = await listViewings();
-      const items=await inspectEpisodes(sourceKey,vodId,detail,rows,title);
+      const { rows, rules } = await readViewingState();
+      const items=await inspectEpisodes(sourceKey,vodId,detail,rows,title,rules);
       const origins=items.map(item=>item.origin);
       const trial=items.map((item,i)=>item.reused || playbackConflict(library,sourceKey,vodId,detail,i,item.prior));
       if (!active) return;
-      const bindings = (await viewingDb.rules.bulkGet(origins)).map(rule => rule?.revisions.at(-1)?.target);
+      const bindings = origins.map(origin => rules.get(origin)?.revisions.at(-1)?.target);
       const identities=await markIdentities(sourceId({sourceKey,vodId}),detail,origins,bindings);
       if (active) {
         const local = new Set(origins.filter((_,i)=>!trial[i]));

@@ -8,7 +8,7 @@ import Link from 'next/link';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
-import { viewingDb, listViewings, type Viewing } from '@/lib/viewing';
+import { viewingDb, listViewings, mediaMatches, mediaProof, type Viewing } from '@/lib/viewing';
 import { libraryCards, pendingUpdates } from './library-wall-model';
 import { atSeasonEnd, episodeLabel, episodeNumber, stepEpisode } from '@/lib/episode-label';
 import { recoverSeasonMarks, pinCaughtUp, pinComplete, rowEntry, rowKey, playbackState, resumeRows, workKey } from '@/lib/library';
@@ -62,11 +62,11 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
       const items=await inspectEpisodes(row.sourceKey,row.vodId,detail,undefined,row.title);
       const origins=items.map(item=>item.origin);
       const index = origins.indexOf(row.origin);
-      if (index < 0 || stop.aborted || playbackConflict(library,row.sourceKey,row.vodId,detail,index,row)) return null;
+      if (stop.aborted || index>=0 && playbackConflict(library,row.sourceKey,row.vodId,detail,index,row)) return null;
       const bindings = (await viewingDb.rules.bulkGet(origins)).map(rule=>rule?.revisions.at(-1)?.target);
-      const target = stepEpisode(detail,index,1,bindings);
+      const target = index>=0 ? stepEpisode(detail,index,1,bindings) : undefined;
       if(stop.aborted)return null;
-      if(!target && atSeasonEnd(detail,index,bindings)){
+      if(index>=0 && !target && atSeasonEnd(detail,index,bindings)){
         const href=await nextSeasonHref(row.sourceKey,row.vodId,stop,row.origin);
         if(!href)return null;
         const url=new URL(href,location.href).searchParams.get('url');
@@ -76,8 +76,22 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
         if(stop.aborted)return null;
         return {href,label:'下一季首集',cross:true};
       }
-      if (!target || items[target.index].reused || playbackConflict(library,row.sourceKey,row.vodId,detail,target.index,items[target.index].prior)) return null;
-      const i = target.index;
+      // A followed release can still be opened after the previous episode's
+      // URL rotated. Validate the new successor without reviving the old URL.
+      let i=target?.index ?? -1;
+      if(i<0 && index<0 && release && entry && (row.binding===undefined || row.binding==='auto')){
+        const published=entry.releasedOrigins ?? [];
+        const position=published.findIndex(origin=>entry.releaseAliases?.[origin]===row.origin);
+        const anchor=position>=0 ? origins.indexOf(published[position]) : -1;
+        const successor=anchor>=0 ? stepEpisode(detail,anchor,1,bindings) : undefined;
+        const label=detail.episodeInfo?.[anchor]?.label;
+        if(successor && !items[anchor].reused && !playbackConflict(library,row.sourceKey,row.vodId,detail,anchor,row) &&
+           mediaMatches(row,{title:detail.videoInfo.title ?? row.title,proof:mediaProof(detail.videoInfo),episodeLabel:label})){
+          const origin=origins[successor.index];
+          if(origin===published[position+1] && entry.updateOrigins?.includes(origin))i=successor.index;
+        }
+      }
+      if(i<0 || items[i].reused || playbackConflict(library,row.sourceKey,row.vodId,detail,i,items[i].prior))return null;
       if (row.nextOrigin && origins[i] !== row.nextOrigin) return null;
       const { decodePreview } = await import('./player-preview');
       await decodePreview(urls[i],0,stop,filter);

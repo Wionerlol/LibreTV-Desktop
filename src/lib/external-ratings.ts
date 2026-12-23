@@ -73,7 +73,7 @@ export async function externalRatings(ids: string[], signal: AbortSignal) {
   if (!ids.length || ids.length > 50 || !ids.every(id => numericId.test(id))) throw new Error('Invalid IDs');
   const items: Record<string,Ratings> = {};
   const missing: string[] = [];
-  const lastKnown = (id: string) => getCache<Ratings>('last-external-rating:' + id);
+  const lastKey = (id: string, platform: keyof Ratings) => 'last-external-rating:' + platform + ':' + id;
   for (const id of ids) {
     const cached = getCache<Ratings>('external-rating:' + id);
     if (cached) items[id] = cached;
@@ -94,15 +94,19 @@ export async function externalRatings(ids: string[], signal: AbortSignal) {
         const link = links[id];
         const ratings: Ratings = {};
         if (link?.IMDb) ratings.IMDb = link.IMDb;
-        // A new mapping invalidates the old subject immediately, including
-        // when both this score request and the next mapping request fail.
-        const prior = lastKnown(id)?.Bangumi;
-        if (prior && prior.id!==link?.bgm) setCache('last-external-rating:' + id,{...ratings},ttl * 4);
+        // A successful mapping resolves IMDb independently of Bangumi.
+        // Preserve that result even when the Bangumi request times out.
+        const imdbKey = lastKey(id, 'IMDb');
+        if (link?.IMDb || getCache<Rating>(imdbKey)) setCache(imdbKey, link?.IMDb, ttl * 4);
+        const bangumiKey = lastKey(id, 'Bangumi');
+        const prior = getCache<Rating>(bangumiKey);
+        if (prior && prior.id !== link?.bgm) setCache(bangumiKey, undefined, ttl * 4);
         if (link?.bgm) {
           try {
             const subject = await fetchUpstreamJson<Parameters<typeof readBangumi>[1]>(
               'https://api.bgm.tv/v0/subjects/' + link.bgm,{headers,signal:deadline,timeoutMs:8000,cache:'no-store'});
             ratings.Bangumi = readBangumi(link.bgm,subject);
+            setCache(bangumiKey, ratings.Bangumi, ttl * 4);
           } catch {
             partial = true;
             // Never keep a cached rating after a changed identifier.
@@ -113,7 +117,6 @@ export async function externalRatings(ids: string[], signal: AbortSignal) {
         }
         items[id] = ratings;
         setCache('external-rating:' + id,ratings,ttl);
-        setCache('last-external-rating:' + id,ratings,ttl * 4);
       }
     }
     await Promise.all([resolve(),resolve()]);
@@ -122,11 +125,9 @@ export async function externalRatings(ids: string[], signal: AbortSignal) {
     // The identity service failed. Preserve only previously verified mappings
     // and their original timestamps, never a new claim of missing scores.
     for (const id of missing) {
-      const prior = lastKnown(id);
-      if (!prior) continue;
       const saved:Ratings={};
       for(const platform of ['Bangumi','IMDb'] as const){
-        const rating=prior[platform];
+        const rating=getCache<Rating>(lastKey(id, platform));
         if(rating && rating.value!==null) saved[platform]={...rating,cached:true};
       }
       if(saved.IMDb || saved.Bangumi) items[id]=saved;

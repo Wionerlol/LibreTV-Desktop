@@ -7,6 +7,7 @@ export type Entry = {
   scores?: Scores; starredAt?:number; wantedAt?:number; watchedAt?:number;
   markIdentities?: Record<string,{origin:string;value:boolean}>;
   releasedOrigins?: string[]; endedOrigins?: string[];
+  releaseAliases?: Record<string,string>;
   episodeMarks?: Record<string,boolean>;
   updateOrigins?: string[]; hiddenAt?: number; ignored?: number; observed?: number; latest?: number; updated?: number;
 };
@@ -32,6 +33,8 @@ export function isLibrary(value: unknown): value is Library {
       && (e.markIdentities===undefined || !!e.markIdentities && typeof e.markIdentities==='object' && !Array.isArray(e.markIdentities) &&
         Object.entries(e.markIdentities).every(([k,v])=>/^[a-f0-9]{64}$/.test(k) && !!v && typeof v.origin==='string' && /^[a-f0-9]{64}$/.test(v.origin) && typeof v.value==='boolean'))
       && (e.releasedOrigins===undefined || Array.isArray(e.releasedOrigins) && e.releasedOrigins.every(v=>typeof v==='string' && /^[a-f0-9]{64}$/.test(v)))
+      && (e.releaseAliases===undefined || !!e.releaseAliases && typeof e.releaseAliases==='object' && !Array.isArray(e.releaseAliases) &&
+        Object.entries(e.releaseAliases).every(([k,v])=>/^[a-f0-9]{64}$/.test(k) && typeof v==='string' && /^[a-f0-9]{64}$/.test(v)))
       && (e.endedOrigins===undefined || Array.isArray(e.endedOrigins) && e.endedOrigins.every(v=>typeof v==='string' && /^[a-f0-9]{64}$/.test(v)))
       && (e.updateOrigins === undefined || Array.isArray(e.updateOrigins) && e.updateOrigins.every(v => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)))
       && (e.episodeMarks === undefined || !!e.episodeMarks && typeof e.episodeMarks==='object' &&
@@ -285,6 +288,11 @@ export function pinComplete(rows:Viewing[],library:Library) {
   return pinCaughtUp(rows,library,true);
 }
 
+export function releaseWatched(entry:Entry,origin:string,seen:(origin:string)=>boolean){
+  const prior=entry.releaseAliases?.[origin];
+  return entry.episodeMarks?.[origin] ?? (seen(origin) || !!prior && entry.episodeMarks?.[prior]!==false && seen(prior));
+}
+
 export function pinCaughtUp(rows:Viewing[],library:Library,terminal=false) {
   const id=library.pin;
   if(!id)return false;
@@ -292,8 +300,11 @@ export function pinCaughtUp(rows:Viewing[],library:Library,terminal=false) {
   return seasons.length>0 && seasons.every(key=>{
     const entry=library.entries[key];
     const snapshot=terminal ? entry.endedOrigins : entry.releasedOrigins ?? entry.endedOrigins;
-    return !!snapshot?.length && snapshot.every(origin=>
-      entry.episodeMarks?.[origin] ?? rows.some(r=>r.main && r.origin===origin && r.watched));
+    const baseline=entry.observed ?? Math.max(0,(entry.latest ?? snapshot?.length ?? 0)-(entry.updateOrigins?.length ?? 0));
+    const finished=new Set(rows.filter(r=>r.main && r.watched && rowKey(library,r)===key).map(r=>r.origin));
+    return !!snapshot?.length && snapshot.every((origin,i)=>
+      !terminal && i>=baseline && i<(entry.ignored ?? 0) ||
+      releaseWatched(entry,origin,id=>finished.has(id)));
   });
 }
 
@@ -301,6 +312,7 @@ export function resumeRows(rows: Viewing[], library: Library) {
   const seen = new Set<string>();
   const state = playbackState(rows);
   const finished = new Set(rows.filter(row=>row.main && row.watched).map(row=>row.origin));
+  const caughtUp=pinCaughtUp(rows,library);
   const current = rows.filter(row => {
     const key = workKey(row,library);
     if (!row.main || seen.has(key)) return false;
@@ -309,17 +321,18 @@ export function resumeRows(rows: Viewing[], library: Library) {
     const root = library.entries[key];
     const hidden = root?.hidden && !(row.sustained && row.timestamp > (root.hiddenAt ?? Infinity));
     const { playing } = state(row, entry);
+    if(key===library.pin && caughtUp && !playing)return false;
     const next = row.nextOrigin && row.binding !== null && row.totalEpisodes > 1 &&
       !(entry?.episodeMarks?.[row.nextOrigin] ?? finished.has(row.nextOrigin));
     const season=catalogSource(library,row);
     const linkedSeason=season && (row.binding===undefined || row.binding==='auto') &&
       (!row.sharedWork || row.sharedWork===sourceId(row)) && library.seasons?.[season]?.fromSource===sourceId(row);
     const release = !!entry?.follow && !!entry.latest && entry.latest > (entry.ignored ?? 0) &&
-      (entry.updateOrigins?.length ? entry.updateOrigins.some(origin=>!(entry.episodeMarks?.[origin] ?? finished.has(origin))) :
+      (entry.updateOrigins?.length ? entry.updateOrigins.some(origin=>!releaseWatched(entry,origin,id=>finished.has(id))) :
         entry.latest > (row.regularCount ?? row.totalEpisodes));
     const pinnedRelease=key===library.pin && !entry?.follow && entry?.releasedOrigins?.some((origin,i)=>
       i>=Math.max(row.regularCount ?? row.totalEpisodes,entry.ignored ?? 0) &&
-      !(entry.episodeMarks?.[origin] ?? finished.has(origin)));
+      !releaseWatched(entry,origin,id=>finished.has(id)));
     return (!hidden || key === library.pin) && (playing || !entry?.watched && (next || release || pinnedRelease || linkedSeason));
   });
   // The latest unfinished title keeps the first slot. New episodes affect

@@ -18,9 +18,16 @@ export function followSource(data:Library,key:string) {
 
 type Series = { count:number; ended:boolean; reversed?:boolean };
 
-// Resolve both played and unplayed seasons against the same ordered set of
-// regular episodes. The saved media still has to match its original number.
-export async function numberedSeries(row:Viewing, detail:VideoDetail, regularOrigins?:string[]):Promise<Series|undefined> {
+function releaseContinues(previous:string[]|undefined,current:string[]) {
+  if(!previous?.length || current.length<previous.length)return false;
+  const prior=new Map(previous.map((origin,i)=>[origin,i]));
+  return previous.some((origin,i)=>current[i]===origin) &&
+    current.every((origin,i)=>!prior.has(origin) || prior.get(origin)===i);
+}
+
+// A verified release list may survive a URL change. That evidence is only
+// valid for notifications, never for seeking or resuming the changed media.
+export async function numberedSeries(row:Viewing, detail:VideoDetail, regularOrigins?:string[], entry?:Entry):Promise<Series|undefined> {
   const { episodes, episodeInfo, videoInfo } = detail;
   if (row.binding !== undefined && row.binding !== 'auto' ||
       videoInfo.sourceKey !== row.sourceKey || videoInfo.title?.trim() !== row.title.trim() ||
@@ -39,7 +46,14 @@ export async function numberedSeries(row:Viewing, detail:VideoDetail, regularOri
     async()=>[],undefined,[row]).catch(()=>undefined))?.origins;
   if(!origins || origins.length!==regular.length)return;
   if(saved){
-    if(origins[number-1]!==row.origin)return;
+    const index=labels.findIndex(label=>label?.episode===number && label?.season===saved.season);
+    if(!mediaMatches(row,{title:row.title,proof:mediaProof(videoInfo),episodeLabel:episodeInfo[index]?.label}))return;
+    if(origins[number-1]!==row.origin){
+      const previous=entry?.releasedOrigins;
+      const old=previous?.[number-1];
+      if(!entry?.follow || !old || old!==row.origin && entry.releaseAliases?.[old]!==row.origin ||
+         !releaseContinues(previous,origins))return;
+    }
   }else{
     // A legacy unlabelled anchor can confirm the release count in a strict
     // forward list. It never licenses a resume or changes a media identity.
@@ -65,7 +79,7 @@ export function followChange(entry: Entry, row: Viewing, series: Series, now: nu
       return {...next,observed:series.count};
     return next;
   }
-  return { ...next, latest: series.count, updated: now };
+  return { ...next, observed: entry.observed ?? previous, latest: series.count, updated: now };
 }
 
 export function hasUpdate(entry?: Entry) {
@@ -114,10 +128,41 @@ export function observeRelease(entry:Entry,origins:string[],now:number) {
 
 // Normal detail visits can supply release evidence for a pin without
 // subscribing it or starting any additional network requests.
-export function releaseSnapshot(entry:Entry,origins:string[],ended:boolean) {
+export function releaseSnapshot(entry:Entry,origins:string[],ended:boolean,aliases?:Entry['releaseAliases']) {
   if(!origins.length || origins.length<Math.max(entry.releasedOrigins?.length ?? 0,entry.latest ?? 0,entry.ignored ?? 0,entry.observed ?? 0))return entry;
   const endedOrigins=ended ? origins : undefined;
+  const matched=Object.fromEntries(origins.flatMap((origin,i)=>{
+    const prior=aliases ? aliases[origin] : entry.releasedOrigins?.[i]===origin ? entry.releaseAliases?.[origin] : undefined;
+    return prior ? [[origin,prior]] : [];
+  }));
+  const releaseAliases=Object.keys(matched).length ? matched : undefined;
   if(JSON.stringify(entry.releasedOrigins)===JSON.stringify(origins) &&
-     JSON.stringify(entry.endedOrigins)===JSON.stringify(endedOrigins))return entry;
-  return {...entry,releasedOrigins:origins,endedOrigins};
+     JSON.stringify(entry.endedOrigins)===JSON.stringify(endedOrigins) &&
+     JSON.stringify(entry.releaseAliases)===JSON.stringify(releaseAliases))return entry;
+  return {...entry,releasedOrigins:origins,endedOrigins,releaseAliases};
+}
+
+// Keep completion evidence for the release view, scoped to this season and
+// known cut. Lookup still requires the actual old history row to exist.
+export function releasePlaybackAliases(entry:Entry,origins:string[],detail:VideoDetail,rows:Viewing[]) {
+  const previous=entry.releasedOrigins;
+  if(!previous || !releaseContinues(previous,origins))return {};
+  const labels=new Map(detail.episodeInfo?.flatMap(({label})=>{
+    const n=episodeNumber(label);
+    return n?.episode && n.season!==0 ? [[n.episode,label] as const] : [];
+  }));
+  const proof=mediaProof(detail.videoInfo);
+  const available=new Set(origins);
+  const facts=new Map(rows.filter(row=>row.main && (row.binding===undefined || row.binding==='auto'))
+    .map(row=>[row.origin,row]));
+  return Object.fromEntries(previous.flatMap((old,i)=>{
+    const current=origins[i];
+    const prior=entry.releaseAliases?.[old] ?? old;
+    if(available.has(prior))return [];
+    const fact=facts.get(prior);
+    const number=episodeNumber(fact?.episodeLabel);
+    const label=labels.get(i+1);
+    return fact && number?.episode===i+1 && label && mediaMatches(fact,{title:fact.title,proof,episodeLabel:label}) ?
+      [[current,prior]] : [];
+  }));
 }

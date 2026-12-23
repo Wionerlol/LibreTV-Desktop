@@ -19,7 +19,7 @@ vi.mock('@/lib/store',()=>({enabledSource:()=>fixture.source}));
 vi.mock('@/lib/library',async (load)=>({...await load<typeof import('@/lib/library')>(),readLibrary:()=>fixture.library}));
 vi.mock('./library-actions',()=>({useLibrary:()=>({library:fixture.library})}));
 vi.mock('@/lib/viewing', async (load)=>({...await load<typeof import('@/lib/viewing')>(),
-  listViewings:async()=>fixture.rows,viewingDb:{rules:{get:async(key:string)=>fixture.rules.get(key),bulkGet:async (keys:string[])=>keys.map(k=>fixture.rules.get(k))}}}));
+  listViewings:async()=>fixture.rows,readViewingState:async()=>({rows:fixture.rows,rules:fixture.rules}),viewingDb:{rules:{get:async(key:string)=>fixture.rules.get(key),bulkGet:async (keys:string[])=>keys.map(k=>fixture.rules.get(k))}}}));
 
 function detail(id:string) {
   return {videoInfo:{sourceKey:'a',sourceName:'A',title:'剧集 第'+id+'季'},

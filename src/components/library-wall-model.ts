@@ -1,6 +1,6 @@
 import { selectScore, compareScores, platforms, type Platform, type Scores } from '@/lib/catalog';
 import { followSource } from '@/lib/follow';
-import { canonicalKey, sourceId, rowEntry, rowKey, playbackState, workKey, type Entry, type Library } from '@/lib/library';
+import { canonicalKey, sourceId, rowEntry, rowKey, playbackState, releaseWatched, workKey, type Entry, type Library } from '@/lib/library';
 import type { Viewing } from '@/lib/viewing';
 
 export type Card = Entry & {
@@ -79,8 +79,9 @@ export function libraryCards(rows: Viewing[], data: Library): Card[] {
     const batches=group.flatMap(key=>{
       const season=data.entries[key];
       if(!season.follow || !season.latest || season.latest <= (season.ignored ?? 0))return [];
-      const batch=season.updateOrigins?.map(origin=>timelines.get(origin) ?? origin);
-      const remaining=batch?.length ? [...new Set(batch)].filter(origin=>!seen.has(origin)).length : undefined;
+      const pending=season.updateOrigins?.filter(origin=>
+        !releaseWatched(season,origin,id=>seen.has(timelines.get(id) ?? id)));
+      const remaining=season.updateOrigins?.length ? new Set(pending?.map(origin=>timelines.get(origin) ?? origin)).size : undefined;
       if(remaining===0)return [];
       return [{batchKey:key,batchTitle:season.title,batchRow:bySeason.get(key),remaining,
         latest:season.latest,updated:season.updated,ignored:season.ignored}];

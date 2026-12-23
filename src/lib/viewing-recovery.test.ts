@@ -1,0 +1,176 @@
+import { beforeEach, expect, it, vi } from 'vitest';
+import { inspectEpisodes } from './catalog-playback';
+import {
+  applyCorrection, exportViewing, listViewings, previewCorrection, removeViewing, resolveMediaOrigin,
+  restoreViewing, startViewing, undoCorrection, viewingDb, viewingOrigin,
+  type Input,
+} from './viewing';
+
+vi.mock('dexie', () => {
+  class Table {
+    rows = new Map<string, unknown>();
+    get(key: string) { return structuredClone(this.rows.get(key)); }
+    delete(key: string) { this.rows.delete(key); }
+    bulkGet(keys: string[]) { return keys.map(key => this.get(key)); }
+    put(row: { id?: string; origin: string }) { this.rows.set(row.id ?? row.origin, structuredClone(row)); }
+    add(row: { id?: string; origin: string }) { this.put(row); }
+    toArray() { return structuredClone([...this.rows.values()]); }
+    clear() { this.rows.clear(); }
+  }
+  return { default: class {
+    facts = new Table();
+    rules = new Table();
+    version() { return { stores() {} }; }
+    async transaction(...args: (() => unknown)[]) { return args.at(-1)!(); }
+  } };
+});
+
+const sourceKey = 'src';
+const vodId = '1';
+const title = '晴空 第一季';
+const cut = '原版';
+const urls = Array.from({ length: 8 }, (_, i) => 'clip-' + (i + 1));
+const label = (n: number) => 'S01E' + String(n).padStart(2, '0');
+function media(episode: number, addresses = urls, director = '甲'): Input {
+  const episodeIndex = episode - 1;
+  return {
+    sourceKey, vodId, title, pic: '', episodeIndex, totalEpisodes: addresses.length,
+    episodeLabel: label(episode), proof: { title, year: '2020', director },
+    mediaUrl: addresses[episodeIndex], episodeUrls: addresses,
+  };
+}
+
+async function play(input: Input, position: number, mode: 'rewatch' | 'trial' = 'rewatch') {
+  const video = Object.assign(new EventTarget(), {
+    currentTime: position - 0.2, paused: false, duration: 2700, playbackRate: 1, seeking: false,
+  });
+  const detach = startViewing(input, mode).attach(video as unknown as HTMLVideoElement, error => { throw error; });
+  video.currentTime = position;
+  video.dispatchEvent(new Event('timeupdate'));
+  await detach();
+}
+
+async function reset() {
+  await viewingDb.facts.clear();
+  await viewingDb.rules.clear();
+}
+
+async function importBackup(backup: Awaited<ReturnType<typeof exportViewing>>) {
+  const copy = JSON.parse(JSON.stringify(backup));
+  const preview = await restoreViewing(copy, true);
+  expect(await restoreViewing(copy, false)).toEqual(preview);
+  return preview;
+}
+
+beforeEach(reset);
+
+it.each(['kept', 'delete', 'undo', 'reimport', 'new address', 'change director'] as const)(
+  'keeps the eighth episode at 35:00 after address reuse with %s', async variant => {
+    const third = media(3);
+    const eighth = media(8);
+    const a = await viewingOrigin(third);
+    const b = await viewingOrigin(eighth);
+    for (const [input, origin, position] of [[third, a, 1390], [eighth, b, 2100]] as const) {
+      await play(input, position);
+      await applyCorrection(await previewCorrection([origin], { work: title, season: 1, episode: 8, cut }));
+    }
+    const old = (await listViewings()).find(row => row.origin === a)!;
+    const before = await exportViewing();
+    if (variant !== 'kept') {
+      const removed = await removeViewing(old.id, old.sequence);
+      const deleted = await exportViewing();
+      expect(deleted.facts.some(row => row.id === old.id)).toBe(false);
+      expect(deleted.rules.find(rule => rule.origin === a)).toEqual({
+        ...before.rules.find(rule => rule.origin === a), sourceState: 'removed',
+      });
+      if (variant === 'undo') await viewingDb.facts.add(removed);
+      if (variant === 'reimport') {
+        await reset();
+        expect((await importBackup(deleted)).invalid).toBe(0);
+      }
+    }
+    const episodes = [...urls, variant === 'new address' ? 'clip-9' : third.mediaUrl];
+    episodes[2] = 'third-new';
+    const director = variant === 'change director' ? '乙' : '甲';
+    const [ninth] = (await inspectEpisodes(sourceKey, vodId, {
+      episodes, videoInfo: { sourceKey, sourceName: '样本', title, year: '2020', director },
+      episodeInfo: episodes.map((_, i) => ({ label: label(i + 1) })),
+    })).slice(8);
+    const input = media(9, episodes, director);
+    expect(ninth.reused).toBe(variant !== 'new address');
+    expect(ninth.origin).not.toBe(a);
+    expect(ninth.origin).not.toBe(b);
+    expect(await startViewing(input).restore()).toBe(0);
+    await play(input, 240, 'trial');
+    expect(await resolveMediaOrigin(input)).toBe(ninth.origin);
+    expect(await startViewing(eighth).restore()).toBe(2100);
+  },
+);
+
+it('sets aside old address-only rules whose viewing was deleted before upgrade', async () => {
+  const third = media(3);
+  await play(third, 1390);
+  const [row] = await listViewings();
+  await applyCorrection(await previewCorrection([row.origin], { work: title, season: 1, episode: 8, cut }));
+  await viewingDb.facts.delete(row.id);
+  const released = [...urls, third.mediaUrl];
+  released[2] = 'third-new';
+  const ninth = media(9, released);
+  expect(await resolveMediaOrigin(ninth)).not.toBe(row.origin);
+  expect(await startViewing(ninth).restore()).toBe(0);
+});
+
+it('does not inherit a removed rule when a replacement address identity is reused again', async () => {
+  const original = media(3);
+  const moved = [...urls];
+  [moved[2], moved[7]] = [moved[7], moved[2]];
+  const replacement = media(8, moved);
+  await play(original, 1390);
+  await play(replacement, 2100);
+  const [row] = await listViewings();
+  expect(row.origin).not.toBe(await viewingOrigin(original));
+  await applyCorrection(await previewCorrection([row.origin], { work: title, season: 1, episode: 8, cut }));
+  await removeViewing(row.id, row.sequence);
+  const backup = await exportViewing();
+  await reset();
+  expect((await importBackup(backup)).invalid).toBe(0);
+  expect(await resolveMediaOrigin(replacement)).not.toBe(row.origin);
+  expect(await startViewing(replacement).restore()).toBe(0);
+  expect(await startViewing(original).restore()).toBe(1390);
+});
+
+it('imports an independently corrected position after a smaller backup from the same address', async () => {
+  const old = media(3);
+  const moved = [...urls];
+  [moved[2], moved[7]] = [moved[7], moved[2]];
+  const repaired = media(8, moved);
+  await play(old, 1390);
+  const [three] = await listViewings();
+  const target = { work: title, season: 1, episode: 4, cut };
+  const edit = await previewCorrection([three.origin], target);
+  await applyCorrection(edit);
+  await undoCorrection(edit.id);
+  const first = await exportViewing();
+
+  const align = await previewCorrection([three.origin], { ...target, episode: 8 });
+  await applyCorrection(align);
+  await play(repaired, 2100);
+  await undoCorrection(align.id);
+  const [eight] = await listViewings();
+  expect(eight.origin).not.toBe(three.origin);
+  await applyCorrection(await previewCorrection([eight.origin], null));
+  const full = await exportViewing();
+  for (const batched of [false, true]) {
+    await reset();
+    if (batched) expect((await importBackup(first)).added).toBe(2);
+    expect(await importBackup(full)).toEqual({
+      added: batched ? 2 : 4, existing: batched ? 2 : 0, invalid: 0, conflicts: 0,
+    });
+    expect(await importBackup(full)).toEqual({ added: 0, existing: 4, invalid: 0, conflicts: 0 });
+    expect((await listViewings()).find(row => row.origin === eight.origin)).toMatchObject({
+      binding: null, eligible: true, playbackPosition: 2100,
+    });
+    expect(await startViewing(old).restore()).toBe(1390);
+    expect(await startViewing(repaired).restore()).toBe(2100);
+  }
+});

@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { resumeRows, workKey, emptyLibrary, sourceId, type Entry } from './library';
 import { releasedSeason } from './released';
-import { releaseSnapshot, observeRelease, followChange, hasUpdate, numberedSeries, updateOrigins } from './follow';
+import { releaseSnapshot, releasePlaybackAliases, observeRelease, followChange, hasUpdate, numberedSeries, updateOrigins } from './follow';
 import { viewingOrigin, type Viewing } from './viewing';
 
 const row = { title:'剧集', sourceKey:'a', vodId:'123', episodeIndex:1,
@@ -17,7 +17,7 @@ it('keeps cancellation, trial viewing and finished seasons out of automatic foll
 
 it('only reports a later batch after dismissal and keeps the last confirmed count', () => {
   const updated = followChange(entry,row,series,2);
-  expect(updated).toEqual({...entry,follow:true,updated:2,latest:3});
+  expect(updated).toEqual({...entry,follow:true,observed:2,updated:2,latest:3});
   const ignored = {...updated,ignored:3};
   expect(hasUpdate(ignored)).toBe(false);
   expect(followChange(ignored,row,series,4)).toBe(ignored);
@@ -144,4 +144,30 @@ it('updates an unfollowed pin only from confirmed normal detail evidence',()=>{
   expect(resumeRows([watched],data(fresh)).hero).toBe(watched);
   expect(releaseSnapshot(fresh,['one','two'],true)).toBe(fresh);
   expect(resumeRows([watched],data({...fresh,ignored:3})).hero).toBeUndefined();
+});
+
+it('accepts a release URL rotation after a watched episode without transferring its viewing identity',async()=>{
+  const detail=(episodes:string[],director='王甲')=>({episodes,episodeInfo:episodes.map((_,i)=>({label:'第'+(i+1)+'集'})),
+    videoInfo:{sourceKey:'a',sourceName:'A',title:row.title,director,year:'2021'}});
+  const make=(episodes:string[])=>releasedSeason(emptyLibrary,sourceId(row),detail(episodes),async()=>[],undefined,[]);
+  const baseline=await make(['a','b','c']);
+  const watched={...row,main:true,watched:true,episodeLabel:'第3集',episodeIndex:2,totalEpisodes:3,regularCount:3,
+    proof:{director:'王甲',year:'2021'},origin:baseline.origins[2]};
+  const current=releaseSnapshot({...entry,follow:true,observed:2,latest:3,updateOrigins:[watched.origin]},baseline.origins,false);
+  const offered=detail(['a','b','new-c','d']);
+  const {origins}=await make(offered.episodes);
+  expect(await numberedSeries(watched,offered,origins)).toBeUndefined();
+  expect(await numberedSeries(watched,offered,origins,current)).toMatchObject({count:4});
+  const aliases=releasePlaybackAliases(current,origins,offered,[watched]);
+  expect(aliases).toEqual({[origins[2]]:watched.origin});
+  const snapshot=releaseSnapshot(current,origins,false,aliases);
+  expect(await numberedSeries(watched,offered,origins,snapshot)).toMatchObject({count:4});
+  expect(await numberedSeries(watched,detail(offered.episodes,'王乙'),origins,current)).toBeUndefined();
+  expect(await numberedSeries({...watched,binding:null},offered,origins,current)).toBeUndefined();
+  expect(await numberedSeries(watched,offered,[origins[1],origins[0],...origins.slice(2)],current)).toBeUndefined();
+  expect(await numberedSeries(watched,offered,['x','y','z','d'],current)).toBeUndefined();
+  expect(await numberedSeries(watched,offered,origins,{...current,follow:false})).toBeUndefined();
+  expect(releasePlaybackAliases(current,origins,offered,[{...watched,binding:null}])).toEqual({});
+  expect(snapshot.episodeMarks).toBeUndefined();
+  expect(watched.origin).not.toBe(origins[2]);
 });

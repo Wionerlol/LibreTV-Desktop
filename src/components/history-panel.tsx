@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import Link from 'next/link';
 import {
-  listViewings, viewingSessions, viewingDb, previewCorrection, applyCorrection, undoCorrection, type Viewing,
+  listViewings, viewingSessions, viewingDb, removeViewing, previewCorrection, applyCorrection, undoCorrection, type Viewing,
 } from '@/lib/viewing';
 import { api } from '@/lib/client-api';
 import { inspectEpisodes } from '@/lib/catalog-playback';
@@ -383,12 +383,7 @@ function Session({ item, all, historical }: { item: Viewing; all: Viewing[]; his
     {actions && <div className="flex flex-wrap gap-2 items-center py-2">
       <LibraryActions item={item} resumable={all.some(row=>row.main && workKey(row,library)===workKey(item,library))} />
       <button className="text-danger text-xs" onClick={() => {
-        void viewingDb.transaction('rw',viewingDb.facts,async()=>{
-          const original=await viewingDb.facts.get(item.id);
-          if(!original || original.sequence!==item.sequence)throw Error('记录已变化');
-          await viewingDb.facts.delete(item.id);
-          return original;
-        }).then(original => toast('已移除本次观看及位置', 'info', {
+        void removeViewing(item.id, item.sequence).then(original => toast('已移除本次观看及位置', 'info', {
           action: { label: '撤销', onClick: () => {
             void viewingDb.facts.add(original).catch(() => toast('记录已变化，未覆盖', 'warning'));
           } },

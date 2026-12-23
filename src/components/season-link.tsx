@@ -9,7 +9,7 @@ import { atSeasonEnd, episodeNumber } from '@/lib/episode-label';
 import { readLibrary, sourceId, type Library } from '@/lib/library';
 import { enabledSource } from '@/lib/store';
 import { buildWatchUrl } from '@/lib/utils';
-import { listViewings, mediaMatches, viewingDb, type Viewing } from '@/lib/viewing';
+import { readViewingState, mediaMatches, viewingDb, type Viewing } from '@/lib/viewing';
 import type { VideoDetail } from '@/lib/types';
 import { useLibrary } from './library-actions';
 
@@ -126,9 +126,10 @@ export async function nextSeasonHref(sourceKey:string,vodId:string,signal:AbortS
   ]);
   if(signal.aborted || original.videoInfo.sourceKey!==sourceKey || original.videoInfo.title?.trim()!==from.title.trim() ||
      detail.videoInfo.sourceKey!==dest.sourceKey || detail.videoInfo.title?.trim()!==dest.title.trim())return;
-  const rows=await listViewings();
+  const { rows, rules: snapshot } = await readViewingState();
   const [beforeItems,afterItems]=await Promise.all([
-    inspectEpisodes(sourceKey,vodId,original,rows),inspectEpisodes(dest.sourceKey,dest.vodId,detail,rows),
+    inspectEpisodes(sourceKey,vodId,original,rows,'',snapshot),
+    inspectEpisodes(dest.sourceKey,dest.vodId,detail,rows,'',snapshot),
   ]);
   if([...beforeItems,...afterItems].some(item=>item.reused))return;
   const before=beforeItems.map(item=>item.origin),after=afterItems.map(item=>item.origin);

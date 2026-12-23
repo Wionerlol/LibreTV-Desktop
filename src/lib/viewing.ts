@@ -39,7 +39,14 @@ type Facts = HistoryEntry & {
 };
 export type Viewing = Facts & { main: boolean; timeline: string; sharedWork?: string; binding?: Target };
 type Revision = { id: string; target: Target; single: boolean; shared?: { key: string; work: string } };
-type Rule = { origin: string; revisions: Revision[]; members?: string[] };
+type Rule = {
+  origin: string;
+  revisions: Revision[];
+  members?: string[];
+  sourceState?: 'confirmed-before-play' | 'removed';
+};
+
+export type ViewingRules = ReadonlyMap<string, Rule>;
 
 export const viewingDb = new Dexie('libretv-viewing') as Dexie & {
   facts: EntityTable<Facts, 'id'>;
@@ -119,9 +126,20 @@ export function mediaMatches(saved:Evidence,target:Evidence) {
 
 // Keep the original digest for compatible history and corrections. A reused
 // address gets a separate identity without rewriting existing facts or rules.
-export async function resolveMediaOrigin(input:Input,rows?:Viewing[]) {
-  const address=await viewingOrigin(input);
-  const records=(rows ?? await listViewings()).filter(r=>r.origin===address || r.address===address);
+export async function resolveMediaOrigin(input: Input, rows?: Viewing[], rules?: ViewingRules) {
+  const state = rows ? { rows, rules: rules ?? new Map() } : await readViewingState();
+  return (await inspectMediaOrigin(input, state.rows, state.rules)).origin;
+}
+
+function requiresOriginalRecord(rule?: Rule) {
+  if (!rule || rule.sourceState === 'confirmed-before-play') return false;
+  const revision = rule.revisions.at(-1);
+  return rule.sourceState === 'removed' || !!revision && (revision.target !== 'auto' || !!revision.shared);
+}
+
+export async function inspectMediaOrigin(input: Input, rows: Viewing[], rules: ViewingRules) {
+  const address = await viewingOrigin(input);
+  const records = rows.filter(r => r.origin === address || r.address === address);
   const groups=new Map<string,Viewing[]>();
   for(const row of records){
     const group=groups.get(row.origin) ?? [];
@@ -131,12 +149,17 @@ export async function resolveMediaOrigin(input:Input,rows?:Viewing[]) {
   const compatible:string[]=[];
   const confirmed:string[]=[];
   const direct=new Set<string>();
-  let original=false;
+  const unverified = (origin: string) => !groups.has(origin) && requiresOriginalRecord(rules.get(origin));
+  const result = (origin: string) => ({
+    origin,
+    raw: address,
+    reused: origin !== address && !groups.get(origin)?.some(r => r.eligible || r.main) &&
+      (unverified(address) || !!groups.get(address)?.some(r => r.eligible || r.main)),
+  });
   for(const [origin,group] of groups){
     const active=group.filter(r=>r.eligible || r.main);
     const anchors=active.length ? active : group;
     if(!anchors.length)continue;
-    if(origin===address)original=true;
     if(!matchesHistory(anchors,input))continue;
     compatible.push(origin);
     if(anchors.some(r=>mediaMatches({...r,binding:undefined},input)))direct.add(origin);
@@ -146,16 +169,22 @@ export async function resolveMediaOrigin(input:Input,rows?:Viewing[]) {
   }
   // A repaired label can also match a correction on a different record.
   // Its own recorded source label takes precedence over that inferred match.
-  if(compatible.length>1 && direct.size===1)return [...direct][0];
-  if(confirmed.length===1)return confirmed[0];
-  if(compatible.length===1)return compatible[0];
-  if(!original && !compatible.length)return address;
+  if (compatible.length > 1 && direct.size === 1) return result([...direct][0]);
+  if (confirmed.length === 1) return result(confirmed[0]);
+  if (compatible.length === 1) return result(compatible[0]);
+  if (!groups.has(address) && !unverified(address) && !compatible.length) return result(address);
   // More than one edition fits a partial response. Never fall back to
   // whichever edition happened to claim the original address first.
   const n=episodeNumber(input.episodeLabel);
   const proof=input.proof;
-  return mediaDigest(['media-v2',address,(proof?.title || input.title).trim(),
+  let origin = await mediaDigest(['media-v2',address,(proof?.title || input.title).trim(),
     n ? [n.season,n.episode] : input.episodeLabel?.trim(),proof?.year,proof?.director,cuts(input.episodeLabel,proof?.cut)]);
+  // A previously corrected replacement can itself be deleted and reused.
+  const originalReplacement = origin;
+  while (unverified(origin)) origin = await mediaDigest(['media-v2-unverified', origin]);
+  const resolved = result(origin);
+  return { ...resolved, reused: resolved.reused ||
+    origin !== originalReplacement && !groups.get(origin)?.some(r => r.eligible || r.main) };
 }
 
 // After a provider repairs a label, both its original label and the confirmed
@@ -241,9 +270,36 @@ export function viewingSessions(rows: Viewing[]) {
   return sessions;
 }
 
-export function listViewings() {
-  return viewingDb.transaction('r', viewingDb.facts, viewingDb.rules, async () =>
-    projectViewings(await viewingDb.facts.toArray(), await viewingDb.rules.toArray()));
+export function readViewingState() {
+  return viewingDb.transaction('r', viewingDb.facts, viewingDb.rules, async () => {
+    const facts = await viewingDb.facts.toArray();
+    const rules = await viewingDb.rules.toArray();
+    return { rows: projectViewings(facts, rules), rules: new Map(rules.map(rule => [rule.origin, rule])) };
+  });
+}
+
+export async function listViewings() {
+  return (await readViewingState()).rows;
+}
+
+export function removeViewing(id: string, sequence: number) {
+  return viewingDb.transaction('rw', viewingDb.rules, viewingDb.facts, async () => {
+    const original = await viewingDb.facts.get(id);
+    if (!original || original.sequence !== sequence) throw Error('记录已变化');
+    const rows = await listViewings();
+    const row = rows.find(event => event.id === id);
+    if (row) {
+      // Keep the manual decision without retaining deleted playback information.
+      // Restoring the original fact makes the decision usable again.
+      await rememberSplits(rows);
+      const rule = await viewingDb.rules.get(row.origin);
+      if (rule && !rows.some(event => event.origin === row.origin && event.id !== id)) {
+        await viewingDb.rules.put({ ...rule, sourceState: 'removed' });
+      }
+    }
+    await viewingDb.facts.delete(id);
+    return original;
+  });
 }
 
 function validBinding(b: unknown): b is Binding {
@@ -353,7 +409,8 @@ export async function linkEquivalent(from: string, to: string) {
     for (const [origin,rule] of [[from,a],[to,b]] as const) {
       const old = rule?.revisions.at(-1);
       if (old?.shared || explicit(old)) continue;
-      const next = rule ?? {origin, revisions:[]};
+      const next: Rule = rule ?? { origin, revisions: [] };
+      if (!rows.some(row => row.origin === origin)) next.sourceState = 'confirmed-before-play';
       next.revisions.push({ id, single:true, target:target ?? 'auto', shared });
       await viewingDb.rules.put(next);
     }
@@ -426,19 +483,21 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
     return nextPromise ??= resolveMediaOrigin({...input, episodeLabel:input.nextLabel, episodeIndex:i, mediaUrl:input.episodeUrls[i]});
   }
   const readOrigin = () => originPromise ??= resolveMediaOrigin(input);
-  function verify(origin:string,key:string,rows:Viewing[]) {
+  function verify(origin:string,key:string,rows:Viewing[],rule?:Rule) {
+    const group = rows.filter(row => row.origin === origin);
     if(input.expectedOrigin && input.expectedOrigin!==origin ||
        input.expectedTimeline && input.expectedTimeline!==key ||
-       !matchesHistory(rows.filter(r=>r.origin===origin && r.eligible),input))
+       !group.length && requiresOriginalRecord(rule) ||
+       !matchesHistory(group.filter(row => row.eligible),input))
       throw Error('媒体归属或时间线已变化，请重新核对');
   }
   async function previous() {
     await pendingWrites;
     const origin = await readOrigin();
-    const rule = await viewingDb.rules.get(origin);
+    const { rows, rules } = await readViewingState();
+    const rule = rules.get(origin);
     const key = rule?.revisions.at(-1)?.shared?.key ?? timeline(origin, rule?.revisions.at(-1)?.target);
-    const rows=await listViewings();
-    verify(origin,key,rows);
+    verify(origin,key,rows,rule);
     return rows.find(r => r.timeline === key &&
       (resumeEvent ? r.id === resumeEvent && r.origin === origin && r.eligible : r.main));
   }
@@ -476,7 +535,7 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
             const rows = await listViewings();
             const rule = await viewingDb.rules.get(origin);
             const key = rule?.revisions.at(-1)?.shared?.key ?? timeline(origin, rule?.revisions.at(-1)?.target);
-            verify(origin,key,rows);
+            verify(origin,key,rows,rule);
             const selected = intent === 'resume' && resumeEvent && !seeking
               ? rows.find(r => r.id === resumeEvent && r.origin === origin && r.timeline === key && r.eligible)
               : undefined;
@@ -487,7 +546,10 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
             const history = rows.filter(r => r.id !== eventId && r.round === round && r.timeline === key && r.eligible);
             const { sustained, watched } = viewingStatus(
               [...snapshot, ...history.flatMap(r => r.intervals)], duration, position, history.length);
-            const trial = intent === 'trial' || (seeking && !!prior && prior.id !== eventId &&
+            // A legacy link or a seek before the first sample can begin far
+            // from the current round without emitting a previous interval.
+            // Such a sample must qualify on its own, never on borrowed time.
+            const trial = intent === 'trial' || ((seeking || intent === 'resume') && !!prior && prior.id !== eventId &&
               Math.abs(snapshot[0][0] - prior.playbackPosition) > 3 &&
               (snapshot[0][0] < prior.playbackPosition || !viewingStatus(snapshot, duration, position).sustained));
             const eligible = !trial && (intent === 'rewatch' || sustained || !!prior &&
@@ -567,7 +629,8 @@ function validShared(value: NonNullable<Revision['shared']>) {
     return Array.isArray(pair) && pair.length === 2 && pair.every(safeText) && JSON.stringify(pair) === value.work;
   } catch { return false; }
 }
-const validRule = (rule: Rule) => validOrigin(rule?.origin) && only(rule, ['origin', 'revisions','members']) &&
+const validRule = (rule: Rule) => validOrigin(rule?.origin) && only(rule, ['origin', 'revisions', 'members', 'sourceState']) &&
+  (rule.sourceState === undefined || rule.sourceState === 'removed' || rule.sourceState === 'confirmed-before-play') &&
   (rule.members===undefined || Array.isArray(rule.members) && rule.members.every(uuid) &&
     rule.members.some(id=>id.replaceAll('-','')===rule.origin.slice(32))) && Array.isArray(rule.revisions) &&
   rule.revisions.every(r => uuid(r?.id) && only(r, ['id', 'target', 'single','shared']) &&
@@ -615,8 +678,10 @@ export async function restoreViewing(data: unknown, preview: boolean) {
   return viewingDb.transaction(preview ? 'r' : 'rw', viewingDb.rules, viewingDb.facts, async () => {
     const rules = new Map((await viewingDb.rules.toArray()).map(r => [r.origin, r]));
     const facts = new Map((await viewingDb.facts.toArray()).map(r => [r.id, r]));
-    const occupied = new Set((await listViewings()).map(r => r.timeline));
-    const localOrigins = new Set(Array.from(facts.values(), r => r.origin));
+    const localOrigins = new Set([
+      ...Array.from(facts.values(), row => row.origin),
+      ...projectViewings([...facts.values()], [...rules.values()]).map(row => row.origin),
+    ]);
     for (const rule of backup.rules) {
       if (!validRule(rule)) { counts.invalid++; continue; }
       const old = rules.get(rule.origin);
@@ -629,6 +694,8 @@ export async function restoreViewing(data: unknown, preview: boolean) {
       if (!preview) await viewingDb.rules.add(rule);
       counts.added++;
     }
+    const localIds = new Set(facts.keys());
+    const incoming: Facts[] = [];
     for (const row of backup.facts) {
       if (!validFact(row)) { counts.invalid++; continue; }
       const old = facts.get(row.id);
@@ -638,12 +705,20 @@ export async function restoreViewing(data: unknown, preview: boolean) {
         else counts.conflicts++;
         continue;
       }
-      const revision = rules.get(row.origin)?.revisions.at(-1);
-      const key = revision?.shared?.key ?? timeline(row.origin, revision?.target);
-      const record = { ...row, pic: undefined, sourceUrl: undefined, eligible: row.eligible && !occupied.has(key) };
-      facts.set(record.id, record);
-      if (!preview) await viewingDb.facts.add(record);
+      facts.set(row.id, row);
+      incoming.push(row);
       counts.added++;
+    }
+    // A backup can add a split rule and its viewing in separate imports.
+    // Compare the effective timelines only after projecting the split.
+    const projected = projectViewings([...facts.values()], [...rules.values()]);
+    const occupied = new Set(projected.filter(row => row.eligible && localIds.has(row.id)).map(row => row.timeline));
+    const keys = new Map(projected.map(row => [row.id, row.timeline]));
+    for (const row of incoming) {
+      if (!preview) await viewingDb.facts.add({
+        ...row, pic: undefined, sourceUrl: undefined,
+        eligible: row.eligible && !occupied.has(keys.get(row.id)!),
+      });
     }
     return counts;
   });

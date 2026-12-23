@@ -454,3 +454,79 @@ it('honors a legacy split rule without members even after removal of the old add
   expect(await startViewing(repaired).restore()).toBe(2100);
   expect(await startViewing(old).restore()).toBe(0);
 });
+
+it.each([1,180])('keeps the newer main position after %i seconds from an old link', async seconds => {
+  const clock=vi.spyOn(performance,'now').mockReturnValue(1000);
+  try {
+    const video=Object.assign(new EventTarget(),{currentTime:0, paused:false, duration:7200, playbackRate:1,seeking:false});
+    const advance=async (from:number,delta:number) => {
+      video.currentTime=from;
+      const detach=startViewing(input).attach(video as unknown as HTMLVideoElement, e=>{throw e;});
+      clock.mockReturnValue(performance.now()+delta*1000);
+      video.currentTime+=delta;
+      await detach();
+    };
+    await advance(0,1860);
+    await advance(1390,seconds);
+    expect(await startViewing(input).restore()).toBe(1860);
+    expect((await listViewings())[0]).toMatchObject({eligible:false,intervals:[[1390,1390+seconds]]});
+    await advance(1860,1);
+    expect(await startViewing(input).restore()).toBe(1861);
+  } finally { clock.mockRestore(); }
+});
+
+it.each([0,0.25])('protects progress on first seek after %f seconds, including stalls and source changes', async delay => {
+  const clock=vi.spyOn(performance,'now').mockReturnValue(1000);
+  try {
+    const video=Object.assign(new EventTarget(),{currentTime:0, paused:false, duration:7200, playbackRate:1,seeking:false});
+    const emit=(name:string)=>video.dispatchEvent(new Event(name));
+    const playFor=(seconds:number)=>{
+      clock.mockReturnValue(performance.now()+seconds*1000);
+      video.currentTime+=seconds;
+      emit('timeupdate');
+    };
+    const attach=(media:typeof input)=>startViewing(media).attach(video as unknown as HTMLVideoElement,e=>{throw e;});
+    const first=attach(input);
+    playFor(1390);
+    await first();
+    const second=attach(input);
+    if(delay)playFor(delay);
+    emit('seeking'); video.currentTime=3600; emit('seeked');
+    playFor(4); emit('waiting'); clock.mockReturnValue(performance.now()+60000);
+    emit('playing'); playFor(3); emit('pause'); emit('playing'); playFor(3);
+    await second();
+    const target={...input,sourceKey:'other'};
+    const trial=startViewing(target,'trial').attach(video as unknown as HTMLVideoElement,e=>{throw e;});
+    playFor(1);
+    await trial();
+    expect(await startViewing(input).restore()).toBe(1390+delay);
+    expect(await startViewing(target).restore()).toBe(0);
+    expect((await listViewings())[1]).toMatchObject({intervals:[[3600,3610]],sustained:false,eligible:false,watched:false});
+  } finally {clock.mockRestore();}
+});
+
+it.each(['trial','rewatch'] as const)('E-62 separates a linked source %s from the original position',async intent=>{
+  const other={...input,sourceKey:'alt'};
+  await play(1390,'rewatch').detach();
+  await linkEquivalent(await viewingOrigin(input),await viewingOrigin(other));
+  await play(120,intent,other).detach();
+  for(const media of [input,other])expect(await startViewing(media).restore()).toBe(intent==='trial'?1390:120);
+  const rows=await listViewings();
+  expect(rows.map(r=>r.playbackPosition)).toEqual([120,1390]);
+  expect(rows[0].main).toBe(intent==='rewatch');
+  expect(rows[1].main).toBe(intent==='trial');
+});
+
+it('imports an eligible main position even if an earlier batch only contained a trial', async()=>{
+  await play(1390,'rewatch').detach();
+  await play(120,'trial').detach();
+  const all=await exportViewing();
+  const preview={...all,facts:all.facts.filter(row=>row.intent==='trial')};
+  await viewingDb.facts.clear();
+  await restoreViewing(preview,false);
+  expect(await startViewing(input).restore()).toBe(0);
+  expect(await restoreViewing(all,true)).toEqual(await restoreViewing(all,false));
+  expect(await startViewing(input).restore()).toBe(1390);
+  expect((await restoreViewing(all,false)).existing).toBe(2);
+  expect((await listViewings()).map(row=>row.playbackPosition)).toEqual([120,1390]);
+});

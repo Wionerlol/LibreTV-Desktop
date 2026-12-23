@@ -7,7 +7,7 @@ import { api } from '@/lib/client-api';
 import { enabledSource } from '@/lib/store';
 import { projectMarks, releasedSeason } from '@/lib/released';
 import { readLibrary, rowKey, sourceId } from '@/lib/library';
-import { releaseSnapshot, confirmedEnded, followSource, observeRelease, followChange, numberedSeries, updateOrigins } from '@/lib/follow';
+import { releaseSnapshot, releasePlaybackAliases, confirmedEnded, followSource, observeRelease, followChange, numberedSeries, updateOrigins } from '@/lib/follow';
 import { followStatus, retryFollow } from '@/lib/follow-status';
 import { listViewings, viewingDb } from '@/lib/viewing';
 
@@ -48,7 +48,7 @@ export function FollowChecks() {
             const detail = await api.detail(row.vodId, source, signal);
             const link=snapshot.sources?.[sourceId(row)];
             const release=await releasedSeason(snapshot,sourceId(row),detail,bindings,undefined,rows);
-            const series = await numberedSeries(row,detail,release.origins);
+            const series = await numberedSeries(row,detail,release.origins,entry);
             if (signal.aborted || !series || enabledSource(row.sourceKey) !== source) continue;
             const origins = await updateOrigins(row, entry, detail.episodes, series.reversed, release.origins);
             if (signal.aborted || enabledSource(row.sourceKey) !== source) continue;
@@ -61,7 +61,9 @@ export function FollowChecks() {
                 !fresh || JSON.stringify(fresh)!==JSON.stringify(entry) ||
                 series.count < Math.max(fresh.observed ?? 0,fresh.latest ?? 0,fresh.ignored ?? 0)) continue;
             let next = followChange(projectMarks(fresh,release.origins,release.identities), row, series, Date.now());
-            next=releaseSnapshot(next,release.origins,series.ended);
+            const sameSeason=rows.filter(record=>record.sourceKey===row.sourceKey && record.vodId===row.vodId);
+            const aliases=releasePlaybackAliases(entry,release.origins,detail,sameSeason);
+            next=releaseSnapshot(next,release.origins,series.ended,aliases);
 
             const updated = origins && next.latest === series.count ? { ...next, updateOrigins: origins } : next;
             if (updated !== fresh && !save(data => ({ ...data, entries: { ...data.entries, [key]: updated } }))) break;

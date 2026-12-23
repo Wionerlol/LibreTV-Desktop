@@ -95,3 +95,55 @@ it('releases a manually completed pinned series only after terminal evidence, ev
   expect(pinCaughtUp([],{...data,entries:{series:{...entry,releasedOrigins:['one','two','three']}}})).toBe(false);
   expect(pinComplete([],{...data,entries:{series:{...entry,endedOrigins:['one','two']}}})).toBe(true);
 });
+
+it('lets a fully watched linked series yield the hero even when the last play was in an earlier season',()=>{
+  const a='豆瓣/1',b='豆瓣/2',c='豆瓣/3';
+  const rows=[{...resumed,title:'剧 第1季',watched:true,totalEpisodes:2,episodeLabel:'S01E02'}];
+  const [first,next,last]=[workKey(rows[0]),JSON.stringify(['a','2']),JSON.stringify(['a','3'])];
+  const entry=(season:number,origins:string[])=>({
+    title:'剧 第'+season+'季',added:1,follow:true,observed:2,releasedOrigins:origins,
+    episodeMarks:Object.fromEntries(origins.map(origin=>[origin,true])),
+  });
+  const data={pin:a,lists:[],entries:{[a]:entry(1,['one',rows[0].origin]),[b]:entry(2,['s2e1','s2e2']),
+    [c]:entry(3,['s3e1','s3e2'])},
+  sources:{[first]:{subject:a,title:'剧 第1季',manual:true},[next]:{subject:b,title:'剧 第2季',manual:true},
+    [last]:{subject:c,title:'剧 第3季',manual:true}},
+  seasons:{[a]:{fromSource:first,toSource:next,next:b},[b]:{fromSource:next,toSource:last,next:c}}};
+  expect(pinCaughtUp(rows,data)).toBe(true);
+  expect(resumeRows(rows,data).hero).toBeUndefined();
+  const third={...data.entries[c],releasedOrigins:['s3e1','s3e2','new'],updateOrigins:['new'],latest:3};
+  const fresh={...data,entries:{...data.entries,[c]:third}};
+  expect(pinCaughtUp(rows,fresh)).toBe(false);
+  expect(libraryCards(rows,fresh)[0]).toMatchObject({batchKey:c,remaining:1});
+  const ignored={...fresh,entries:{...fresh.entries,[c]:{...third,ignored:3,endedOrigins:third.releasedOrigins}}};
+  expect(pinCaughtUp(rows,ignored)).toBe(true);
+  expect(resumeRows(rows,ignored).hero).toBeUndefined();
+  expect(pinComplete(rows,ignored)).toBe(false);
+  expect(ignored.entries[c].episodeMarks.new).toBeUndefined();
+});
+
+it('ignores only the released batch when a manually watched series has no playback yet',()=>{
+  const season={title:'剧',added:1,follow:true,observed:2,ignored:4,latest:4,
+    releasedOrigins:['one','two','three','four'],episodeMarks:{one:true,two:true}};
+  const data={entries:{series:season},pin:'series',lists:[]};
+  expect(pinCaughtUp([],data)).toBe(true);
+  expect(pinComplete([],data)).toBe(false);
+  expect(pinCaughtUp([],{...data,entries:{series:{...season,episodeMarks:{one:true,two:false}}}})).toBe(false);
+  expect(pinCaughtUp([],{...data,entries:{series:{...season,releasedOrigins:[...season.releasedOrigins,'five']}}})).toBe(false);
+});
+
+it('counts a verified previous address only in release status, while its watched fact still exists',()=>{
+  const row={...resumed,origin:'old',timeline:'old',watched:true,totalEpisodes:3,regularCount:3};
+  const key=workKey(row);
+  const entry={title:row.title,added:1,follow:true,observed:2,latest:4,episodeMarks:{one:true,two:true},
+    releasedOrigins:['one','two','rotated','four'],updateOrigins:['rotated','four'],releaseAliases:{rotated:row.origin}};
+  const data={entries:{[key]:entry},pin:key,lists:[]};
+  expect(libraryCards([row],data)[0]).toMatchObject({remaining:1,watchedCount:3});
+  expect(libraryCards([],data)[0]).toMatchObject({remaining:2,watchedCount:2});
+  const caught={...data,entries:{[key]:{...entry,episodeMarks:{...entry.episodeMarks,four:true}}}};
+  expect(pinCaughtUp([row],caught)).toBe(true);
+  expect(pinCaughtUp([],caught)).toBe(false);
+  const reset={...data,entries:{[key]:{...entry,episodeMarks:{...entry.episodeMarks,rotated:false,four:true}}}};
+  expect(pinCaughtUp([row],reset)).toBe(false);
+  expect(libraryCards([row],reset)[0]).toMatchObject({remaining:1});
+});

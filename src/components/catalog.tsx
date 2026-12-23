@@ -6,7 +6,7 @@ import Link from 'next/link';
 import { episodeLabel } from '@/lib/episode-label';
 import { markIdentities, projectMarks } from '@/lib/released';
 import { clearMatch, metadataConflict, episodeFits, firstPlayable, nearby, candidateId, previousCandidate, reasonToConfirm, resolveEpisodes } from '@/lib/catalog-playback';
-import { listViewings } from '@/lib/viewing';
+import { readViewingState } from '@/lib/viewing';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { ratingOrder } from '@/lib/backup';
 import { api } from '@/lib/client-api';
@@ -456,7 +456,8 @@ function useCatalogPlayback(row:Work, checking=false) {
   const {library,failed}=useLibrary();
   const [choice,setChoice]=useState<string>();
   const [priority]=useState(()=>{try{return localStorage.getItem('libretv-source-priority');}catch{return null;}});
-  const history=useLiveQuery(()=>listViewings().catch(()=>null),[]);
+  const viewing = useLiveQuery(() => readViewingState().catch(() => null), []);
+  const history = viewing?.rows;
   const sources = [...new Set(store.selectedKeys)].filter(k => !isSourceDisabled(store,k) &&
     !isInDisabledSubscription(store,k)).map(k => resolveSource(store,k))
     .filter(s => !!s && !(s.isAdult && store.yellowFilter) && validateSourceUrl(s.url)).filter((s): s is NonNullable<typeof s> => !!s);
@@ -502,12 +503,12 @@ function useCatalogPlayback(row:Work, checking=false) {
   const season=seasonEntry(library,row.key);
   const matches = useLiveQuery(async()=>{
     if (!chosen || !detail.data || !history) return null;
-    const resolved = await resolveEpisodes(chosen,detail.data,history).catch(()=>null);
+    const resolved = await resolveEpisodes(chosen,detail.data,history,viewing?.rules).catch(()=>null);
     if(!resolved)return null;
     const identities=season?.markIdentities
       ? await markIdentities(candidateId(chosen),detail.data,resolved.origins,resolved.bindings) : undefined;
     return {...resolved,candidate:candidateId(chosen),detail:detail.data,identities};
-  },[chosen,detail.data,history,season?.markIdentities]);
+  },[chosen,detail.data,history,viewing?.rules,season?.markIdentities]);
   const validMatch = matches?.candidate === selectionKey && matches?.detail === detail.data ? matches : undefined;
   const first=detail.data && validMatch ? firstPlayable(row,detail.data,validMatch.bindings) : -1;
   const failedCandidate = !checking && !choice && !previous && !!chosen && !detail.isFetching &&

@@ -1,7 +1,7 @@
 import { episodeNumber, stepEpisode } from './episode-label';
 import type { SearchResultItem, VideoDetail } from './types';
 import { seasonNumber, type Work } from './catalog';
-import { resolveMediaOrigin, mediaProof, sameDirector, listViewings, viewingOrigin, type Viewing } from './viewing';
+import { inspectMediaOrigin, mediaProof, sameDirector, readViewingState, type Viewing, type ViewingRules } from './viewing';
 
 export function candidateId(item:SearchResultItem) {
   return JSON.stringify([item.sourceKey,item.vodId]);
@@ -36,25 +36,25 @@ export function previousCandidate(row:Work, items:SearchResultItem[], history:Vi
 
 // Keep the provider digest and the verified identity separate. A reused
 // URL can still be opened explicitly for trial, never as the old episode.
-export async function inspectEpisodes(sourceKey:string,vodId:string,detail:VideoDetail,rows?:Viewing[],fallbackTitle='') {
-  const history=rows ?? await listViewings();
+export async function inspectEpisodes(sourceKey:string,vodId:string,detail:VideoDetail,rows?:Viewing[],fallbackTitle='',rules?:ViewingRules) {
+  const state = rows ? { rows, rules: rules ?? new Map() } : await readViewingState();
+  const history = state.rows;
   const proof=mediaProof(detail.videoInfo);
   return Promise.all(detail.episodes.map(async (mediaUrl,episodeIndex)=>{
     const episodeLabel=detail.episodeInfo?.[episodeIndex]?.label;
     const input={sourceKey,vodId,title:detail.videoInfo.title || fallbackTitle,episodeIndex,mediaUrl,proof,episodeLabel,
       episodeUrls:detail.episodes,totalEpisodes:detail.episodes.length};
-    const [raw,origin]=await Promise.all([viewingOrigin(input),resolveMediaOrigin(input,history)]);
-    const prior=history.find(row=>row.origin===origin && (row.eligible || row.main));
-    const reused=raw!==origin && !prior && history.some(row=>row.origin===raw && (row.eligible || row.main));
-    return {origin,raw,prior,reused,evidence:JSON.stringify([proof,episodeLabel])};
+    const resolved = await inspectMediaOrigin(input, history, state.rules);
+    const prior = history.find(row => row.origin === resolved.origin && (row.eligible || row.main));
+    return { ...resolved, prior, evidence: JSON.stringify([proof, episodeLabel]) };
   }));
 }
 
-export async function resolveEpisodes(item:SearchResultItem, detail:VideoDetail, history:Viewing[]) {
+export async function resolveEpisodes(item:SearchResultItem, detail:VideoDetail, history:Viewing[], rules?:ViewingRules) {
   const {videoInfo} = detail;
   if (videoInfo.sourceKey!==item.sourceKey) return;
   const rows = history.filter(r=>r.sourceKey===item.sourceKey && r.vodId===item.vodId);
-  const items=await inspectEpisodes(item.sourceKey,item.vodId,detail,rows,item.name);
+  const items=await inspectEpisodes(item.sourceKey,item.vodId,detail,rows,item.name,rules);
   const origins=items.map(item=>item.origin);
   const reused=items.map(item=>item.reused);
   const records = new Map(rows.map(r=>[r.origin,r.binding]));

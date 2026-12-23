@@ -10,7 +10,9 @@ export type { DownloadOrigin } from '@/lib/download-selection';
 
 export type SavedDownload = DownloadTaskEntry & { origin?: DownloadOrigin };
 
-export function LocalPlayer({ task, selected, onBack }: { task: SavedDownload; selected?: Viewing; onBack: () => void }) {
+export function LocalPlayer({ task, selected, onBack, backLabel = '返回下载', onOnline }: {
+  task: SavedDownload; selected?: Viewing; onBack: () => void; backLabel?: string; onOnline?: () => void;
+}) {
   const video = useRef<HTMLVideoElement>(null);
   const [error, setError] = useState('');
   const [independent, setIndependent] = useState(false);
@@ -79,7 +81,8 @@ export function LocalPlayer({ task, selected, onBack }: { task: SavedDownload; s
   }, [task, selected, attempt]);
 
   return <section className="space-y-3">
-    <button className="btn-ghost" onClick={onBack}>返回下载</button>
+    <button className="btn-ghost" onClick={onBack}>{backLabel}</button>
+    {onOnline && <button className="btn-ghost" onClick={onOnline}>改用在线播放</button>}
     <h3 className="text-content">{task.title}</h3>
     {independent && <p className="text-xs text-muted">无法确认与在线版本的对应关系，本地进度单独保存。</p>}
     <video controls ref={video} className="w-full aspect-video bg-black rounded-xl" />

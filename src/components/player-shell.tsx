@@ -332,7 +332,27 @@ export function PlayerShell({
 
   /** 换集：重置每集状态并切换到新 HLS 源（不重建 ArtPlayer）。 */
   const loadEpisode = (targetUrl: string) => {
-    if (!targetUrl) return;
+    if (!targetUrl) {
+      // The new route is still being checked. Release the previous session
+      // without removing the DOM element owned by the Fullscreen API.
+      restoreCleanupRef.current?.();
+      detachViewing.current?.();
+      detachViewing.current = null;
+      recoveryRef.current?.dispose();
+      hlsRef.current?.destroy();
+      hlsRef.current = null;
+      currentMediaUrlRef.current = '';
+      playbackStartedRef.current = false;
+      setMedia(undefined);
+      setTail(undefined);
+      const video = artRef.current?.video;
+      video?.pause();
+      video?.removeAttribute('src');
+      video?.load();
+      getVideoPrefetcher().stop();
+      getNextEpisodePrefetcher().stop();
+      return;
+    }
     mediaHealthyRef.current = true;
     stalls.current = bufferingWatch();
     playbackStartedRef.current = false;
@@ -445,6 +465,7 @@ export function PlayerShell({
       reportVideoHeight();
     });
     art.on('video:error', () => {
+      if (!propsRef.current.url) return;
       mediaHealthyRef.current = false;
       // 起播阶段的 video 元素级错误（MSE/解码偶发失败）：重建一次播放链路自愈，
       // 而不是直接钉死错误遮罩——重建后视频轨重新 append，黑屏有声即可解除
@@ -459,7 +480,7 @@ export function PlayerShell({
     });
     art.on('video:timeupdate', () => {
       const remaining = art.duration - art.currentTime;
-      setTail(remaining>0 && remaining<=Math.min(240,art.duration*0.08) ? url : undefined);
+      setTail(remaining>0 && remaining<=Math.min(240,art.duration*0.08) ? propsRef.current.url : undefined);
       const now = Date.now();
       // 每 30s 续跑一次前向预取窗口（ensure 幂等，窗口未覆盖足够余量才会重建）
       if (now - lastPrefetchEnsureRef.current > 30_000) {
@@ -497,7 +518,7 @@ export function PlayerShell({
     const shortcuts = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
       // 输入框或按钮获得焦点时不劫持按键：否则空格会吞掉按钮的默认激活
-      if (e.isComposing || e.defaultPrevented || target.isContentEditable ||
+      if (!propsRef.current.url || e.isComposing || e.defaultPrevented || target.isContentEditable ||
         target.closest('select, [role=dialog], [role=slider]')) return;
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.closest('button')) return;
       const current = artRef.current;
@@ -654,6 +675,7 @@ export function PlayerShell({
     <div className="relative w-full h-full">
       <div ref={containerRef} className="w-full h-full" style={{ WebkitTouchCallout: 'none' }} />
       {surface && createPortal(<>
+      {!url && <div className="absolute inset-0 z-[110] grid place-items-center bg-black text-white" role="status">正在核对片源…</div>}
       {overlay}
       {tail===url && autoMode==='progressive' && nextAction && !showSettings &&
         <button className="absolute bottom-16 right-4 z-30 rounded-lg px-4 py-2 bg-black/80 text-white"
