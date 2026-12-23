@@ -58,11 +58,15 @@ async function prepareIntegrationFixtures(profile) {
       return [name, bytes];
     }));
     const files = Object.fromEntries(entries.filter(Boolean));
+    // Distinct episode URLs, identical audited test bytes. Never serve an arbitrary path.
+    if (files['clip.m3u8']) {
+      for (const number of [9,10,11]) files['episode-' + number + '.m3u8'] = files['clip.m3u8'];
+    }
     const names = Object.keys(checkedFixtures).filter((name) => name !== 'sources.json');
     return {
       sources: files['sources.json'] ? JSON.parse(files['sources.json'].toString('utf8')) : null,
       media: names.every((name) => files[name])
-        ? new Map(names.map((name) => [mediaPrefix + name, files[name]])) : null,
+        ? new Map([...names, 'episode-9.m3u8', 'episode-10.m3u8', 'episode-11.m3u8'].map((name) => [mediaPrefix + name, files[name]])) : null,
     };
   } catch {
     return { sources: null, media: null, error: 'INTEGRATION_FIXTURE_INVALID' };
@@ -78,25 +82,42 @@ function serveIntegrationMedia(fixture, request, response) {
     'Content-Length': bytes.length,
     'Cache-Control': 'no-store',
   });
-  response.end(request.method === 'HEAD' ? undefined : bytes);
+  // Keep the last synthetic manifest in flight through several video
+  // frames. This short overlap check does not establish long-load limits.
+  if (request.method === 'GET' && request.url === mediaPrefix + 'episode-10.m3u8') {
+    const timer = setTimeout(() => response.end(bytes), 700);
+    response.once('close', () => clearTimeout(timer));
+  } else response.end(request.method === 'HEAD' ? undefined : bytes);
   return true;
 }
 
 function createIntegrationSaveDialog(profile) {
   verifySmokeProfile(profile);
+  let directory;
+  let cancelled = false;
   return {
-    async showSaveDialog() {
-      const folder = await fs.mkdtemp(path.join(profile, outputPrefix));
-      return { canceled: false, filePath: path.join(folder, videoFile) };
+    async showSaveDialog(_window, { defaultPath }) {
+      // The renderer never controls any part of a path. The final fixture
+      // cancels once and then attempts to overwrite a known existing file.
+      const episode = / S01E(08|09|10|11)\.mp4$/.exec(defaultPath)?.[1];
+      if (!episode) throw new Error('Unexpected fixture name');
+      if (episode === '11' && !cancelled) {
+        cancelled = true;
+        return { canceled: true };
+      }
+      directory ??= fs.mkdtemp(path.join(profile, outputPrefix));
+      const folder = await directory;
+      const name = episode === '08' ? videoFile : episode === '10' ? 'ten.mp4' : 'nine.mp4';
+      return { canceled: false, filePath: path.join(folder, name) };
     },
   };
 }
 
-async function inspectDownload(profile) {
+async function inspectDownload(profile, name = videoFile) {
   const folders = (await fs.readdir(profile, { withFileTypes: true }))
     .filter((entry) => entry.isDirectory() && entry.name.startsWith(outputPrefix));
   if (folders.length !== 1) return null;
-  const bytes = await readContainedFile(path.join(profile, folders[0].name), videoFile, maxOutputBytes);
+  const bytes = await readContainedFile(path.join(profile, folders[0].name), name, maxOutputBytes);
   if (!bytes || bytes.length < 1024 || bytes.toString('ascii', 4, 8) !== 'ftyp') return null;
   return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
 }
@@ -218,7 +239,20 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
     localStorage.setItem(libraryKey, JSON.stringify(library));
     return { rows:facts.length };
   };
-  const getDownload = async () => (await readDatabase('downloads')).find((item) => item.title === title);
+  const tasks = async () => (await readDatabase('downloads')).filter(item => item.origin?.vodId === vodId);
+  const episodeTitle = n => title + ' S01E' + String(n).padStart(2, '0');
+  const getDownload = async () => (await tasks()).find(item => item.title === episodeTitle(8));
+  const batchIds = async () => {
+    const entries = await tasks();
+    if (entries.some(item => item.status === 'error')) throw new Error('批量下载任务失败');
+    if (entries.length !== 3) return;
+    const receipts = await window.libretvDownloads.reconcile();
+    const ids = [8,9,10].map(n => entries.find(item => item.title === episodeTitle(n) &&
+      item.origin.episodeIndex === n-8 && item.origin.episodeLabel === episodeTitle(n).slice(-6) &&
+      item.status === 'completed')?.id);
+    if (new Set(ids).size === 3 && ids.every(id => id &&
+        receipts.some(r => r.taskId === id && r.status === 'completed'))) return ids;
+  };
   const getRecords = async () => {
     const download = await getDownload();
     const facts = (await readDatabase('facts', 'libretv-viewing')).filter(item =>
@@ -270,6 +304,11 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       return { history: observed.history, progress: observed.progress, download: Boolean(observed.download) };
     }, previous.history && previous.progress && previous.downloadSha256 && previous.sources ? 'PASS' : 'PARTIAL',
     '复查上一轮实际写入的观看、进度、源设置和下载状态');
+    if (previous.batch) await run('batch-restart', async () => {
+      const ids = await eventually(batchIds);
+      if (JSON.stringify(ids) !== JSON.stringify(previous.batch)) throw new Error('批量任务身份变化');
+      return { completed: ids.length };
+    }, 'PASS', '重启后核对 8、9、10 集下载记录与原生回执。');
     if (previous.replay) await run('rewatch-restart',async()=>{
       const hero = await eventually(()=>document.querySelector('.home-hero')?.textContent.includes(movie)
         && document.querySelector('.home-hero'));
@@ -295,7 +334,11 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
         if ((await fetch('/api/detail?id=offline-check')).status !== 503)
           throw new Error('未确认测试包已阻断在线接口');
         window.dispatchEvent(new CustomEvent('libretv:show-download-manager'));
-        (await eventually(() => button('本地播放'))).click();
+        const card = await eventually(() => Array.from(document.querySelectorAll('.card')).find(item =>
+          item.textContent.includes(episodeTitle(8)) && button('本地播放', item)));
+        const group = card.closest('details');
+        if (group && !group.open) group.querySelector('summary').click();
+        button('本地播放', card).click();
         const video = await eventually(() => document.querySelector('video[src^="/api/local-download/"]'));
         await eventually(() => {
           if (video.error) throw new Error('本地视频错误 ' + video.error.code);
@@ -375,7 +418,8 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       const params = JSON.parse(url.searchParams.get('source') || '{}');
       if (params.url !== source.url) throw new Error('详情源身份不符');
       hits.detail += 1;
-      return Response.json({ episodes: [playlistURL], episodeInfo: [{ label: '第1集' }],
+      return Response.json({ episodes: [playlistURL, ...[9,10,11].map(n => new URL('episode-' + n + '.m3u8', playlistURL).href)],
+        episodeInfo: [8,9,10,11].map(n => ({ label: episodeTitle(n).slice(-6) })),
         videoInfo: { title, cover, desc: '合成测试画面', sourceKey: params.key, sourceName: source.name } });
     }
     return nativeFetch.call(this, input, init);
@@ -440,6 +484,26 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
         throw new Error(stage + '超时（合成搜索请求 ' + hits.search + '，合成详情请求 ' + hits.detail + '）');
       }
     };
+    const picker = () => document.querySelector('[role="dialog"][aria-label="确认下载"]');
+    const manager = () => document.querySelector('[role="dialog"][aria-label="下载管理"]');
+    const closeManager = async () => {
+      button('关闭', await eventually(manager)).click();
+      await eventually(() => !manager() && !picker());
+    };
+    const range = async (existing) => {
+      const panel = await eventually(picker);
+      button('接下来 3 集', panel).click();
+      await eventually(() => panel.querySelectorAll('li').length === 3);
+      const rows = [...panel.querySelectorAll('li')];
+      for (const [i,n] of [8,9,10].entries()) {
+        if (!rows[i].textContent.includes(episodeTitle(n)) ||
+            rows[i].textContent.includes('已有文件或任务') !== existing.includes(n)) {
+          throw new Error('下载预览集号或去重异常');
+        }
+      }
+      if (!panel.textContent.includes('选中 3 项，新增 ' + (3-existing.length) + ' 项')) throw new Error('选集数量异常');
+      return panel;
+    };
     const searched = await run('vod-search-ui', async () => {
       const field = await searchWait('等待搜索框', () => document.querySelector('input[aria-label="搜索影片"]'));
       setText(field, title);
@@ -453,10 +517,23 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
           item.getAttribute('aria-label')?.includes(title) || item.textContent.includes(title));
       });
       card.click();
-      const modal = await searchWait('等待详情对话框', () => Array.from(document.querySelectorAll('[role="dialog"]')).find((item) =>
+      let modal = await searchWait('等待详情对话框', () => Array.from(document.querySelectorAll('[role="dialog"]')).find((item) =>
+        item.getAttribute('aria-label')?.includes(title)));
+      await run('batch-detail', async () => {
+        (await eventually(() => {
+          const trigger = button('下载', modal);
+          return trigger && !trigger.disabled && trigger;
+        })).click();
+        button('取消', await range([])).click();
+        await eventually(() => !picker() && !manager());
+        if ((await tasks()).length) throw new Error('取消后有任务');
+        return { cancelled: true };
+      }, 'PASS', '详情选 8–10，取消后无任务。');
+      if (!modal.isConnected || !modal.querySelector('button')) card.click();
+      modal = await searchWait('重新打开详情', () => Array.from(document.querySelectorAll('[role="dialog"]')).find(item =>
         item.getAttribute('aria-label')?.includes(title)));
       const episode = await searchWait('等待合成剧集', () => Array.from(modal.querySelectorAll('button')).find((item) =>
-        /^(?:立即播放|1|第\s*1\s*集|合成第一集)$/.test(item.textContent.trim())));
+        /^S01E08$/.test(item.textContent.trim())));
       if (hits.search === 0 || hits.detail === 0) throw new Error('缺少搜索或详情请求观察');
       episode.click();
       await searchWait('等待进入播放页', () => location.pathname === '/watch');
@@ -465,6 +542,7 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
     note('vod-search', searched ? 'PARTIAL' : 'FAIL',
       '应用搜索和详情响应使用夹具。真实上游、换源和续播仍需独立验证。');
 
+    let batch;
     if (searched) {
       const fault = (code) => Object.assign(new Error(code), { code });
       const waitStage = (code, probe, timeout) => eventually(probe, timeout).catch((error) => {
@@ -503,6 +581,11 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
           return video.currentTime > 0.15 && video.videoWidth > 0;
         });
         await waitStage('MEDIA_FACT_TIMEOUT', async () => (await getRecords()).progress);
+        // The library only includes sustained plays. A single progress tick
+        // does not establish that the episode is eligible for the wall.
+        await waitStage('MEDIA_SUSTAINED_TIMEOUT', async () =>
+          (await readDatabase('facts','libretv-viewing')).some(item =>
+            item.vodId === vodId && item.episodeIndex === 0 && item.sustained && item.eligible));
         const duration = video.duration;
         const seekTime = duration / 2;
         video.currentTime = seekTime;
@@ -532,10 +615,37 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
         if (task?.status === 'error') throw fault('DOWNLOAD_TASK_ERROR');
         return task;
       };
+      const single = async (number) => {
+        button('下载本集').click();
+        const panel = await eventually(picker);
+        button('清空', panel).click();
+        await eventually(() => !panel.querySelector('li'));
+        panel.querySelector('[title="' + episodeTitle(number) + '"]').click();
+        await eventually(() => panel.querySelector('li')?.textContent.includes(episodeTitle(number)));
+        button('开始下载', panel).click();
+        await eventually(manager);
+      };
+      await run('batch-preflight', async () => {
+        await single(9);
+        await eventually(async () => (await tasks()).some(item => item.title === episodeTitle(9) && item.status === 'completed'),14000);
+        await closeManager();
+        for (const message of ['已取消下载','尚不存在的目标文件']) {
+          await single(11);
+          await eventually(() => document.body.innerText.includes(message));
+          if ((await tasks()).length !== 1) throw fault('UNEXPECTED_QUEUED_DOWNLOAD');
+          await closeManager();
+        }
+        return { existing: 9, cancelled: true, collisionRejected: true };
+      }, 'PASS', '播放器实际下载第 9 集。模拟保存框取消及重名选择均无新任务。');
+      let playbackStart;
       await run('native-download', async () => {
         const trigger = await waitStage('DOWNLOAD_BUTTON_TIMEOUT', () => button('下载本集'));
         beforeDownload = mediaRequests('fetch');
         trigger.click();
+        await range([9]);
+        video.muted = true;
+        await video.play();
+        playbackStart = video.currentTime;
         (await waitStage('DOWNLOAD_CONFIRM_TIMEOUT', () => button('开始下载'))).click();
         await waitStage('DOWNLOAD_QUEUE_TIMEOUT', readTask);
         const completed = await waitStage('DOWNLOAD_COMPLETE_TIMEOUT', async () => {
@@ -548,11 +658,37 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
         }
         return { ...downloadMetrics(), completed: true };
       }, 'PASS', '下载按钮经过生产下载器、IPC 和磁盘写入，原生完成回执可核对', downloadMetrics);
+      await run('batch-download', async () => {
+        batch = await eventually(batchIds,14000);
+        const overlapMs = Math.round((video.currentTime - playbackStart) * 1000);
+        video.pause();
+        if (!(overlapMs > 100)) throw fault('NO_SHORT_PLAYBACK_PROGRESS');
+        await closeManager();
+        return { completed: batch.length, overlapMs };
+      }, 'PASS', '播放器选 8–10，跳过已存 9，三个任务均有原生回执。');
+      if (batch) await run('batch-library', async () => {
+        document.querySelector('a[aria-label="回首页"]').click();
+        (await eventually(() => document.querySelector('a[href="/?view=library"]'))).click();
+        const wall = await eventually(() => document.querySelector('section[aria-label="我的片库"]'));
+        button('管理',wall).click();
+        (await eventually(() => [...wall.querySelectorAll('article button[aria-pressed]')].find(el => el.textContent.includes(title)))).click();
+        (await eventually(() => {
+          const trigger = button('批量下载',wall);
+          return trigger && !trigger.disabled && trigger;
+        })).click();
+        (await eventually(() => button('选择下载范围',wall))).click();
+        const panel = await range([8,9,10]);
+        if (!button('开始下载',panel).disabled) throw fault('DUPLICATE_BATCH_ENABLED');
+        button('取消',panel).click();
+        await eventually(() => !picker());
+        if (JSON.stringify(await batchIds()) !== JSON.stringify(batch)) throw fault('BATCH_CHANGED');
+        return { skipped: 3 };
+      }, 'PASS', '片库管理重新选 8–10，三项均已有记录，未重复下载。');
     } else {
       note('media-playback', 'NOT RUN', '未进入合成播放页面');
       note('native-download', 'NOT RUN', '未进入合成播放页面');
     }
-    const observed = { ...(await getRecords()), sources: imported, presets };
+    const observed = { ...(await getRecords()), sources: imported, presets, batch };
     if (observed.history) observed.replay = await run('rewatch-seed',seedReplay,'PASS','隔离配置写入已看、重看、续播和试播样本。');
     return { checks, observed };
   } finally {
@@ -851,11 +987,29 @@ async function observeBusiness(window, log, { profile, phase, origin, fixture })
           download.detail += '。文件已读回并计算 SHA-256。';
         }
       }
+      if (observed.observed.batch) {
+        const extra = await Promise.all(['nine.mp4','ten.mp4'].map(name => inspectDownload(profile,name)));
+        if (!output || extra.some(file => !file)) throw new Error('Missing batch output');
+        observed.observed.extraHashes = extra.map(file => file.sha256);
+        const batch = observed.checks.find(check => check.name === 'batch-download');
+        if (batch?.status === 'PASS') Object.assign(batch.metrics, {
+          nineSha256: extra[0].sha256, tenSha256: extra[1].sha256,
+          nineBytes: extra[0].bytes.length, tenBytes: extra[1].bytes.length,
+        });
+      }
       await fs.writeFile(path.join(profile, 'acceptance-observed.json'), JSON.stringify(observed.observed), { flag: 'wx' });
       const controls = await fs.lstat(path.join(profile, 'acceptance-fixtures', 'mp4-controls')).catch(() => null);
       if (output || controls) observed.checks.push(...await observeVisibleMp4(window, profile, output, log));
     } else if (phase === 'restart' && args.previous?.downloadSha256) {
       const output = await inspectDownload(profile);
+      if (args.previous.batch) {
+        const extra = await Promise.all(['nine.mp4','ten.mp4'].map(name => inspectDownload(profile,name)));
+        if (extra.some((file,i) => !file || file.sha256 !== args.previous.extraHashes?.[i])) {
+          const batch = observed.checks.find(check => check.name === 'batch-restart');
+          if (batch) Object.assign(batch, { status:'FAIL', detail:'重启后批量文件摘要不符' });
+          throw new Error('Batch output changed');
+        }
+      }
       const persistence = observed.checks.find((check) => check.name === 'business-persistence');
       if (output?.sha256 !== args.previous.downloadSha256) {
         persistence.status = 'FAIL';

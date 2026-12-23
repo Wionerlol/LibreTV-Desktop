@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { libraryCards } from '@/components/library-wall-model';
-import { resumeRows, workKey, type Entry } from './library';
+import { pinComplete, recoverSeasonMarks, resumeRows, workKey, type Entry } from './library';
 import type { Viewing } from './viewing';
 
 const first = { sourceKey:'a',vodId:'1',title:'电影',timeline:'t',origin:'o',
@@ -55,4 +55,34 @@ it('retains the end-of-episode handoff until the real next episode is finished o
   expect(resumeRows([{...episode,binding:null}],data).hero).toBeUndefined();
   expect(resumeRows([{...episode,nextOrigin:undefined}],data).hero).toBeUndefined();
   expect(check([episode],{watched:false,episodeMarks:{next:true}}).result.hero).toBeUndefined();
+});
+
+it('keeps the pinned ongoing first episode, promotes a confirmed regular release despite SP, and requires all episodes to unpin',()=>{
+  const row={...resumed,watched:true,regularCount:1};
+  const key=workKey(row), pin='豆瓣/1';
+  const entry={title:'剧',added:1,follow:true};
+  const data={pin,sources:{[key]:{subject:pin,title:'剧',manual:true,proof:{title:'剧',isTv:true}}},lists:[],entries:{[pin]:entry}};
+  expect(pinComplete([row],data)).toBe(false);
+  expect(resumeRows([row],data).hero).toBeUndefined();
+  const newer={...row,totalEpisodes:2};
+  const update={...entry,latest:2,updateOrigins:['two'],endedOrigins:[row.origin,'two']};
+  const after={...data,entries:{[pin]:update}};
+  expect(resumeRows([newer],after).hero).toBe(newer);
+  expect(pinComplete([newer],after)).toBe(false);
+  expect(pinComplete([newer],{...after,entries:{[pin]:{...update,episodeMarks:{two:true}}}})).toBe(true);
+  expect(pinComplete([{...row,regularCount:undefined}],{pin:key,entries:{[key]:{title:'电影',added:1}},lists:[]})).toBe(true);
+});
+
+it('recovers legacy per-origin marks without copying ambiguous totals across seasons',()=>{
+  const row={...resumed,origin:'a'.repeat(64)};
+  const ref=workKey(row), a='豆瓣/1',b='豆瓣/2';
+  const data={sources:{[ref]:{subject:b,title:'剧',manual:true}},seasons:{[a]:{fromSource:'other',toSource:ref,next:b}},
+    lists:[],entries:{[a]:{title:'剧',added:1,observed:8,episodeMarks:{[row.origin]:true}},[b]:{title:'剧2',added:2}}};
+  expect(resumeRows([row],data).current).toEqual([]);
+  const upgraded=recoverSeasonMarks(data,[row]);
+  expect(upgraded.entries[b].episodeMarks?.[row.origin]).toBe(true);
+  expect(upgraded.entries[b].observed).toBeUndefined();
+  expect(upgraded.entries[a].observed).toBe(8);
+  expect(data.entries[a].episodeMarks[row.origin]).toBe(true);
+  expect(resumeRows([row],{...upgraded,seasons:{}}).current).toEqual([]);
 });

@@ -52,9 +52,21 @@ describe('cross-platform public rating snapshots',()=>{
     const prior={value:8.2,id:'311',at:123,votes:444};
     vi.mocked(getCache).mockImplementation(key=>key.startsWith('last-') ? {Bangumi:prior} : undefined);
     vi.mocked(fetchUpstreamJson).mockRejectedValueOnce(new Error('timeout'));
-    expect(await externalRatings(ids,new AbortController().signal)).toEqual({partial:true,items:{1291561:{Bangumi:prior}}});
+    expect(await externalRatings(ids,new AbortController().signal)).toEqual({partial:true,items:{1291561:{Bangumi:{...prior,cached:true}}}});
     vi.mocked(fetchUpstreamJson).mockResolvedValueOnce({results:{bindings:[{...row,bgm:{value:'987'}}]}})
       .mockRejectedValueOnce(new Error('timeout'));
     expect((await externalRatings(ids,new AbortController().signal)).items[ids[0]].Bangumi).toBeUndefined();
   });
+});
+
+it.each(['mapping','bangumi'])('discards expired zero-vote evidence on %s timeout without mutating the cache',async service=>{
+  const prior={value:null,id:'311',at:123,votes:0};
+  vi.mocked(getCache).mockImplementation(key=>key.startsWith('last-') ? {Bangumi:prior} : undefined);
+  if(service==='bangumi') vi.mocked(fetchUpstreamJson).mockResolvedValueOnce({results:{bindings:[row]}});
+  vi.mocked(fetchUpstreamJson).mockRejectedValueOnce(new Error('timeout'));
+  const result=await externalRatings(ids,new AbortController().signal);
+  expect(result.partial).toBe(true);
+  expect(result.items[ids[0]]?.Bangumi).toBeUndefined();
+  if(service==='bangumi')expect(result.items[ids[0]].IMDb?.value).toBe(8.4);
+  expect(prior).toEqual({value:null,id:'311',at:123,votes:0});
 });

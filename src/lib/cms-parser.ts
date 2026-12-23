@@ -86,9 +86,34 @@ export function parseDetail(
   if (episodes.length === 0) {
     episodes = extractM3u8FromText(String(vod.vod_content ?? ''));
   }
+  // A provider may include per-episode metadata. Require a unique exact
+  // label or URL, since the playable line can be reordered or replaced.
+  const extras = Array.isArray(vod.episodeInfo) ? vod.episodeInfo : Array.isArray(vod.vod_episodes) ? vod.vod_episodes : [];
+  const unique = new Map<string,Record<string,unknown>|null>();
+  for(const extra of extras){
+    if(!extra || typeof extra!=='object')continue;
+    const key=extra.url ? 'url:'+extra.url : 'label:'+extra.label;
+    unique.set(key,unique.has(key) ? null : extra);
+  }
+  const seen=new Set<string>(),duplicates=new Set<string>();
+  for(const {label,url} of group)for(const key of ['label:'+label,'url:'+url]){
+    if(seen.has(key))duplicates.add(key);
+    seen.add(key);
+  }
+  const metadata = group.map(({label,url})=>{
+    const key=unique.has('url:'+url) ? 'url:'+url : 'label:'+label;
+    const extra=unique.get(key);
+    if(!extra || duplicates.has(key) || extra.label && extra.label!==label)return {label};
+    const {image,description,duration}=extra;
+    return {label,
+      ...(typeof image==='string' && /^https?:\/\//i.test(image) ? {image} : {}),
+      ...(typeof description==='string' ? {description:description.trim().slice(0,4096)} : {}),
+      ...(typeof duration==='number' && Number.isSafeInteger(duration) && duration>0 ? {duration} : {}),
+    };
+  });
   return {
     episodes,
-    episodeInfo: group.length ? group.map(({ label }) => ({ label })) : undefined,
+    episodeInfo: group.length ? metadata : undefined,
     videoInfo: {
       title: str(vod.vod_name),
       cover: str(vod.vod_pic),

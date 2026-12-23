@@ -17,6 +17,7 @@ interface DoubanRawSubject {
   title: string;
   cover: string;
   rate?: unknown;
+  summary?: string;
   url?: string;
 }
 
@@ -80,6 +81,7 @@ export async function fetchDoubanRecommend(
     id: s.id,
     title: s.title,
     cover: s.cover,
+    ...(typeof s.summary==='string' && s.summary.trim() ? {summary:s.summary.trim().slice(0,2000)} : {}),
     ...readDoubanRating(s.rate),
     retrieved: Date.now(),
     isTv: type === 'tv',
@@ -89,7 +91,7 @@ export async function fetchDoubanRecommend(
   return items;
 }
 
-type Subject = Pick<DoubanItem, 'id'|'year'|'region'|'genre'|'rating'|'isTv'|'directors'|'cast'|'retrieved'|'ratingUnknown'>;
+type Subject = Pick<DoubanItem, 'id'|'year'|'region'|'genre'|'rating'|'isTv'|'directors'|'cast'|'summary'|'retrieved'|'ratingUnknown'>;
 
 function yearOf(value: unknown) {
   const n = Number(value);
@@ -118,6 +120,7 @@ export function readSubject(id: string, data: Record<string,unknown>): Subject {
     region:typeof data.region === 'string' ? data.region.split(/\s*\/\s*/).join(' / ') || undefined : undefined,
     directors:names(data.directors), cast:names(data.actors),
     isTv:data.subtype === 'TV' ? true : data.subtype === 'Movie' ? false : undefined,
+    ...(typeof data.summary==='string' && data.summary.trim() ? {summary:data.summary.trim().slice(0,2000)} : {}),
     ...readDoubanRating(data.rate),
     retrieved: Date.now(),
   };

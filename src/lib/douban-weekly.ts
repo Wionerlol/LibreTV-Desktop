@@ -51,6 +51,7 @@ interface DoubanWeeklyRaw {
   year?: string | number;
   rating_count?: number;
   rank?: number;
+  summary?: string;
   card_subtitle?: string;
   genres?: string[];
   regions?: string[];
@@ -84,6 +85,7 @@ export function doubanWeeklyToItem(raw: DoubanWeeklyRaw, isTv: boolean): DoubanI
   const region = Array.isArray(raw.regions) && raw.regions.filter(g => typeof g === 'string').join(' / ');
   return {
     ...(Number.isInteger(year) && year > 1800 && year < 3000 ? { year } : {}),
+    ...(typeof raw.summary==='string' && raw.summary.trim() ? {summary:raw.summary.trim().slice(0,2000)} : {}),
     ...(raw.rating_count && Number.isSafeInteger(raw.rating_count) && raw.rating_count > 0 && rating ? { votes: raw.rating_count } : {}),
     ...(raw.rank && Number.isSafeInteger(raw.rank) && raw.rank > 0 ? { rank: raw.rank } : {}),
     ...(knownLayout && fields[1] && fields[2] ? {

@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from 'react';
 import { useQueries, useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
 import { episodeLabel } from '@/lib/episode-label';
+import { markIdentities, projectMarks } from '@/lib/released';
 import { clearMatch, metadataConflict, episodeFits, firstPlayable, nearby, candidateId, previousCandidate, reasonToConfirm, resolveEpisodes } from '@/lib/catalog-playback';
 import { listViewings } from '@/lib/viewing';
 import { useLiveQuery } from 'dexie-react-hooks';
@@ -12,7 +13,7 @@ import { api } from '@/lib/client-api';
 import { readQuality, useAppStore, isSourceDisabled, isInDisabledSubscription, resolveSource } from '@/lib/store';
 import { buildWatchUrl, formatTime, validateSourceUrl } from '@/lib/utils';
 import {
-  charts, channels, mergeSubject, cachedWork, withRatings, ratingBatches, type RatingBatch, restoreChart, seriesTitle, sortDiscovery, type Bookmark, type Sort, matchRating, selectScore, platforms, asWork,
+  charts, channels, uniqueWorks, mergeSubject, cachedWork, withRatings, ratingBatches, type RatingBatch, restoreChart, seriesTitle, sortDiscovery, type Bookmark, type Sort, matchRating, selectScore, platforms, asWork,
   type Feed, type Filter, type Platform, type Work,
 } from '@/lib/catalog';
 import { seasonEntry, catalogSource, rememberMatch } from '@/lib/library';
@@ -105,15 +106,32 @@ function Browse({ view, query, onSearch }: Props) {
     queryKey: ['catalog', feed.type, feed.tag, feed.type==='movie' ? pages : 1],
     queryFn: ({ signal }: {signal: AbortSignal}) => fetchFeed(feed, signal,pages),
     enabled, staleTime: 600_000, gcTime: 3600_000,
-    retry: false, refetchOnWindowFocus: false, refetchOnMount: false,
+    retry: false, refetchOnWindowFocus: false, refetchOnMount: feed.type==='weekly',
+    refetchInterval:isChart && !overview ? 600_000 : false as const,
   })) });
   const works = useQuery({
     queryKey:['works',query],queryFn:({signal})=>findWorks(query,signal),
     enabled: enabled && view==='search' && !!query.trim(),retry:false, staleTime:600_000,
   });
-  const data = view==='search' ? works.data ?? [] : results.flatMap(r=>r.isError ? r.data?.map(cachedWork) ?? [] : r.data ?? []);
-  const raw = [...new Map(data.map(r=>[r.key,r])).values()];
-  const incomplete = overview ? [] : raw.filter(r=>r.provider==='豆瓣' && (!r.genre || !r.region || !r.year));
+  // Keep the visible edition stable when a shared query changes in the
+  // background. Only an explicit refresh accepts a new order or period.
+  const activeChart=isChart && chart>=0;
+  const liveRows=activeChart ? results[0]?.data : undefined, fetchingRows=results[0]?.isFetching;
+  const [snapshot,setSnapshot]=useState<{chart:number;pages:number;rows:Work[]}>();
+  const visible=snapshot?.chart===chart && snapshot.pages===pages && activeChart ? snapshot.rows : undefined;
+  const pendingOrder=!!visible && !!liveRows && (visible.length!==liveRows.length ||
+    visible.some((row,i)=>row.key!==liveRows[i]?.key || row.period!==liveRows[i]?.period || row.rank!==liveRows[i]?.rank));
+  const chartRows=pendingOrder ? visible : liveRows;
+  useEffect(()=>{
+    if(!activeChart){ setSnapshot(undefined); return; }
+    if(!fetchingRows && chartRows && visible!==chartRows)setSnapshot({chart,pages,rows:chartRows});
+  },[activeChart,chart,pages,chartRows,visible,fetchingRows]);
+  const data = view==='search' ? (works.isError ? works.data?.map(row=>cachedWork(row,works.errorUpdatedAt)) : works.data) ?? [] : results.flatMap(r=>{
+    const rows=activeChart ? chartRows : r.data;
+    return r.isError ? rows?.map(row=>cachedWork(row,r.errorUpdatedAt)) ?? [] : rows ?? [];
+  });
+  const raw = uniqueWorks(data);
+  const incomplete = overview ? [] : raw.filter(r=>r.provider==='豆瓣' && (!r.genre || !r.region || !r.year || (lists.includes(chart) && !r.summary)));
   const subjects = useQueries({queries:incomplete.slice(0,limit).map(row=>({
     queryKey:['subject',row.key,row.retrieved],queryFn:({signal}:{signal:AbortSignal})=>enrich(row,signal),
     enabled,staleTime:3600_000,retry:false,refetchOnMount:false,
@@ -136,7 +154,7 @@ function Browse({ view, query, onSearch }: Props) {
     const additional=extra.find(b=>b.batch.items?.[r.id]);
     return withRatings(mergeSubject(r,detail?.info,detail?.failed),additional?.batch,additional?.failed);
   });
-  const cached = all.some(row=>row.cachedRating);
+  const cached = all.some(row=>row.cachedRating || row.extra?.Bangumi?.cached || row.extra?.IMDb?.cached);
   const matched = all.filter(row =>
     (!year || row.year === +year) && (!genre || row.genre?.split(' / ').includes(genre)) &&
     (!region || row.region?.split(' / ').includes(region)));
@@ -199,10 +217,9 @@ function Browse({ view, query, onSearch }: Props) {
     window.requestAnimationFrame(()=>{if(!key) window.scrollTo(0, index < 0 ? previous.current : 0);});
   }
 
-  const chartRows = results[0]?.data;
   // The list can arrive before its score batches. Never consume a bookmark
   // or let a temporary first visible item replace it while filters resolve.
-  const refreshing = results[0]?.isFetching || (filter.min>0 && additional && ratings.some(q=>q.isFetching))
+  const refreshing = !!detail || results[0]?.isFetching || (filter.min>0 && additional && ratings.some(q=>q.isFetching))
     || (!!(genre || region || year || filter.min) && subjects.some(q=>q.isFetching));
   const paged = chart>=0 && charts[chart]?.type==='movie';
   useEffect(() => {
@@ -247,12 +264,18 @@ function Browse({ view, query, onSearch }: Props) {
     remember();
     window.addEventListener('scrollend',remember);
     return () => window.removeEventListener('scrollend',remember);
-  }, [chart, isChart, chartRows,refreshing,paged,filter,year,region,genre]);
+  }, [chart, isChart, chartRows,refreshing,paged,filter,year,region,genre,lists]);
 
   function card(row: Work, list = false) {
     const score = filter.min ? matchRating(row.scores,filter,order).score : selectScore(row.scores,sorted && sorted!=='hot' && sorted!=='year' && sorted!=='votes' ? sorted : order[0],order);
     return <Poster key={row.key} row={row} list={list} chart={chart >= 0}
-      score={score && score.platform + ' ' + score.value.toFixed(1)} show={(episodes=false) => {setShowEpisodes(episodes);setDetail(row);}} />;
+      score={score && score.platform + ' ' + score.value.toFixed(1)} show={(episodes=false) => {if(activeChart && chartRows){
+        const offset=chartRows.findIndex(item=>item.key===row.key);
+        anchor.current={chart,index:row.key,offset,top:document.getElementById('work-'+row.key)?.getBoundingClientRect().top,
+          period:chartRows[0]?.period,neighbor:chartRows[offset+1]?.key};
+        sessionChart=anchor.current;
+      }
+      setShowEpisodes(episodes);setDetail(row);}} />;
   }
 
   return <section className="space-y-5 pb-10">
@@ -260,12 +283,18 @@ function Browse({ view, query, onSearch }: Props) {
       {isChart && !overview && <button className={chip} onClick={() => open(-1)}>‹ 榜单总览</button>}
       <h2 className="text-2xl font-bold">{isChart ? charts[chart]?.name ?? '榜单' : view === 'search' ? '作品' : '发现'}</h2>
       {overview && last && <button className={chip} onClick={() => open(last.chart,last)}>继续浏览上次榜单</button>}
-      {isChart && !overview && <button className={chip} onClick={() => save(pins, lists.includes(chart) ?
-        lists.filter(i => i !== chart) : [...lists,chart])}>{lists.includes(chart) ? '海报墙' : '详细列表'}</button>}
+      {isChart && !overview && <button className={chip} onClick={() => {
+        anchor.current=sessionChart;
+        save(pins,lists.includes(chart) ? lists.filter(i=>i!==chart) : [...lists,chart]);
+      }}>{lists.includes(chart) ? '海报墙' : '详细列表'}</button>}
       {isChart && !overview && <button className={chip} disabled={loading} onClick={()=>{
         anchor.current=sessionChart;
-        void results[0].refetch();
+        if (pendingOrder && liveRows && !results[0].isError) setSnapshot({chart,pages,rows:liveRows});
+        else void results[0].refetch().then(result=>{
+          if(result.data && !result.isError) setSnapshot({chart,pages,rows:result.data});
+        });
       }}>刷新榜单</button>}
+      {pendingOrder && <span className="text-sm text-muted">榜单已更新，刷新后查看</span>}
       {isChart && !overview && chartRows?.[0]?.period && <span>{chartRows[0].period}</span>}
       {view === 'search' && <button className={chip} onClick={() => onSearch(query)}>搜片源 · {query}</button>}
     </div>
@@ -311,12 +340,12 @@ function Browse({ view, query, onSearch }: Props) {
     </div>}
     {(errors.length > 0 || pending > 0 || cached) && <div className="text-sm text-muted" role="status">
       {errors.length > 0 && '部分资料暂时不可用。'}
-      {(cached || ratings.some(q=>q.data && (q.isError || q.data.partial))) && '部分评分可能来自过期缓存，悬停或打开详情可查看获取时间。'}
+      {cached && '部分评分来自过期缓存，悬停或打开详情可查看获取时间。'}
       {pending > 0 && ` ${pending} 部评分待核实，暂未计入筛选。`}
       {!!errors.length && <button className="text-accent ml-3" onClick={() => { if(isChart && !overview) anchor.current=sessionChart; errors.forEach(r => void r.refetch()); }}>重试</button>}
     </div>}
     {enabled && incomplete.length>limit && <button className={chip} disabled={loading} onClick={()=>setLimit(limit+6)}>
-      继续补充年份、地区与类型 · 还有 {incomplete.length-limit} 部
+      继续补充作品资料 · 还有 {incomplete.length-limit} 部
     </button>}
     {loading && <p role="status">正在获取资料…</p>}
     {overview ? pinned.map(i => <section key={i} className="space-y-3">
@@ -356,16 +385,16 @@ function Cover({ row, className }: { row: Work; className: string }) {
 
 function RatingSource({row,platform}:{row:Work;platform:string}) {
   const info = platform==='IMDb' || platform==='Bangumi' ? row.extra?.[platform] : undefined;
-  if(!info) return platform===row.provider && row.retrieved ?
-    <span className="text-xs text-muted"> · {row.cachedRating?'过期缓存':'获取'} {new Date(row.retrieved).toLocaleString()}</span> : null;
-  return <span className="text-xs text-muted"> · {platform==='IMDb'?'Wikidata 快照':'Bangumi 获取'} {new Date(info.at).toLocaleDateString()}
+  if(!info) return platform===row.provider ?
+    <span className="text-xs text-muted">{row.votes ? ' · '+row.votes+' 人评价' : ''}{row.retrieved && ' · '+(row.cachedRating?'过期缓存':'获取')+' '+new Date(row.retrieved).toLocaleString()}</span> : null;
+  return <span className="text-xs text-muted"> · {info.cached && '过期缓存 · '}{platform==='IMDb'?'Wikidata 快照':'Bangumi 获取'} {new Date(info.at).toLocaleString()}
     {info.votes>0 && ' · '+info.votes+' 人评价'}</span>;
 }
 
 function Actions({ row }: { row: Work }) {
   const score = selectScore(row.scores,row.provider);
   return <WorkActions id={row.key} title={row.title} pic={row.cover} series={row.isTv}
-    platform={score?.platform} score={score?.value} year={row.year} region={row.region} genre={row.genre}/>;
+    platform={score?.platform} score={score?.value} scores={row.scores} year={row.year} region={row.region} genre={row.genre}/>;
 }
 
 function Poster({ row, show, score, list, chart }: {
@@ -407,7 +436,7 @@ function Poster({ row, show, score, list, chart }: {
       <div className="mt-2 min-w-0">
         <div className="truncate text-sm font-medium">{row.title}</div>
         <p className="truncate text-xs text-muted">{[row.year,row.region,row.genre].filter(Boolean).join(' · ')}</p>
-        {list && row.summary && <p className="text-xs text-muted mt-2 line-clamp-3">{row.summary}</p>}
+        {list && <p className="text-xs text-muted mt-2 line-clamp-3">{row.summary || '暂无简介'}</p>}
         {list && <p className="text-xs text-muted mt-2">{row.provider} · {row.isTv===undefined ? '影视作品' : row.isTv ? '剧集 / 节目' : '电影'} · {score ?? '暂无评分'}</p>}
       </div>
     </button>
@@ -470,11 +499,15 @@ function useCatalogPlayback(row:Work, checking=false) {
   const verified = !!chosen && !!detail.data && allowed.includes(chosen) &&
     !(association?.proof && metadataConflict(association.proof,detail.data)) &&
     clearMatch(row,chosen,detail.data,association?.manual && assigned(chosen)===row.key);
+  const season=seasonEntry(library,row.key);
   const matches = useLiveQuery(async()=>{
     if (!chosen || !detail.data || !history) return null;
     const resolved = await resolveEpisodes(chosen,detail.data,history).catch(()=>null);
-    return resolved ? {...resolved,candidate:candidateId(chosen),detail:detail.data} : null;
-  },[chosen,detail.data,history]);
+    if(!resolved)return null;
+    const identities=season?.markIdentities
+      ? await markIdentities(candidateId(chosen),detail.data,resolved.origins,resolved.bindings) : undefined;
+    return {...resolved,candidate:candidateId(chosen),detail:detail.data,identities};
+  },[chosen,detail.data,history,season?.markIdentities]);
   const validMatch = matches?.candidate === selectionKey && matches?.detail === detail.data ? matches : undefined;
   const first=detail.data && validMatch ? firstPlayable(row,detail.data,validMatch.bindings) : -1;
   const failedCandidate = !checking && !choice && !previous && !!chosen && !detail.isFetching &&
@@ -487,7 +520,7 @@ function useCatalogPlayback(row:Work, checking=false) {
   // the existing source's saved position or advance its main round.
   const trusted = (index:number) => !checking && !!verified && !!validMatch && !!detail.data &&
     !detail.isFetching && !detail.isError && !validMatch.reused[index] && episodeFits(row,detail.data,index,validMatch.bindings[index]);
-  const entry=seasonEntry(library,row.key);
+  const entry=season && validMatch?.identities ? projectMarks(season,validMatch.origins,validMatch.identities) : season;
   function watched(index:number) {
     const origin=trusted(index) && validMatch?.origins[index];
     return !!origin && (entry?.episodeMarks?.[origin] ?? entry?.watched ?? validMatch?.watched[index]);
@@ -581,7 +614,7 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
           <p className="text-xs font-medium">{row.provider} · {row.isTv===undefined ? '影视作品' : row.isTv ? '剧集 / 节目' : '电影'}</p>
           <h2 className="text-3xl font-bold break-words">{row.title}</h2>
           <p>{[row.year,row.region,row.genre].filter(Boolean).join(' · ')}</p>
-          {Object.entries(row.scores).map(([p,v]) => <p key={p}>{p} {v === null ? '暂无评分' : v ?? '评分待核实'} {row.votes && p === row.provider && ` · ${row.votes} 人评价`}<RatingSource row={row} platform={p}/></p>)}
+          {Object.entries(row.scores).map(([p,v]) => <p key={p}>{p} {v === null ? '暂无评分' : v ?? '评分待核实'} <RatingSource row={row} platform={p}/></p>)}
           {row.summary && <p className="text-sm">{row.summary}</p>}
           {row.directors && <p className="text-sm">导演 · {row.directors}</p>}
           {row.cast && <p className="text-sm">主演 · {row.cast}</p>}

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState, useRef } from 'react';
 import type { Viewing } from '@/lib/viewing';
-import { editSeries, canonicalKey, libraryKey, emptyLibrary, readLibrary, workKey, isLibrary, type Library, type Entry } from '@/lib/library';
+import { isSeries, editSeries, canonicalKey, libraryKey, emptyLibrary, readLibrary, workKey, isLibrary, type Library, type Entry } from '@/lib/library';
 import { useToast } from './toast';
 
 export function useLibrary() {
@@ -39,12 +39,12 @@ export function useLibrary() {
   return {library,save,failed};
 }
 
-export function LibraryActions({item}:{item:Viewing}) {
+export function LibraryActions({item,resumable=item.main}:{item:Viewing;resumable?:boolean}) {
   const {library}=useLibrary();
-  return <WorkActions id={workKey(item,library)} title={item.title} pic={item.pic} resume={item.main} series={item.totalEpisodes>1}/>;
+  return <WorkActions id={workKey(item,library)} title={item.title} pic={item.pic} resume={resumable} series={isSeries(item,library)}/>;
 }
 
-export function WorkActions({id:rawId,title,pic,resume,series,...metadata}:{id:string;title:string;pic?:string;resume?:boolean;series?:boolean} & Pick<Entry,"score"|"platform"|"year"|"region"|"genre">) {
+export function WorkActions({id:rawId,title,pic,resume,series,...metadata}:{id:string;title:string;pic?:string;resume?:boolean;series?:boolean} & Pick<Entry,"scores"|"score"|"platform"|"year"|"region"|"genre">) {
   const {library,save,failed} = useLibrary();
   const dialog = useRef<HTMLDialogElement>(null);
   const id=canonicalKey(library,rawId);

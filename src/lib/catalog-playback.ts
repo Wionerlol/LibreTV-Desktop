@@ -1,7 +1,7 @@
 import { episodeNumber, stepEpisode } from './episode-label';
 import type { SearchResultItem, VideoDetail } from './types';
 import { seasonNumber, type Work } from './catalog';
-import { resolveMediaOrigin, mediaProof, listViewings, viewingOrigin, type Viewing } from './viewing';
+import { resolveMediaOrigin, mediaProof, sameDirector, listViewings, viewingOrigin, type Viewing } from './viewing';
 
 export function candidateId(item:SearchResultItem) {
   return JSON.stringify([item.sourceKey,item.vodId]);
@@ -67,14 +67,14 @@ export async function resolveEpisodes(item:SearchResultItem, detail:VideoDetail,
 // the source detail too, and never infer a cut or share its timeline here.
 const parts = (s?:string) => (s ?? '').split(/[、,，/|\s]+/).filter(Boolean);
 const overlap = (a?:string,b?:string) => parts(a).some(x=>parts(b).includes(x));
-const variant = /加长版|删减版|特别版|导演剪辑|抢先|枪版|解说|预告|片段|精编|花絮|特辑|番外|trailer|teaser/i;
+const variant = /未删减|无删减|加长版?|删减版?|uncut|extended cut|theatrical cut|特别版|导演剪辑|抢先|枪版|解说|预告|片段|精编|花絮|特辑|番外|trailer|teaser/i;
 export function metadataConflict(proof:Pick<Work,'title'|'year'|'directors'|'isTv'|'region'>,detail:VideoDetail):boolean {
   const info=detail.videoInfo;
   if (info.title && info.title.trim()!==proof.title.trim()) return true;
   if (proof.year && info.year && info.year.trim()!==String(proof.year)) return true;
   if (variant.test([info.title,info.typeName,info.remarks].join(' '))) return true;
   if (proof.region && info.area && !overlap(proof.region,info.area)) return true;
-  if (proof.directors && info.director && !overlap(proof.directors,info.director)) return true;
+  if (proof.directors && info.director && !sameDirector(proof.directors,info.director)) return true;
   const kind=sourceKind(info.typeName);
   return (proof.isTv===true && kind==='movie') || (proof.isTv===false && kind==='series');
 }
@@ -91,7 +91,7 @@ export function clearMatch(row:Work,item:SearchResultItem,detail:VideoDetail,con
   const type=info.typeName || item.typeName;
   const genreMatch=!!type && parts(row.genre).some(x=>type.includes(x));
   const alignedType=row.isTv ? sourceKind(type)==='series' || /动漫/.test(type ?? '') : row.isTv===false && sourceKind(type)==='movie';
-  return overlap(row.directors,info.director) || overlap(row.cast,info.actor) ||
+  return sameDirector(row.directors,info.director) || sameDirector(row.cast,info.actor) ||
     (overlap(row.region,region) && (genreMatch || alignedType));
 }
 

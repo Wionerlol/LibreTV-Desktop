@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { asWork, cachedWork, charts, matchRating, mergeSubject, withRatings } from './catalog';
+import { asWork, cachedWork, charts, matchRating, mergeSubject, uniqueWorks, withRatings } from './catalog';
 import { readDoubanRating, readSubject } from './douban';
 import { subjectToItem } from './bangumi';
 
@@ -65,4 +65,38 @@ it('leaves the calendar unranked and distinguishes unknown ratings from zero',()
   }
   expect(asWork({...source,rank:137},charts[0]).rank).toBe(137);
   expect(asWork(source,charts[1]).rank).toBeUndefined();
+});
+
+it('does not let a stale subject clear a failed refresh even when newer than the old list',()=>{
+  const list=cachedWork(row('0',1),10);
+  expect(mergeSubject(list,detail('0',2)).scores.豆瓣).toBeUndefined();
+  expect(mergeSubject(list,detail('8.5',2))).toMatchObject({cachedRating:true,retrieved:2,scores:{豆瓣:8.5}});
+  expect(mergeSubject(list,detail('0',11)).scores.豆瓣).toBeNull();
+  expect(mergeSubject(list,detail('7.8',11))).toMatchObject({cachedRating:false,retrieved:11,scores:{豆瓣:7.8}});
+});
+
+it('deduplicates recommendation feeds by observed time in either order',()=>{
+  const old={...row('8.5',1),votes:500};
+  const fresh={...row('7.8',2),votes:900};
+  for(const pair of [[old,fresh],[fresh,old]]){
+    const [work]=uniqueWorks(pair);
+    expect(work).toMatchObject({retrieved:2,votes:900,scores:{豆瓣:7.8}});
+    expect(matchRating(work.scores,filter).status).toBe('excluded');
+  }
+});
+
+it('uses per-platform evidence when another subject failed in a batch',()=>{
+  const score={value:null,votes:0,id:'311',at:1};
+  const list=row('8.5',5);
+  const batch={items:{'123':{Bangumi:score}},partial:true};
+  expect(withRatings(list,batch).scores.Bangumi).toBeNull();
+  expect(withRatings(list,{items:{'123':{Bangumi:{...score,cached:true}}},partial:true}).scores.Bangumi).toBeUndefined();
+  expect(withRatings(list,imdb,true).extra?.IMDb).toMatchObject({at:1,cached:true});
+});
+
+it('keeps the original chart rank and summary during metadata enrichment',()=>{
+  const item={...row('8.5',1),rank:37,summary:'列表简介'};
+  expect(mergeSubject(item,detail('7.8',2))).toMatchObject({rank:37,summary:'列表简介'});
+  const subject=readSubject(item.id,{id:item.id,summary:'  详情简介  ',rate:'7.8'});
+  expect(mergeSubject(item,subject)).toMatchObject({rank:37,summary:'详情简介'});
 });

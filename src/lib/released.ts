@@ -1,11 +1,54 @@
 import { adjacentSeasons } from './catalog';
 import { metadataConflict, episodeFits, inspectEpisodes } from './catalog-playback';
 import { atSeasonEnd, episodeNumber } from './episode-label';
-import { canonicalKey, seasonKey, type Library } from './library';
+import { canonicalKey, seasonKey, type Entry, type Library } from './library';
 import type { VideoDetail } from './types';
-import { type Viewing } from './viewing';
+import { mediaDigest, mediaProof, type MediaProof, type Viewing } from './viewing';
 
-export type Released = { key:string; title:string; origins:string[] };
+export type Released = { key:string; title:string; origins:string[]; identities?:string[] };
+
+// A manually watched episode may have no playback fact. Bind its mark to
+// a unique source/edition/number, never to the mutable media address alone.
+export async function markIdentities(id:string,detail:VideoDetail,origins:string[],rules:Viewing['binding'][]) {
+  return markIdentitiesFor(id,mediaProof(detail.videoInfo),origins.map((_,i)=>detail.episodeInfo?.[i]?.label),origins,rules);
+}
+
+export async function markIdentitiesFor(id:string,proof:MediaProof|undefined,raw:(string|undefined)[],origins:string[],rules:Viewing['binding'][]) {
+  const numbers=origins.map((_,i)=>episodeNumber(raw[i],rules[i]));
+  const labels=numbers.map(n=>n && JSON.stringify([n.season,n.episode]));
+  const counts=new Map<string,number>();
+  for(const label of labels)if(label)counts.set(label,(counts.get(label) ?? 0)+1);
+  const edition=[proof?.title,proof?.year,proof?.director,proof?.cut];
+  return Promise.all(origins.map(async (origin,i)=>{
+    const label=labels[i];
+    const slot=label && counts.get(label)===1 ? label : [origin,raw[i]];
+    const rule=rules[i];
+    const binding=rule===null?'detached':rule && rule!=='auto' ? [rule.work,rule.season,rule.episode,rule.cut] : 'auto';
+    return mediaDigest([id,edition,binding,slot]);
+  }));
+}
+
+// Only the address projection changes. Unmatched editions stay available
+// in the identity ledger if the provider changes back later.
+export function projectMarks(entry:Entry,origins:string[],identities:string[]) {
+  if(!entry.markIdentities || !Object.keys(entry.markIdentities).length)return entry;
+  const episodeMarks={...entry.episodeMarks};
+  const records={...entry.markIdentities};
+  const addresses=new Set(origins), slots=new Set(identities);
+  for(const [id,mark] of Object.entries(records)){
+    if(addresses.has(mark.origin) || slots.has(id))delete episodeMarks[mark.origin];
+  }
+  for(const [index,id] of identities.entries()){
+    const mark=records[id];
+    if(!mark)continue;
+    const origin=origins[index];
+    episodeMarks[origin]=mark.value;
+    records[id]={...mark,origin};
+  }
+  if(JSON.stringify(records)===JSON.stringify(entry.markIdentities) &&
+     JSON.stringify(episodeMarks)===JSON.stringify(entry.episodeMarks))return entry;
+  return {...entry,episodeMarks,markIdentities:records};
+}
 
 export function linkedSources(data:Library,id:string,through=false) {
   const subject=seasonKey(data,id);
@@ -30,7 +73,7 @@ export function linkedSources(data:Library,id:string,through=false) {
 // Only unique, contiguous numbered episodes from this edition count.
 // Exclude known specials. Gaps, unknown labels and corrections require review.
 export async function releasedSeason(data:Library,id:string,detail:VideoDetail,
-    bindings:(origins:string[])=>Promise<Viewing['binding'][]>,through?:string, rows?:Viewing[]):Promise<Released>{
+    bindings:(origins:string[])=>Promise<Viewing['binding'][]>,through?:string, rows?:Viewing[]):Promise<Released & {identities:string[]}>{
   const [sourceKey,vodId]=JSON.parse(id);
   const link=data.sources?.[id];
   const title=detail.videoInfo.title?.trim();
@@ -46,16 +89,22 @@ export async function releasedSeason(data:Library,id:string,detail:VideoDetail,
       items[i].reused || !detail.episodes[i] || link && !episodeFits(link.proof ?? link,detail,i)))throw Error('季集或剪辑待核对');
   const count=through ? order.findIndex(item=>item.origin===through)+1 : order.length;
   if(!count)throw Error('所选集已变化');
-  return {key:seasonKey(data,id),title,origins:order.slice(0,count).map(item=>item.origin)};
+  const identities=await markIdentities(id,detail,origins,rules);
+  return {key:seasonKey(data,id),title,identities:order.slice(0,count).map(item=>identities[item.i]),origins:order.slice(0,count).map(item=>item.origin)};
 }
 
 export function markReleased(data:Library,batches:Released[],value:boolean):Library {
   const entries={...data.entries};
-  for(const {key,title,origins} of batches){
+  for(const {key,title,origins,identities} of batches){
     const entry=entries[key] ?? {title,added:Date.now()};
-    const episodeMarks={...entry.episodeMarks};
-    for(const origin of origins)episodeMarks[origin]=value;
-    entries[key]={...entry,watched:undefined,episodeMarks};
+    const projected=identities ? projectMarks(entry,origins,identities) : entry;
+    const episodeMarks={...projected.episodeMarks};
+    const records={...projected.markIdentities};
+    for(const [i,origin] of origins.entries()){
+      episodeMarks[origin]=value;
+      if(identities?.[i])records[identities[i]]={origin,value};
+    }
+    entries[key]={...projected,...value ? {watchedAt:Date.now()} : {},watched:undefined,episodeMarks,markIdentities:records};
   }
   return {...data,entries};
 }

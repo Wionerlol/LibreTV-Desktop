@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { DownloadSelection } from './download-selection';
 import { LocalPlayer, type SavedDownload } from './download-local';
 import { episodeLabel } from '@/lib/episode-label';
+import { projectMarks, markIdentitiesFor } from '@/lib/released';
 import { readLibrary, seasonEntry } from '@/lib/library';
 import { projectViewings, mediaMatches, resolveMediaOrigin, timeline, viewingDb, type MediaProof } from '@/lib/viewing';
 import { downloadProgress, sameDownload, verifiedDownloadInput, type DownloadEpisode } from '@/lib/download-selection';
@@ -290,7 +291,10 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
         }, rows)));
         const library = readLibrary();
         const sourceId = JSON.stringify([detail.sourceKey,detail.vodId]);
-        const source = seasonEntry(library,sourceId);
+        const entry = seasonEntry(library,sourceId);
+        const source = entry?.markIdentities ? projectMarks(entry,origins,
+          await markIdentitiesFor(sourceId,detail.proof,inputs.map(ep=>ep.episodeLabel),origins,
+            origins.map(o=>revisions.get(o)?.target))) : entry;
         // Legacy progress may predate per-playback evidence. A confirmed
         // catalog association can still rule out a recycled provider ID.
         const known = library.sources?.[sourceId]?.proof;

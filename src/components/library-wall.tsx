@@ -1,6 +1,8 @@
 'use client';
 
 import Link from 'next/link';
+import { ratingOrder } from '@/lib/backup';
+import { platforms, type Platform } from '@/lib/catalog';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { episodeLabel, episodeLabelAt } from '@/lib/episode-label';
 import { resolveMediaOrigin, mediaProof, viewingDb, type Viewing } from '@/lib/viewing';
@@ -37,6 +39,16 @@ function subtitle(card: Card, tab: string) {
 
 export function LibraryWall({ rows }: {rows: Viewing[]}) {
   const { library, save, failed } = useLibrary();
+  const [priority,setPriority]=useState<readonly Platform[]>(platforms);
+  useEffect(()=>{
+    function sync(){
+      try { setPriority([...ratingOrder(localStorage.getItem('libretv-rating-order')) as Platform[], 'Bangumi']); }
+      catch { setPriority(platforms); }
+    }
+    sync();
+    window.addEventListener('libretv-preferences',sync);
+    return ()=>window.removeEventListener('libretv-preferences',sync);
+  },[]);
   const [filter, setFilter] = useState<Filter>(baseFilter);
   const [listId, setListId] = useState('');
   const [overview, setOverview] = useState(false);
@@ -61,8 +73,9 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
   const scope = list ? 'list:' + list.id : filter.tab;
   const matching = list ? listCards(cards, list) : cards.filter(card => matchCard(card, filter));
   const sort = library.sorting?.[scope] ?? (list ? '自定义' :
-    filter.tab === '在看' ? '观看/desc' : filter.tab === '追更' ? '更新/desc' : '加入/desc');
-  const sorted = arrangeCards(matching, library.orders?.[scope] ?? [], sort);
+    filter.tab === '在看' ? '观看/desc' : filter.tab === '追更' ? '更新/desc' :
+    filter.tab === '收藏' ? '收藏/desc' : filter.tab === '想看' ? '想看/desc' : filter.tab==='已看'?'看完/desc':'加入/desc');
+  const sorted = arrangeCards(matching, library.orders?.[scope] ?? [], sort, priority);
   const ids = sorted.map(card => card.id);
   const chosen = sorted.filter(card => selected.includes(card.id));
   const current = cards.find(card => card.id === detail);
@@ -297,7 +310,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
           aria-pressed={!list && filter.tab === tab} onClick={() => change({ ...filter, tab })}>{tab}</button>)}
         <select aria-label="片库排序" className={control} value={sort} onChange={e => sortBy(e.target.value)}>
           <option value="自定义">自定义</option>
-          {['加入', '观看', '更新', '上映', '评分', '名称'].map(field => ['desc', 'asc'].map(direction =>
+          {['加入', '观看', '更新', '上映', '评分', ...platforms.map(p=>p+'评分'), '名称',...(!list && ['收藏','想看','已看'].includes(filter.tab)?[filter.tab==='已看'?'看完':filter.tab]:[])].map(field => ['desc', 'asc'].map(direction =>
             <option key={field + direction} value={field + '/' + direction}>{field} {direction === 'asc' ? '↑' : '↓'}</option>))}
         </select>
       </div>
@@ -428,7 +441,7 @@ export function LibraryWall({ rows }: {rows: Viewing[]}) {
           }}>打开下载</button> : <Link className="btn-primary" href={buildWatchUrl({
             sourceKey: current.row.sourceKey, vodId: current.row.vodId,
             index: current.row.episodeIndex, title: current.row.title,
-          }) + '&origin=' + current.row.origin + '&intent=resume'}>继续观看 · {formatTime(current.row.playbackPosition)}</Link>}
+          }) + '&origin=' + current.row.origin + '&intent=resume&generic=1'}>继续观看 · {formatTime(current.row.playbackPosition)}</Link>}
           <LibraryActions item={current.row} />
         </> : <>
           <Link href={'/?view=sources&s=' + encodeURIComponent(current.title)} className="btn-primary">搜片源</Link>
@@ -494,7 +507,7 @@ function UpdateDetail({target,library,close}:{
     if(item.sourceKey==='local')return <button className={control} onClick={()=>{
       dialog.current?.close();requestShowDownloadManager();
     }}>打开下载 · {item.title}</button>;
-    const href=buildWatchUrl({sourceKey:item.sourceKey,vodId:item.vodId,title:item.title,index:item.episodeIndex})+'&origin='+item.origin+'&intent=resume';
+    const href=buildWatchUrl({sourceKey:item.sourceKey,vodId:item.vodId,title:item.title,index:item.episodeIndex})+'&origin='+item.origin+'&intent=resume&generic=1';
     return <Link className="block text-accent" href={href}>继续观看 · {item.title} · {episodeLabel(item.episodeIndex,item.episodeLabel,item.binding)} · {formatTime(item.playbackPosition)}</Link>;
   }
   return <dialog ref={dialog} onClose={close} className="w-full max-w-lg p-6 bg-surface-raised rounded-2xl text-content backdrop:bg-black/60">

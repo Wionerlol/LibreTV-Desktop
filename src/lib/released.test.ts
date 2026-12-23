@@ -1,5 +1,5 @@
 import {expect,it} from 'vitest';
-import {linkedSources,markReleased,releasedSeason} from './released';
+import {linkedSources,markReleased,releasedSeason,projectMarks} from './released';
 import {associate,consolidate,emptyLibrary,sourceId} from './library';
 
 const refs=[1,2].map(n=>({sourceKey:'a',vodId:String(n),name:'星球 第'+n+'季'}));
@@ -47,4 +47,18 @@ it('does not include an unconfirmed reused slot in series-wide marks or reminder
   const season=await releasedSeason(linked,b,input,auto,undefined,[]);
   const prior={origin:season.origins[2],eligible:true,title:refs[1].name,episodeLabel:'S02E07'} as import('./viewing').Viewing;
   await expect(releasedSeason(linked,b,input,auto,undefined,[prior])).rejects.toThrow('季集或剪辑待核对');
+});
+
+it('keeps manual marks with unplayed numbers on address reuse, including a provider rollback',async()=>{
+  const markedSeason=await releasedSeason(linked,b,detail(2,2),auto,undefined,[]);
+  const saved=JSON.parse(JSON.stringify(markReleased(linked,[markedSeason],true)));
+  const changed=detail(2,3);
+  changed.episodes[1]=changed.episodes[3];
+  changed.episodes[3]='https://example.invalid/new';
+  const release=await releasedSeason(linked,b,changed,auto,undefined,[]);
+  const entry=projectMarks(saved.entries[release.key],release.origins,release.identities);
+  expect(release.origins.map(o=>entry.episodeMarks?.[o])).toEqual([true,true,undefined]);
+  const restored=projectMarks(entry,markedSeason.origins,markedSeason.identities);
+  expect(markedSeason.origins.map(o=>restored.episodeMarks?.[o])).toEqual([true,true]);
+  expect(entry.episodeMarks?.[release.origins[2]]).toBeUndefined();
 });

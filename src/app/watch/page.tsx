@@ -17,6 +17,7 @@ const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) =
 });
 import { EmptyState, LoadingState, Spinner } from '@/components/states';
 import { SwitchSourceModal } from '@/components/switch-source';
+import { ResumeChoice } from '@/components/resume-choice';
 import { verifiedDownloadInput } from '@/lib/download-selection';
 import { db } from '@/lib/db';
 import { LocalPlayer, type SavedDownload } from '@/components/download-local';
@@ -43,7 +44,7 @@ import { canRecover, canRecoverStartup, failoverCandidates } from '@/lib/player-
 export default function WatchPage() {
   return (
     <Suspense>
-      <WatchContent />
+      <ResumeChoice><WatchContent /></ResumeChoice>
     </Suspense>
   );
 }
@@ -103,6 +104,7 @@ function WatchContent() {
 
   const mode = searchParams.get('mode') || searchParams.get('intent');
   const resumeEvent = searchParams.get('resumeEvent') || undefined;
+  const historyEvent=searchParams.get('historyEvent');
   const initial = Number(searchParams.get('position'));
   const historical=searchParams.get('intent')==='trial' && !searchParams.has('mode');
   // An insertion can change every index. Resolve the original identity before mounting a decoder.
@@ -124,16 +126,20 @@ function WatchContent() {
     directUrl && episodes[indexParam]!==directUrl ? episodes.indexOf(directUrl) : indexParam;
   const current=items?.[currentIndex];
   const checkingOrigin=!!vodId && (detailQuery.isFetching || (episodes.length>0 && resolved?.identity!==identity));
+  const legacy=searchParams.get('legacy')==='1';
+  const old=useLiveQuery(async()=>legacy ? await db.history.get(sourceKey+'_'+vodId) ?? null : null,[legacy,sourceKey,vodId]);
   const conflict = useMemo(() => {
     if (!episodes.length || checkingOrigin || !detailQuery.data) return false;
     if (!items) return true;
+    if(legacy && (!old?.confirmedEpisode || old.confirmedEpisode.origin!==origin ||
+        old.confirmedEpisode.evidence!==current?.evidence || old.playbackPosition!==initial))return true;
     if (!current) return origin ? items.some(item=>item.raw===origin) : !!directUrl;
     if (origin && point.current?.origin===origin && point.current.evidence!==current.evidence) return true;
     if (mode==='trial')return false;
     try {
       return current.reused || playbackConflict(readLibrary(),sourceKey,vodId,detailQuery.data,currentIndex,current.prior);
     } catch { return true; }
-  }, [origin,mode,current,currentIndex,detailQuery.data,checkingOrigin,sourceKey,vodId,items,episodes,directUrl]);
+  }, [legacy,old,initial,origin,mode,current,currentIndex,detailQuery.data,checkingOrigin,sourceKey,vodId,items,episodes,directUrl]);
   const currentUrl = localTask || !source || checkingOrigin || conflict ? '' :
     vodId ? current && !detailQuery.isError && !detailQuery.isPaused ? episodes[currentIndex] : '' : directUrl;
   const trialIndex=conflict && !current ? items?.findIndex(item=>item.raw===origin) ?? -1 : currentIndex;
@@ -192,8 +198,11 @@ function WatchContent() {
     if (mode === 'rewatch') return 0;
     if (mode==='trial') {
       if(!historical || !origin || !Number.isFinite(initial) || initial<=0)return 0;
-      const rows=await viewingDb.facts.where('origin').equals(origin).toArray().catch(()=>[]);
-      return rows.some(row=>row.playbackPosition===initial) ? initial : 0;
+      const rows=await listViewings().catch(()=>[]);
+      if(await resolveMediaOrigin(input,rows)!==origin)return 0;
+      const prior=rows.filter(row=>row.origin===origin && row.playbackPosition===initial &&
+        (!historyEvent || row.id===historyEvent));
+      return prior.length===1 ? initial : 0;
     }
     if (point.current?.url === currentUrl && point.current.origin===origin && point.current.position !== undefined) return point.current.position;
     if (Number.isFinite(initial) && initial > 0) return initial;
@@ -201,7 +210,7 @@ function WatchContent() {
       setFeedback('读取观看记录失败，原有位置已保留');
       return 0;
     });
-  }, [currentUrl, initial, mode, viewing,origin,historical]);
+  }, [currentUrl, initial, mode, viewing,origin,historical,historyEvent,input]);
 
   const close = useCallback(() => {
     recovery.current?.abort();
@@ -648,6 +657,8 @@ function WatchContent() {
                     } catch { setFeedback('偏好保存失败'); close(); }
                   }}
                   episodeKey={`${sourceKey}:${vodId}:${currentIndex}`}
+                  nextAction={next && !next.cross && !panel && countdown===null && mode!=='trial' && !items?.[next.index]?.reused
+                    ? {label:labelAt(next.index),play:()=>goEpisode(next.index)} : undefined}
                   nextUrl={next && !next.cross && mode!=='trial' && !items?.[next.index]?.reused ? episodes[next.index] : undefined}
                   nextEpisodeKey={next && !next.cross && mode!=='trial' && !items?.[next.index]?.reused ? `${sourceKey}:${vodId}:${next.index}` : undefined}
                   getRestorePosition={getRestorePosition}

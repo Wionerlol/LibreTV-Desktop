@@ -108,3 +108,15 @@ it('keeps reused addresses out of quick resume until the new episode has indepen
   detail.episodeInfo[0].label='S02E07';
   expect(await resolveEpisodes(item,detail,[recent,old])).toMatchObject({origins:[origin],watched:[true]});
 });
+
+it('requires a full director name and rejects partial cast matches when identifying a remake',async()=>{
+  const {clearMatch}=await import('./catalog-playback');
+  const subject={...work,directors:'John Smith',cast:'Ann Wang',region:undefined};
+  const videoInfo={sourceKey:'s',sourceName:'站点',title:work.title,year:'2024'};
+  const check=(director?:string,remarks?:string)=>clearMatch(subject,item,
+    {episodes:['one'],videoInfo:{...videoInfo,director,actor:'Ann Zhao',remarks}});
+  expect(check('John Smith')).toBe(true);
+  expect(check('John Baker')).toBe(false);
+  expect(check()).toBe(false);
+  expect(check('John Smith','未删减')).toBe(false);
+});

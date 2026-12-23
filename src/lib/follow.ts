@@ -4,6 +4,12 @@ import { releasedSeason } from './released';
 import type { VideoDetail } from './types';
 import { mediaMatches, mediaProof, viewingOrigin, type Viewing } from './viewing';
 
+export function confirmedEnded(remarks:string|undefined,count:number){
+  const text=remarks?.trim() ?? '';
+  const total=text.match(/^全\s*(\d+)\s*集(?:已完结)?$/);
+  return total ? Number(total[1])===count : /^(?:已完结|完结|已完|已完毕|已完播)$/.test(text);
+}
+
 export function followSource(data:Library,key:string) {
   return Object.values(data.seasons ?? {}).find(route=>route?.next===key)?.toSource ??
     data.seasons?.[key]?.fromSource ??
@@ -41,7 +47,7 @@ export async function numberedSeries(row:Viewing, detail:VideoDetail, regularOri
        await viewingOrigin({...row,episodeUrls:episodes,mediaUrl:episodes[row.episodeIndex]})!==row.origin)return;
   }
   return {count:origins.length, ...(reversed ? {reversed:true} : {}),
-    ended:/完结|已完|全\s*\d+\s*集/.test(videoInfo.remarks ?? '')};
+    ended:confirmedEnded(videoInfo.remarks,origins.length)};
 }
 
 // Historical totalEpisodes counts raw slots (including SP). Once a regular

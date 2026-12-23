@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useRouter } from 'next/navigation';
 import { api } from '@/lib/client-api';
 import type { SearchResultItem, VideoDetail } from '@/lib/types';
@@ -17,9 +17,10 @@ import { useFocusTrap } from './use-focus-trap';
 import { enqueueDownload } from './download-manager';
 import { inspectEpisodes, playbackConflict } from './season-link';
 import { listViewings, viewingDb, mediaProof, type Viewing } from '@/lib/viewing';
-import { markReleased } from '@/lib/released';
+import { followStatus, retryFollow } from '@/lib/follow-status';
+import { markIdentities, markReleased, projectMarks, type Released } from '@/lib/released';
 import { releasedSeries } from './released-series';
-import { canonicalKey, seasonKey, rowKey, sourceId } from '@/lib/library';
+import { canonicalKey, seasonKey, rowKey, rowEntry, sourceId } from '@/lib/library';
 import { WorkActions, useLibrary } from './library-actions';
 import { Icon } from './icon';
 
@@ -222,7 +223,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
   const store = useAppStore();
   const { toast } = useToast();
   const { library, save } = useLibrary();
-  const [data, setData] = useState<{ origins: string[]; trial: boolean[]; rows: Viewing[]; bindings: Viewing['binding'][] }>();
+  const [data, setData] = useState<{ origins: string[]; identities:string[]; trial: boolean[]; rows: Viewing[]; bindings: Viewing['binding'][] }>();
   const [failed, setFailed] = useState(false);
   const [list, setList] = useState(false);
   const [spoilers, setSpoilers] = useState('strict');
@@ -233,7 +234,8 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
   const dialog = useRef<HTMLDialogElement>(null);
   const { episodes, episodeInfo } = detail;
   const { sourceKey, vodId, name: title, pic } = item;
-  const series = episodes.length > 1;
+  const series = episodes.length > 1 || !!library.sources?.[sourceId(item)]?.proof?.isTv || /电视剧|连续剧|剧集|动漫/.test(detail.videoInfo.typeName ?? '');
+  const report=useSyncExternalStore(followStatus.subscribe, followStatus.get, followStatus.initial);
 
   useEffect(() => {
     let active = true;
@@ -248,6 +250,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
       const trial=items.map((item,i)=>item.reused || playbackConflict(library,sourceKey,vodId,detail,i,item.prior));
       if (!active) return;
       const bindings = (await viewingDb.rules.bulkGet(origins)).map(rule => rule?.revisions.at(-1)?.target);
+      const identities=await markIdentities(sourceId({sourceKey,vodId}),detail,origins,bindings);
       if (active) {
         const local = new Set(origins.filter((_,i)=>!trial[i]));
         const counterparts = new Map<string, string>();
@@ -259,7 +262,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
           const origin = counterparts.get(row.timeline);
           return origin && row.main ? [{...row, origin}] : [];
         });
-        setData({ origins, trial, rows: relevant, bindings:bindings.map((value,i)=>trial[i]?undefined:value) });
+        setData({ origins, identities, trial, rows: relevant, bindings:bindings.map((value,i)=>trial[i]?undefined:value) });
       }
     }
     void read().catch(() => { if (active) setFailed(true); });
@@ -282,10 +285,16 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
     const row=data?.rows.find(row=>row.origin===data.origins[i]);
     return row ? rowKey(library,row) : seasonKey(library,sourceId(item));
   };
+  const projected=new Map<string,Record<string,boolean>|undefined>();
   function watched(index: number) {
     if (!data || data.trial[index]) return false;
     const origin = data.origins[index];
-    return library.entries[keyAt(index)]?.episodeMarks?.[origin] ?? data.rows.some(row => row.origin === origin && row.watched);
+    const key=keyAt(index);
+    const entry=library.entries[key];
+    if(!projected.has(key))projected.set(key,entry && projectMarks(entry,data.origins,data.identities).episodeMarks);
+    const row=data.rows.find(row=>row.origin===origin);
+    const legacy=row && entry?.episodeMarks?.[origin]===undefined ? rowEntry(library,row)?.episodeMarks?.[origin] : undefined;
+    return projected.get(key)?.[origin] ?? legacy ?? data.rows.some(row => row.origin === origin && row.watched);
   }
 
   // Manual watched marks select the next contiguous confirmed episode.
@@ -337,7 +346,7 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
   async function mark(value: boolean) {
     if (!data || checking) return;
     if (range.some(i=>data.trial[i])) { toast('选中范围含待确认的集数，请先核对来源', 'error'); return; }
-    let batches=[{key:keyAt(target),title,origins:range.map(index=>data.origins[index])}];
+    let batches:Released[]=[{key:keyAt(target),title,identities:range.map(i=>data.identities[i]),origins:range.map(index=>data.origins[index])}];
     if(scope==='linked' || scope==='previous'){
       const control=dialog.current;
       setChecking(true);
@@ -357,9 +366,13 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
   const caughtUp=regular.length>0 && regular.every(watched) && /更新至|连载/.test(detail.videoInfo.remarks ?? '');
 
   return <>
-    <WorkActions id={id} title={title} pic={pic} series={series} resume={!!last} />
+    <details><summary className="cursor-pointer text-sm">更多</summary>
+      <WorkActions id={id} title={title} pic={pic} series={series} resume={!!last} />
+    </details>
     {failed && <p role="alert" className="text-warning">读取观看记录失败，仍可单独播放</p>}
-    {caughtUp && <p role="status">已追平，等待更新</p>}
+    {report.failed.includes(id) ? <p role="status" className="text-warning">更新检查失败，保留已知集数
+      <button className="ml-2 underline" onClick={()=>window.dispatchEvent(new Event(retryFollow))}>重试</button></p> :
+      caughtUp && <p role="status">已追平，等待更新</p>}
     {last && <p className="my-3 text-sm text-muted">
       {series && labelAt(current) + ' · '}{formatTime(last.playbackPosition)} · 剩余 {formatTime(Math.max(0, last.duration - last.playbackPosition))}
     </p>}
@@ -407,13 +420,14 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
               {number} {data?.trial[i] ? '独立试播' : seen ? '✓' : row ? '在看' : ''}
             </button>
             {list && <div className="text-xs text-muted flex-1 min-w-0">
+              <p>{episodes[i]?'已发布':'发布状态待核实'} · {info?.duration ? formatTime(info.duration) : row?.duration ? formatTime(row.duration) : '时长未知'} · {episodes[i]?'片源待验证':'暂无片源'}</p>
               <p className="break-words">{reveal || spoilers === 'light' ? label || '暂无分集标题' : '已隐藏剧情'}</p>
               {reveal && <p>{info?.description || '暂无单集简介'}</p>}
               {row && <p>{formatTime(row.playbackPosition)} / {formatTime(row.duration)}</p>}
               {!seen && spoilers !== 'off' && <button className="underline" onClick={() => setExpanded(expanded === i ? undefined : i)}>
                 {expanded === i ? '收起' : '查看本集资料'}
               </button>}
-              <button className="ml-2 underline" disabled={!data} onClick={() => manage(i)}>管理</button>
+              <button className="ml-2 underline" disabled={!data || data.trial[i]} onClick={() => manage(i)}>管理</button>
             </div>}
           </div>;
         })}

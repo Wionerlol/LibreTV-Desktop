@@ -257,3 +257,11 @@ it('keeps original labels paired with playable URLs on the selected line', () =>
   expect(detail.episodeInfo).toEqual([{ label: '第9集' }, { label: '第8集' }]);
   expect(detail.episodes).toEqual(['https://example.test/9.m3u8', 'https://example.test/8.m3u8']);
 });
+
+it('matches optional episode metadata by unique episode, never by order or ambiguous labels',()=>{
+  const vod={vod_play_url:'09$https://example.org/9#08$https://example.org/8#SP$https://example.org/a#SP$https://example.org/b',
+    vod_episodes:[{label:'08',description:'剧情',duration:2700,image:'https://example.org/8.png'},
+      {label:'09',image:'javascript:bad',duration:-1},{label:'SP',description:'不能确定'}]};
+  expect(parseDetail({list:[vod]},{key:'s',name:'站',url:''}).episodeInfo).toEqual([
+    {label:'09'},vod.vod_episodes[0],{label:'SP'},{label:'SP'}]);
+});

@@ -59,3 +59,23 @@ test('an unexpected request to the ephemeral test listener cannot pass a claimed
   assert.equal(result['credential-cross-port'].status, 'FAIL');
   assert.equal(result['credential-canary'].status, 'FAIL');
 });
+
+test('batch acceptance picker is confined to the smoke profile and exercises cancel and collision',async t=>{
+  const {createIntegrationSaveDialog} = require('./integration-acceptance.cjs');
+  const fs = require('node:fs/promises');
+  const path = require('node:path');
+  const root = await fs.mkdtemp(path.join(require('node:os').tmpdir(),'libretv-batch-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  assert.throws(()=>createIntegrationSaveDialog(root),/isolated/);
+  const profile=path.join(root,'LibreTVDesktop-smoke','a'.repeat(32));
+  await fs.mkdir(profile,{recursive:true});
+  const dialog=createIntegrationSaveDialog(profile);
+  const pick=number=>dialog.showSaveDialog(null,{defaultPath:'../bad S01E'+number+'.mp4'});
+  await assert.rejects(pick(12),/Unexpected/);
+  const nine=await pick('09');
+  assert.deepEqual(await pick(11),{canceled:true});
+  assert.deepEqual(await pick(11),nine);
+  const destinations=[nine,await pick('08'),await pick(10)].map(result=>result.filePath);
+  assert.equal(new Set(destinations).size,3);
+  for(const file of destinations)assert.equal(path.dirname(path.dirname(file)),profile);
+});

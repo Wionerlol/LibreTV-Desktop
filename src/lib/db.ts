@@ -14,6 +14,8 @@ import { PERSIST_KEY, flushPendingPersist } from './persist-storage';
  */
 
 export interface HistoryEntry {
+  /** Explicit source match only. Original ordinal and time remain intact. */
+  confirmedEpisode?: {origin:string; evidence:string; label:string};
   /** 主键：`${sourceKey}_${vodId}` */
   id: string;
   sourceKey: string;
@@ -107,6 +109,7 @@ export async function upsertHistory(entry: Omit<HistoryEntry, 'id'>): Promise<vo
   const merged: HistoryEntry = {
     ...existing,
     ...entry,
+    confirmedEpisode:entry.confirmedEpisode,
     id,
     playbackPosition: entry.playbackPosition > 10 || !sameEpisode ? entry.playbackPosition : existing?.playbackPosition ?? 0,
     duration: entry.duration || (sameEpisode && existing?.duration) || 0,
@@ -251,7 +254,13 @@ export function normalizeHistoryRow(row: unknown): HistoryEntry | undefined {
   const vodId = historyIdentifier(item.vodId) ?? historyIdentifier(item.vod_id);
   if (!sourceKey || !vodId) return;
 
+  const match=item.confirmedEpisode as HistoryEntry['confirmedEpisode'];
+  const valid=match && typeof match.origin==='string' && /^[a-f0-9]{64}$/.test(match.origin) &&
+    typeof match.evidence==='string' && match.evidence.length<=4096 &&
+    typeof match.label==='string' && match.label.length<=256 &&
+    !/https?:|[\u0000-\u001f]/i.test(match.label+match.evidence);
   return {
+    ...(valid ? {confirmedEpisode:{origin:match.origin,evidence:match.evidence,label:match.label}} : {}),
     id: `${sourceKey}_${vodId}`,
     sourceKey,
     vodId,

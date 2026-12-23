@@ -98,3 +98,9 @@ it('opens the notified season without borrowing a resume, even across reload, ig
     expect(first.playbackPosition).toBe(1390);
   }
 });
+
+it('sorts by the chosen rating platform only, retaining a remembered custom order separately',()=>{
+  const scored=[{...cards[0],platform:'IMDb',score:9.8,scores:{豆瓣:6}},cards[1],{...cards[2],platform:'IMDb',score:10}];
+  expect(arrangeCards(scored,[],'豆瓣评分/desc').map(x=>x.id)).toEqual(['b','a','c']);
+  expect(arrangeCards(scored,[],'豆瓣评分/asc').map(x=>x.id)).toEqual(['a','b','c']);
+});

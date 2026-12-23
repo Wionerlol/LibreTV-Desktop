@@ -1,6 +1,6 @@
 import { fetchUpstreamJson, getCache, setCache } from './fetch-utils';
 
-type Rating = { value: number | null; votes: number; at: number; id: string };
+type Rating = { cached?:boolean; value: number | null; votes: number; at: number; id: string };
 type Ratings = { Bangumi?: Rating; IMDb?: Rating };
 type Row = Partial<Record<'id'|'entity'|'bgm'|'imdb'|'score'|'votes'|'date', { value: string }>>;
 type Mapping = { bgm?: string; IMDb?: Rating };
@@ -103,7 +103,7 @@ export async function externalRatings(ids: string[], signal: AbortSignal) {
             partial = true;
             // Never keep a cached rating after a changed identifier.
             const prior = lastKnown(id)?.Bangumi;
-            if (prior?.id === link.bgm) ratings.Bangumi = prior;
+            if (prior?.id === link.bgm && prior.value!==null) ratings.Bangumi = {...prior,cached:true};
             if (ratings.IMDb || ratings.Bangumi) items[id] = ratings;
             continue;
           }
@@ -120,7 +120,13 @@ export async function externalRatings(ids: string[], signal: AbortSignal) {
     // and their original timestamps, never a new claim of missing scores.
     for (const id of missing) {
       const prior = lastKnown(id);
-      if (prior?.IMDb || prior?.Bangumi) items[id] = prior;
+      if (!prior) continue;
+      const saved:Ratings={};
+      for(const platform of ['Bangumi','IMDb'] as const){
+        const rating=prior[platform];
+        if(rating && rating.value!==null) saved[platform]={...rating,cached:true};
+      }
+      if(saved.IMDb || saved.Bangumi) items[id]=saved;
     }
   }
   return { items, partial };

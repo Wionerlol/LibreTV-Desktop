@@ -1,3 +1,4 @@
+import { selectScore, compareScores, platforms, type Platform, type Scores } from '@/lib/catalog';
 import { followSource } from '@/lib/follow';
 import { canonicalKey, sourceId, rowEntry, rowKey, playbackState, workKey, type Entry, type Library } from '@/lib/library';
 import type { Viewing } from '@/lib/viewing';
@@ -37,6 +38,7 @@ export function libraryCards(rows: Viewing[], data: Library): Card[] {
   const state = playbackState(rows);
   const active = new Map<string, Viewing>();
   const timelines = new Map<string, string>();
+  const watchedAt=new Map<string,number>();
   const watched = new Map<string, Set<string>>();
   const members = new Set(data.lists.filter(list => !list.rule).flatMap(list => list.members));
   for (const row of rows) {
@@ -48,6 +50,7 @@ export function libraryCards(rows: Viewing[], data: Library): Card[] {
     if (rowEntry(data,row)?.episodeMarks?.[row.origin] ?? row.watched) {
       const seen = watched.get(id) ?? new Set<string>();
       seen.add(row.timeline);
+      if(row.watched)watchedAt.set(id,Math.max(watchedAt.get(id) ?? 0,row.timestamp));
       watched.set(id, seen);
     }
     if (!row.sustained && !row.watched && !(row.main && state(row).rewatch)) continue;
@@ -84,7 +87,8 @@ export function libraryCards(rows: Viewing[], data: Library): Card[] {
     }).sort((a,b)=>(b.updated ?? 0)-(a.updated ?? 0));
     const title = row && data.seasons?.[id] ? row.title : entry.title;
     const current=row && rowEntry(data,row) || entry;
-    return [{ ...entry, title, id, row, playing, completed, watchedCount: seen.size,
+    const finished=Math.max(watchedAt.get(id) ?? 0,...group.map(k=>data.entries[k].watchedAt ?? 0));
+    return [{ ...entry, title, id, row, playing, completed, watchedCount: seen.size,watchedAt:finished || undefined,
       ...(batches[0] ?? {latest:current.latest,ignored:current.ignored,updated:current.updated,
       remaining:current.updateOrigins?.length ? 0 : undefined}) }];
   });
@@ -135,7 +139,11 @@ export function listCards(cards: Card[], list: Library['lists'][number]) {
   }
 }
 
-export function arrangeCards(cards: Card[], order: string[], sort: string) {
+function ratings(card:Card):Scores{
+  return {...card.platform && card.score!==undefined ? {[card.platform]:card.score}:{},...card.scores};
+}
+
+export function arrangeCards(cards: Card[], order: string[], sort: string, priority:readonly Platform[]=platforms) {
   const rank = new Map(order.map((id, i) => [id, i]));
   const [mode, direction] = sort.split('/');
   const sign = direction === 'asc' ? 1 : -1;
@@ -143,9 +151,19 @@ export function arrangeCards(cards: Card[], order: string[], sort: string) {
     if (mode === '观看') return card.row?.timestamp;
     if (mode === '更新') return card.updated;
     if (mode === '上映') return card.year;
-    if (mode === '评分') return card.platform ? card.score : undefined;
+    if(mode==='收藏')return card.starredAt ?? card.added;
+    if(mode==='想看')return card.wantedAt ?? card.added;
+    if(mode==='看完')return card.watchedAt;
     return card.added;
   };
+  if(mode.endsWith('评分')){
+    const platform=platforms.find(p=>p===mode.slice(0,-2)) ?? priority[0];
+    return [...cards].sort((a,b)=>compareScores(ratings(a),ratings(b),platform,sign===1,priority))
+      .map(card=>{
+        const selected=selectScore(ratings(card),platform,priority);
+        return {...card,score:selected?.value,platform:selected?.platform};
+      });
+  }
   return [...cards].sort((a, b) => {
     if (mode === '自定义') return (rank.get(a.id) ?? order.length) - (rank.get(b.id) ?? order.length);
     if (mode === '名称') return sign * a.title.localeCompare(b.title, 'zh-CN', { numeric: true });

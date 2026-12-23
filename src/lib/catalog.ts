@@ -5,7 +5,7 @@ export type Platform = typeof platforms[number];
 // null is a confirmed absence, undefined means we do not know.
 export type Scores = Partial<Record<Platform, number | null>>;
 export type Filter = { platform: Platform; min: number; rule: 'default' | 'strict' | 'any' };
-export type Work = DoubanItem & { cachedRating?:boolean; extra?:Supplement; heat?:number; key: string; provider: Platform; scores: Scores; rank?: number };
+export type Work = DoubanItem & { failedAt?:number; cachedRating?:boolean; extra?:Supplement; heat?:number; key: string; provider: Platform; scores: Scores; rank?: number };
 export const charts = [
   { label: '近期口碑', name: '豆瓣电影周榜', type: 'weekly', tag: 'douban_movie_weekly' },
   { label: '实时热门', name: '豆瓣热门电影', type: 'movie', tag: '热门' },
@@ -29,16 +29,19 @@ export function asWork(item: DoubanItem, feed: Feed): Work {
   } };
 }
 
-type SubjectInfo = Pick<DoubanItem,'id'|'rating'|'ratingUnknown'|'retrieved'|'directors'|'cast'|'year'|'region'|'genre'|'isTv'>;
+type SubjectInfo = Pick<DoubanItem,'id'|'rating'|'ratingUnknown'|'retrieved'|'directors'|'cast'|'summary'|'year'|'region'|'genre'|'isTv'>;
 
 // The two endpoints have different cache lifetimes. Merge metadata separately
 // from the score, its observation time and votes. Never copy a list position
 // or an older confirmed absence from a different response into the current row.
 export function mergeSubject(row:Work, info?:SubjectInfo, failed=false):Work {
   if (!info || row.provider!=='豆瓣' || info.id!==row.id) return row;
-  const merged = {...row,year:info.year ?? row.year,region:info.region ?? row.region,
+  const merged = {...row,summary:info.summary ?? row.summary,year:info.year ?? row.year,region:info.region ?? row.region,
     genre:info.genre ?? row.genre,isTv:info.isTv ?? row.isTv,
     directors:info.directors ?? row.directors,cast:info.cast ?? row.cast};
+  // A failed list refresh leaves both list and subject responses in React
+  // Query. Only a newer independent observation can clear that failure.
+  if (row.failedAt && (info.retrieved ?? 0)<=row.failedAt) failed=true;
   if (failed && (!info.rating || !info.retrieved)) return merged;
   const latestDetail = (info.retrieved ?? 0) > (row.retrieved ?? 0) || row.retrieved===undefined;
   const newest = latestDetail ? info : row;
@@ -46,7 +49,7 @@ export function mergeSubject(row:Work, info?:SubjectInfo, failed=false):Work {
   const fallback = newest.ratingUnknown && !!previous.rating;
   const source = fallback ? previous : newest;
   const value = source.rating===undefined ? (source.ratingUnknown ? undefined : null) : Number(source.rating);
-  return {...merged,rating:source.rating,ratingUnknown:source.ratingUnknown,retrieved:source.retrieved,
+  return {...merged,failedAt:source===info && !failed ? undefined : row.failedAt,rating:source.rating,ratingUnknown:source.ratingUnknown,retrieved:source.retrieved,
     cachedRating:fallback || (source===row ? row.cachedRating : failed),
     votes:source===row ? row.votes : undefined,scores:{...row.scores,豆瓣:value}};
 }
@@ -54,10 +57,31 @@ export function mergeSubject(row:Work, info?:SubjectInfo, failed=false):Work {
 // React Query keeps the prior result on refetch failure. A historical numeric
 // score remains useful with its original date, a stale absence cannot authorize
 // substituting another platform's score.
-export function cachedWork(row:Work):Work {
+export function cachedWork(row:Work,failedAt=Date.now()):Work {
+  row={...row,failedAt};
   const score=row.scores[row.provider];
   if (typeof score==='number' && row.retrieved) return {...row,cachedRating:true};
   return {...row,rating:undefined,ratingUnknown:true,votes:undefined,scores:{...row.scores,[row.provider]:undefined}};
+}
+
+// Preserve the first chart slot. Multiple recommendation feeds can have
+// independent refresh times for the very same platform and subject.
+export function uniqueWorks(rows:Work[]) {
+  const works = new Map<string,Work>();
+  for(const row of rows){
+    const old=works.get(row.key);
+    if(!old){ works.set(row.key,row); continue; }
+    const latest=(row.retrieved ?? 0)>(old.retrieved ?? 0) ||
+      row.retrieved===old.retrieved && !!old.failedAt && !row.failedAt;
+    const newer=latest ? row : old, other=latest ? old : row;
+    const combined={...newer,heat:newer.heat ?? other.heat,summary:newer.summary ?? other.summary,
+      genre:newer.genre ?? other.genre,year:newer.year ?? other.year,region:newer.region ?? other.region};
+    if(newer.ratingUnknown && other.rating && other.retrieved) {
+      works.set(row.key,{...combined,rating:other.rating,ratingUnknown:false,votes:other.votes,
+        retrieved:other.retrieved,scores:other.scores,cachedRating:true});
+    } else works.set(row.key,combined);
+  }
+  return [...works.values()];
 }
 
 export function selectScore(scores: Scores, platform: Platform, order: readonly Platform[] = platforms) {
@@ -131,7 +155,7 @@ export function seriesTitle(title:string) {
   return title.replace(/\s*(?:第[一二三四五六七八九十百零〇两\d]+季|Season\s*\d+|S\d+)\s*$/iu,'').trim();
 }
 
-export type ExternalRating = {value:number|null;votes:number;at:number;id:string};
+export type ExternalRating = {cached?:boolean;value:number|null;votes:number;at:number;id:string};
 export type Supplement = Partial<Record<'Bangumi'|'IMDb',ExternalRating>>;
 export type RatingBatch = {items:Record<string,Supplement>;partial:boolean};
 
@@ -145,11 +169,17 @@ export function withRatings(row:Work, batch:RatingBatch|undefined, failed=false)
   const extra = row.provider==='豆瓣' && /^\d+$/.test(row.id) && batch?.items?.[row.id];
   if (!extra) return row;
   const scores = {...row.scores};
+  const evidence:Supplement={};
   for (const key of ['Bangumi','IMDb'] as const) {
-    const n = extra[key]?.value;
-    if ((!failed && n===null) || typeof n==='number' && n>0 && n<=10) scores[key]=n;
+    const rating = extra[key];
+    if (!rating) continue;
+    const n=rating.value;
+    if ((!failed && !rating.cached && n===null) || typeof n==='number' && n>0 && n<=10) {
+      scores[key]=n;
+      evidence[key]=failed ? {...rating,cached:true} : rating;
+    }
   }
-  return {...row,scores,extra};
+  return {...row,scores,extra:evidence};
 }
 
 // A user may disambiguate missing season labels, but explicit numbers

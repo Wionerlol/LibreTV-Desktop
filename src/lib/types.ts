@@ -41,7 +41,7 @@ export interface VideoInfo {
 }
 
 export interface VideoDetail {
-  episodeInfo?: { label: string; image?: string; description?: string }[];
+  episodeInfo?: { label: string; duration?: number; image?: string; description?: string }[];
   episodes: string[];
   videoInfo: VideoInfo;
 }

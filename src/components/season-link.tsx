@@ -49,7 +49,7 @@ export function playbackConflict(data:Library,sourceKey:string,vodId:string,deta
     if(actual && actual!==prior.title.trim())return true;
     // The saved title itself can name a specific cut. Detect newly supplied
     // edition evidence separately, without rejecting an unchanged title.
-    const variant=/预告|解说|花絮|剪辑版|删减版|加长版|特别版|导演剪辑|抢先|枪版|片段|精编|特辑|番外|trailer|teaser/i;
+    const variant=/预告|解说|花絮|剪辑版|未删减|无删减|删减版?|加长版?|uncut|extended cut|theatrical cut|特别版|导演剪辑|抢先|枪版|片段|精编|特辑|番外|trailer|teaser/i;
     if(variant.test([detail.videoInfo.typeName,detail.videoInfo.remarks].join(' ')))return true;
     const sourceLabel=detail.episodeInfo?.[index]?.label;
     return sourceLabel!==prior.episodeLabel &&

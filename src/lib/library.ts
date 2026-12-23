@@ -1,8 +1,12 @@
+import type { Scores } from './catalog';
 import type { Viewing } from './viewing';
 
 export type Entry = {
   title: string; score?: number; platform?: string; year?: number; region?: string; genre?: string; pic?: string; added: number; want?: boolean; star?: boolean;
   follow?: boolean; hidden?: boolean; watched?: boolean; removed?: boolean;
+  scores?: Scores; starredAt?:number; wantedAt?:number; watchedAt?:number;
+  markIdentities?: Record<string,{origin:string;value:boolean}>;
+  endedOrigins?: string[];
   episodeMarks?: Record<string,boolean>;
   updateOrigins?: string[]; hiddenAt?: number; ignored?: number; observed?: number; latest?: number; updated?: number;
 };
@@ -23,12 +27,17 @@ export function isLibrary(value: unknown): value is Library {
     && validLinks(data) && !Array.isArray(data.entries) && Object.entries(data.entries).every(([key,e]) =>
       !(key in Object.prototype) && !!e && typeof e.title === 'string' && Number.isFinite(e.added)
       && (e.pic === undefined || typeof e.pic === 'string' && /^https?:\/\//i.test(e.pic))
+      && (e.scores===undefined || !!e.scores && typeof e.scores==='object' && !Array.isArray(e.scores) &&
+        Object.entries(e.scores).every(([k,v])=>['豆瓣','IMDb','TMDB','Bangumi'].includes(k) && (v===null || Number.isFinite(v))))
+      && (e.markIdentities===undefined || !!e.markIdentities && typeof e.markIdentities==='object' && !Array.isArray(e.markIdentities) &&
+        Object.entries(e.markIdentities).every(([k,v])=>/^[a-f0-9]{64}$/.test(k) && !!v && typeof v.origin==='string' && /^[a-f0-9]{64}$/.test(v.origin) && typeof v.value==='boolean'))
+      && (e.endedOrigins===undefined || Array.isArray(e.endedOrigins) && e.endedOrigins.every(v=>typeof v==='string' && /^[a-f0-9]{64}$/.test(v)))
       && (e.updateOrigins === undefined || Array.isArray(e.updateOrigins) && e.updateOrigins.every(v => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)))
       && (e.episodeMarks === undefined || !!e.episodeMarks && typeof e.episodeMarks==='object' &&
         Object.entries(e.episodeMarks).every(([k,v])=>/^[a-f0-9]{64}$/.test(k) && typeof v==='boolean'))
       && [e.platform,e.region,e.genre].every(x => x === undefined || typeof x === "string")
       && [e.want,e.star,e.follow,e.hidden,e.watched,e.removed].every(x => x === undefined || typeof x === 'boolean')
-      && [e.score,e.year,e.observed,e.latest,e.updated,e.ignored,e.hiddenAt].every(x => x === undefined || Number.isFinite(x)))
+      && [e.score,e.year,e.starredAt,e.wantedAt,e.watchedAt,e.observed,e.latest,e.updated,e.ignored,e.hiddenAt].every(x => x === undefined || Number.isFinite(x)))
     && (data.pin === undefined || typeof data.pin === 'string')
     && Array.isArray(data.lists) && data.lists.every(list => list && typeof list.id === 'string'
       && typeof list.title === 'string' && strings(list.members) && (!list.rule || typeof list.rule === 'string'))
@@ -107,7 +116,32 @@ export function rowKey(data:Library,row:Viewing) {
 }
 
 export function rowEntry(data:Library,row:Viewing):Entry|undefined {
-  return data.entries[rowKey(data,row)];
+  const id=rowKey(data,row);
+  const entry=data.entries[id];
+  const root=canonicalKey(data,id);
+  // Old linked seasons stored individual marks on the series root. An
+  // exact source-scoped digest is evidence; a series total never is.
+  const mark=root!==id ? data.entries[root]?.episodeMarks?.[row.origin] : undefined;
+  if(!entry || mark===undefined || entry.episodeMarks?.[row.origin]!==undefined)return entry;
+  return {...entry,episodeMarks:{...entry.episodeMarks,[row.origin]:mark}};
+}
+
+// Move only a proven per-media mark from the legacy shared bucket. This
+// makes later unlinks reversible without assigning ambiguous counts.
+export function recoverSeasonMarks(data:Library,rows:Viewing[]) {
+  let entries=data.entries;
+  for(const row of rows){
+    const key=rowKey(data,row);
+    const root=canonicalKey(data,key);
+    if(root===key || !entries[key] || row.binding===null)continue;
+    const value=entries[root]?.episodeMarks?.[row.origin];
+    if(value===undefined || entries[key].episodeMarks?.[row.origin]!==undefined)continue;
+    const marks={...entries[root].episodeMarks};
+    delete marks[row.origin];
+    entries={...entries,[root]:{...entries[root],episodeMarks:marks},
+      [key]:{...entries[key],episodeMarks:{...entries[key].episodeMarks,[row.origin]:value}}};
+  }
+  return entries===data.entries ? data : {...data,entries};
 }
 
 export function canonicalKey(data:Library,id:string) {
@@ -134,6 +168,7 @@ export function consolidate(data:Library):Library {
     if(!current)entries[id]=old;
     else {
       const merged={...old,...current,added:Math.min(current.added,old.added),
+        markIdentities:{...old.markIdentities,...current.markIdentities},
         episodeMarks:{...old.episodeMarks,...current.episodeMarks}};
       for(const flag of ['star','want','follow','watched','hidden','removed'] as const){
         if(old[flag]===undefined || current[flag]===undefined)continue;
@@ -173,8 +208,10 @@ export function consolidate(data:Library):Library {
 export function editSeries(data:Library,id:string,values:Partial<Entry>):Library {
   const entries={...data.entries};
   const root=canonicalKey(data,id);
+  const times={...values.want ? {wantedAt:Date.now()} : {},...values.star ? {starredAt:Date.now()} : {},
+    ...values.watched ? {watchedAt:Date.now()} : {}};
   for(const key of Object.keys(entries)){
-    if(canonicalKey(data,key)===root)entries[key]={...entries[key],...values};
+    if(canonicalKey(data,key)===root)entries[key]={...entries[key],...values,...times};
   }
   return {...data,entries};
 }
@@ -229,6 +266,29 @@ export function playbackState(rows: Viewing[]) {
   };
 }
 
+export function isSeries(row:Viewing,library:Library){
+  const link=library.sources?.[sourceId(row)];
+  return row.totalEpisodes>1 || !!link?.proof?.isTv || !!library.seasons?.[workKey(row,library)] ||
+    link?.proof?.isTv!==false && (rowEntry(library,row)?.follow!==undefined || !!row.regularCount);
+}
+
+// A single published episode is not proof that the work is a movie.
+// Keep the pin until every season has a confirmed terminal snapshot.
+export function pinComplete(rows:Viewing[],library:Library) {
+  const id=library.pin;
+  if(!id)return false;
+  const fixed=rows.find(r=>r.main && workKey(r,library)===id);
+  if(!fixed)return false;
+  const state=playbackState(rows);
+  if(!isSeries(fixed,library))return !state(fixed,rowEntry(library,fixed)).playing;
+  const seasons=Object.keys(library.entries).filter(k=>canonicalKey(library,k)===id);
+  return seasons.length>0 && seasons.every(key=>{
+    const entry=library.entries[key];
+    return !!entry.endedOrigins?.length && entry.endedOrigins.every(origin=>
+      entry.episodeMarks?.[origin] ?? rows.some(r=>r.main && r.origin===origin && r.watched));
+  });
+}
+
 export function resumeRows(rows: Viewing[], library: Library) {
   const seen = new Set<string>();
   const state = playbackState(rows);
@@ -246,7 +306,9 @@ export function resumeRows(rows: Viewing[], library: Library) {
     const season=catalogSource(library,row);
     const linkedSeason=season && (row.binding===undefined || row.binding==='auto') &&
       (!row.sharedWork || row.sharedWork===sourceId(row)) && library.seasons?.[season]?.fromSource===sourceId(row);
-    const release = !!entry?.follow && !!entry.latest && entry.latest > Math.max(entry.ignored ?? 0, row.totalEpisodes);
+    const release = !!entry?.follow && !!entry.latest && entry.latest > (entry.ignored ?? 0) &&
+      (entry.updateOrigins?.length ? entry.updateOrigins.some(origin=>!(entry.episodeMarks?.[origin] ?? finished.has(origin))) :
+        entry.latest > (row.regularCount ?? row.totalEpisodes));
     return (!hidden || key === library.pin) && (playing || !entry?.watched && (next || release || linkedSeason));
   });
   // The latest unfinished title keeps the first slot. New episodes affect

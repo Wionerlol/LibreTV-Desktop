@@ -5,9 +5,9 @@ import { useAuth } from './auth';
 import { useLibrary } from './library-actions';
 import { api } from '@/lib/client-api';
 import { enabledSource } from '@/lib/store';
-import { releasedSeason } from '@/lib/released';
+import { projectMarks, releasedSeason } from '@/lib/released';
 import { readLibrary, rowKey, sourceId } from '@/lib/library';
-import { followSource, observeRelease, followChange, numberedSeries, updateOrigins } from '@/lib/follow';
+import { confirmedEnded, followSource, observeRelease, followChange, numberedSeries, updateOrigins } from '@/lib/follow';
 import { followStatus, retryFollow } from '@/lib/follow-status';
 import { listViewings, viewingDb } from '@/lib/viewing';
 
@@ -60,7 +60,9 @@ export function FollowChecks() {
                 JSON.stringify(current.sources?.[sourceId(row)])!==JSON.stringify(link) ||
                 !fresh || JSON.stringify(fresh)!==JSON.stringify(entry) ||
                 series.count < Math.max(fresh.observed ?? 0,fresh.latest ?? 0,fresh.ignored ?? 0)) continue;
-            const next = followChange(fresh, row, series, Date.now());
+            let next = followChange(projectMarks(fresh,release.origins,release.identities), row, series, Date.now());
+            const endedOrigins=series.ended ? release.origins : undefined;
+            if(JSON.stringify(endedOrigins)!==JSON.stringify(fresh.endedOrigins))next={...next,endedOrigins};
             const updated = origins && next.latest === series.count ? { ...next, updateOrigins: origins } : next;
             if (updated !== fresh && !save(data => ({ ...data, entries: { ...data.entries, [key]: updated } }))) break;
             failed.delete(key);
@@ -80,14 +82,16 @@ export function FollowChecks() {
             if(!source)continue;
             const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(8000)]);
             const detail=await api.detail(vodId,source,signal);
-            const {origins}=await releasedSeason(snapshot,ref,detail,bindings,undefined,rows);
+            const {origins,identities}=await releasedSeason(snapshot,ref,detail,bindings,undefined,rows);
             const current=readLibrary();
             if(signal.aborted || enabledSource(sourceKey)!==source ||
                JSON.stringify(snapshot.seasons)!==JSON.stringify(current.seasons) ||
                JSON.stringify(snapshot.sources?.[ref])!==JSON.stringify(current.sources?.[ref]) ||
                JSON.stringify(entry)!==JSON.stringify(current.entries[key]) ||
                origins.length<Math.max(entry.latest ?? 0,entry.observed ?? 0,entry.ignored ?? 0))continue;
-            const next=observeRelease(entry,origins,Date.now());
+            let next=observeRelease(projectMarks(entry,origins,identities),origins,Date.now());
+            const endedOrigins=confirmedEnded(detail.videoInfo.remarks,origins.length) ? origins : undefined;
+            if(JSON.stringify(endedOrigins)!==JSON.stringify(entry.endedOrigins))next={...next,endedOrigins};
             if(next!==entry && !save(data=>({...data,entries:{...data.entries,[key]:next}})))break;
             failed.delete(key);
           } catch { /* Unverified seasons remain retryable. */ }

@@ -6,6 +6,8 @@ import Link from 'next/link';
 import {
   listViewings, viewingSessions, viewingDb, previewCorrection, applyCorrection, undoCorrection, type Viewing,
 } from '@/lib/viewing';
+import { api } from '@/lib/client-api';
+import { inspectEpisodes } from '@/lib/catalog-playback';
 import { episodeLabel, episodeNumber } from '@/lib/episode-label';
 import { workKey } from '@/lib/library';
 import { LibraryActions, useLibrary } from './library-actions';
@@ -149,7 +151,7 @@ export function HistoryPanel({ open, onClose }: { open: boolean; onClose: () => 
           </details>}
         </article>;
       })}
-      {total > 0 && <h3 className="text-sm text-muted mb-2">旧版记录 · 未核对季集</h3>}
+      {total > 0 && <h3 className="text-sm text-muted mb-2">旧版记录 · 按原片源核对季集</h3>}
       {!history || recent === undefined ? (
         <LoadingState />
       ) : !visible.length && (groups.length || recent === null) ? null : !total && !recent?.length ? (
@@ -198,6 +200,42 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
   const [imgFailed, setImgFailed] = useState(false);
   const source = resolveSource({ customAPIs, envSources }, item.sourceKey);
 
+  const [choices,setChoices]=useState<NonNullable<HistoryEntry['confirmedEpisode']>[]>();
+  const [choice,choose]=useState('');
+  const [busy,setBusy]=useState(false);
+  const match=item.confirmedEpisode;
+  async function review(){
+    if(!source || busy)return;
+    setBusy(true);
+    try{
+      const detail=await api.detail(item.vodId,source,AbortSignal.timeout(10000));
+      if(detail.videoInfo.sourceKey!==item.sourceKey || detail.videoInfo.title?.trim()!==item.title.trim())
+        throw Error('作品已变化，未修改旧记录');
+      const items=await inspectEpisodes(item.sourceKey,item.vodId,detail);
+      const available=items.flatMap(({origin,evidence,reused},i)=>{
+        const label=detail.episodeInfo?.[i]?.label || '未标注集号';
+        if(reused || /https?:/i.test(label+evidence) || label.length>256 || evidence.length>4096)return [];
+        return [{origin,evidence,label:label+' · 源第 '+(i+1)+' 项'}];
+      });
+      if(!available.length)throw Error('无法确认原分集');
+      choose('');
+      setChoices(available);
+    }catch{toast('暂时无法核对原片源，已保留旧位置','warning');}
+    finally{setBusy(false);}
+  }
+  async function saveMatch(value?:HistoryEntry['confirmedEpisode']){
+    try{
+      await db.transaction('rw',db.history,async()=>{
+        const current=await db.history.get(item.id);
+        if(!current || current.timestamp!==item.timestamp || JSON.stringify(current.confirmedEpisode)!==JSON.stringify(match))
+          throw Error();
+        await db.history.update(item.id,{confirmedEpisode:value});
+      });
+      setChoices(undefined);
+      toast(value?'已核对分集，原位置保持不变':'已解除旧记录关联','success');
+    }catch{toast('旧记录发生变化，请重新核对','warning');}
+  }
+
   const hasPercent =
     item.playbackPosition > 10 && item.duration > 0 && item.playbackPosition < item.duration * 0.95;
   const percent = hasPercent ? Math.round((item.playbackPosition / item.duration) * 100) : 0;
@@ -240,9 +278,9 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
   return (
     <li className="relative group">
       <Link
-        href={href + '&position=' + item.playbackPosition}
+        href={href + '&position=' + item.playbackPosition + (match?'&origin='+match.origin+'&legacy=1':'')}
         onClick={e => {
-          if (item.playbackPosition > 0 && !window.confirm('旧记录只有源内集序，请核对集数和版本。仍从原时间继续吗？')) e.preventDefault();
+          if (!match && item.playbackPosition > 0 && !window.confirm('旧记录只有源内集序，请核对集数和版本。仍从原时间继续吗？')) e.preventDefault();
         }}
         className="block bg-card hover:bg-hover rounded-lg p-3 pr-10 transition-colors"
       >
@@ -278,6 +316,19 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
           </div>
         </div>
       </Link>
+      <div className="flex flex-wrap items-center gap-2 px-3 pb-2 text-xs">
+        {match && <span>已核对 · {match.label}</span>}
+        <button className="text-accent" disabled={!source || busy} onClick={review}>{busy?'正在查找原片源':'纠正旧记录'}</button>
+        {match && <button onClick={()=>saveMatch()}>解除关联</button>}
+        {choices && <>
+          <select className="bg-chip max-w-full" aria-label="核对原分集" value={choice} onChange={e=>choose(e.target.value)}>
+            <option value="">请选择原片源的分集</option>
+            {choices.map(c=><option key={c.origin} value={c.origin}>{c.label}</option>)}
+          </select>
+          <button disabled={!choice} onClick={()=>saveMatch(choices.find(c=>c.origin===choice))}>确认同版 · {formatTime(item.playbackPosition)}</button>
+          <button onClick={()=>setChoices(undefined)}>取消</button>
+        </>}
+      </div>
       <button
         className={cn(
           'absolute right-2 top-2 p-2 rounded-full text-faint hover:text-danger',
@@ -295,18 +346,10 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
   );
 }
 
-function originalFact(item: Viewing) {
-  const { main, timeline, binding, sharedWork, ...row } = item;
-  void main;
-  void timeline;
-  void binding;
-  void sharedWork;
-  return row;
-}
-
 function Session({ item, all, historical }: { item: Viewing; all: Viewing[]; historical?: boolean }) {
   const [edit, setEdit] = useState(false);
   const [actions, setActions] = useState(false);
+  const {library}=useLibrary();
   const { toast } = useToast();
   const binding = item.binding && item.binding !== 'auto' ? item.binding : null;
   const href = buildWatchUrl({ sourceKey: item.sourceKey, vodId: item.vodId,
@@ -329,7 +372,7 @@ function Session({ item, all, historical }: { item: Viewing; all: Viewing[]; his
     <div className="flex gap-3 flex-wrap text-xs items-center py-1">
       {local ? <span>在下载中打开 · {formatTime(item.playbackPosition)}</span> :
         <Link className="text-accent font-medium" href={href + (resume ? '&intent=resume' :
-          '&intent=trial&position=' + item.playbackPosition)}>
+          '&intent=trial&position=' + item.playbackPosition + '&historyEvent=' + encodeURIComponent(item.id))}>
           {resume ? '继续观看' : '回看'} · {formatTime(item.playbackPosition)}
         </Link>}
       {!local && !item.main && item.eligible && <Link href={href + '&intent=resume&resumeEvent=' + item.id}>从此轮继续</Link>}
@@ -338,11 +381,16 @@ function Session({ item, all, historical }: { item: Viewing; all: Viewing[]; his
       <button aria-expanded={actions} onClick={() => setActions(!actions)}>更多</button>
     </div>
     {actions && <div className="flex flex-wrap gap-2 items-center py-2">
-      <LibraryActions item={item} />
+      <LibraryActions item={item} resumable={all.some(row=>row.main && workKey(row,library)===workKey(item,library))} />
       <button className="text-danger text-xs" onClick={() => {
-        void viewingDb.facts.delete(item.id).then(() => toast('已移除本次观看及位置', 'info', {
+        void viewingDb.transaction('rw',viewingDb.facts,async()=>{
+          const original=await viewingDb.facts.get(item.id);
+          if(!original || original.sequence!==item.sequence)throw Error('记录已变化');
+          await viewingDb.facts.delete(item.id);
+          return original;
+        }).then(original => toast('已移除本次观看及位置', 'info', {
           action: { label: '撤销', onClick: () => {
-            void viewingDb.facts.add(originalFact(item)).catch(() => toast('记录已变化，未覆盖', 'warning'));
+            void viewingDb.facts.add(original).catch(() => toast('记录已变化，未覆盖', 'warning'));
           } },
         })).catch(() => toast('删除失败', 'error'));
       }}>删除本次记录</button>

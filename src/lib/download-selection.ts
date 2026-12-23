@@ -70,7 +70,7 @@ export function downloadProgress(rows: Viewing[], library: Library) {
   const state = playbackState(rows);
   return (key: string, origin: string, source?: Entry) => {
     const row = active.get(key);
-    const entry = row && rowEntry(library, row);
+    const entry = source?.markIdentities ? source : row && rowEntry(library, row);
     const mark = source?.episodeMarks?.[origin] ?? entry?.episodeMarks?.[origin];
     const playback = row && state(row, entry);
     const watched = row && playback?.rewatch ? row.watched : mark ?? (playback ? !playback.playing : false);

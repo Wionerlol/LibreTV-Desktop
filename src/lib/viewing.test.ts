@@ -1,7 +1,7 @@
 import { beforeEach, it, expect, vi } from 'vitest';
 import {
   applyCorrection, exportViewing, linkEquivalent, listViewings, previewCorrection, restoreViewing,
-  startViewing, undoCorrection, viewingDb, viewingSessions, viewingOrigin, viewingStatus,
+  startViewing, undoCorrection, mediaProof, resolveMediaOrigin, viewingDb, viewingSessions, viewingOrigin, viewingStatus,
 } from './viewing';
 
 vi.mock('dexie', () => {
@@ -305,4 +305,89 @@ it('does not guess between directors if the provider later omits the distinguish
   await play(0.25,'resume',input).detach();
   expect(await startViewing(a).restore()).toBe(960);
   expect(await startViewing(b).restore()).toBe(1390);
+});
+
+it('validates the original trial address against its full director, cut and episode',async()=>{
+  const trial={...input,episodeLabel:'S01E07',proof:mediaProof({director:'John Smith',remarks:'院线版'})};
+  await play(120,'trial',trial).detach();
+  const [old]=await listViewings();
+  expect(await resolveMediaOrigin(trial)).toBe(old.origin);
+  for(const other of [{...trial,episodeLabel:'S01E09'},
+    {...trial,proof:mediaProof({director:'John Baker',remarks:'院线版'})},
+    {...trial,proof:mediaProof({director:'John Smith',remarks:'未删减'})}]){
+    expect(await resolveMediaOrigin(other)).not.toBe(old.origin);
+  }
+});
+
+it('keeps both independently reachable after undoing a provider-repaired correction',async()=>{
+  const old={...input,episodeLabel:'S01E03'};
+  const fixed={...input,episodeLabel:'S01E08'};
+  await play(1390,'rewatch',old).detach();
+  const original=await viewingOrigin(old);
+  const plan=await previewCorrection([original],{work:'晴空',season:1,episode:8,cut:'原版'});
+  await applyCorrection(plan);
+  await play(2100,'rewatch',fixed).detach();
+  const snapshot=await exportViewing();
+  await viewingDb.facts.clear();
+  await viewingDb.rules.clear();
+  expect((await restoreViewing(snapshot,false)).invalid).toBe(0);
+  expect(await startViewing(old).restore()).toBe(2100);
+  await undoCorrection(plan.id);
+  expect((await exportViewing()).facts).toEqual(snapshot.facts);
+  expect(await startViewing(old).restore()).toBe(1390);
+  expect(await startViewing(fixed).restore()).toBe(2100);
+  const restored=await resolveMediaOrigin(fixed);
+  expect(restored).not.toBe(original);
+  expect((await listViewings()).filter(row=>row.main).map(row=>row.origin)).toEqual([restored,original]);
+  const detach=await previewCorrection([restored],null);
+  await applyCorrection(detach);
+  expect(await startViewing(old).restore()).toBe(1390);
+  expect(await startViewing(fixed).restore()).toBe(2100);
+});
+
+it('does not transfer positions across different directors or similarly named editions',async()=>{
+  for(const [first,second] of [['删减版','未删减版'],['院线版','未删减'],['theatrical cut','uncut'],['普通版','导演剪辑版']]){
+    const a={...input,proof:mediaProof({director:'John Smith',remarks:first})};
+    const b={...input,proof:mediaProof({director:'John Smith',remarks:second})};
+    await play(1390,'rewatch',a).detach();
+    expect(await startViewing(b).restore()).toBe(0);
+    await play(2100,'rewatch',b).detach();
+    expect(await startViewing(a).restore()).toBe(1390);
+    expect(await startViewing(b).restore()).toBe(2100);
+    expect(await startViewing({...a,proof:{...a.proof,director:'John Baker'}}).restore()).toBe(0);
+    await viewingDb.facts.clear();
+  }
+});
+
+it('roundtrips local provenance and does not export a URL as a task identifier',async()=>{
+  await play(1390,'rewatch',{...input,localTaskId:'dl_1'}).detach();
+  await play(1500,'trial',{...input,localTaskId:'https://example.invalid/?secret'}).detach();
+  const snapshot=await exportViewing();
+  expect(snapshot.omitted).toBe(0);
+  expect(JSON.stringify(snapshot)).not.toContain('secret');
+  await viewingDb.facts.clear();
+  expect((await restoreViewing(snapshot,false)).invalid).toBe(0);
+  expect((await listViewings()).find(row=>row.main)?.localTaskId).toBe('dl_1');
+});
+
+it('isolates reversed same-number seasons and a third cut across correction, reimport and undo',async()=>{
+  const urls=['s2','s1','alternate'];
+  const media=urls.map((mediaUrl,episodeIndex)=>({...input,episodeIndex,mediaUrl,episodeUrls:urls,
+    totalEpisodes:3,episodeLabel:episodeIndex===1?'S01E03':'S02E03',
+    proof:mediaProof({director:'甲',remarks:episodeIndex===2?'导演剪辑版':'院线版'})}));
+  const times=[1390,960,2100];
+  for(const [i,item] of media.entries())await play(times[i],'rewatch',item).detach();
+  const old=await exportViewing();
+  const first=await viewingOrigin(media[0]);
+  const plan=await previewCorrection([first],{work:'晴空',season:2,episode:8,cut:'院线版'});
+  await applyCorrection(plan);
+  const refreshed=media.map(item=>({...item,episodeIndex:item.episodeIndex+1,episodeUrls:['new',...urls],totalEpisodes:4}));
+  const read=()=>Promise.all(refreshed.map(item=>startViewing(item).restore()));
+  expect(await read()).toEqual(times);
+  expect(await startViewing({...refreshed[0],mediaUrl:'new',episodeIndex:0}).restore()).toBe(0);
+  expect((await restoreViewing(old,false)).added).toBe(0);
+  expect(await read()).toEqual(times);
+  await undoCorrection(plan.id);
+  expect(await read()).toEqual(times);
+  expect((await exportViewing()).facts).toEqual(old.facts);
 });

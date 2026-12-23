@@ -10,8 +10,8 @@ import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
 import { viewingDb, listViewings, type Viewing } from '@/lib/viewing';
 import { libraryCards, pendingUpdates } from './library-wall-model';
-import { atSeasonEnd, episodeLabel, stepEpisode } from '@/lib/episode-label';
-import { rowEntry, rowKey, playbackState, resumeRows, workKey } from '@/lib/library';
+import { atSeasonEnd, episodeLabel, episodeNumber, stepEpisode } from '@/lib/episode-label';
+import { recoverSeasonMarks, pinComplete, rowEntry, rowKey, playbackState, resumeRows, workKey } from '@/lib/library';
 import { buildWatchUrl, formatTime } from '@/lib/utils';
 import { enabledSource, useAppStore, resolveSource } from '@/lib/store';
 import { FollowReminder, LibraryWall } from './library-wall';
@@ -22,7 +22,7 @@ import { DetailModal } from './detail-modal';
 
 export function resumeLink(row: Viewing) {
   return buildWatchUrl({sourceKey:row.sourceKey,vodId:row.vodId,index:row.episodeIndex,title:row.title})
-    + '&origin='+encodeURIComponent(row.origin);
+    + '&generic=1&origin='+encodeURIComponent(row.origin);
 }
 
 function progress(row:Viewing) {
@@ -40,15 +40,19 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
   },[row.id,row.sequence]);
   const provider = useAppStore(s => resolveSource(s,row.sourceKey));
   const filter = useAppStore(s => s.adFilter);
-  const nearEnd = row.totalEpisodes > 1 && row.duration > 0 &&
+  const entry=rowEntry(library,row);
+  const release=!playing && !!entry?.latest && entry.latest>(entry.ignored ?? 0) && !row.nextOrigin;
+  const [requested,setRequested]=useState('');
+  const batch=JSON.stringify([row.id,row.sequence,entry?.latest,entry?.updated]);
+  const nearEnd = (row.totalEpisodes > 1 || release) && row.duration > 0 &&
     (!playing || row.duration - row.playbackPosition <= Math.min(240, row.duration * 0.08));
   // Rule edits do not change a fact's sequence. Retire prepared links on
   // correction, detachment or undo, even for a different episode in the list.
   const revisions=useLiveQuery(async()=>nearEnd ? (await viewingDb.rules.toArray())
     .map(rule=>[rule.origin,rule.revisions.at(-1)?.id]) : [],[nearEnd]);
   const next = useQuery({
-    queryKey: ['home-next',row.id,row.sequence,provider?.url,filter,library.sources,library.seasons,revisions],
-    enabled: nearEnd && !!provider && !!revisions && row.binding !== null,
+    queryKey: ['home-next',batch,row.id,row.sequence,provider?.url,filter,library.sources,library.seasons,revisions],
+    enabled: nearEnd && (!release || requested===batch) && !!provider && !!revisions && row.binding !== null,
     retry: false, gcTime: 0, staleTime: 0,
     queryFn: async ({signal}) => {
       if (!provider || enabledSource(row.sourceKey) !== provider) return null;
@@ -84,6 +88,12 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
     },
   });
   const primary = 'rounded-full bg-white text-black font-semibold px-6 py-3';
+  if(release && requested!==batch){
+    const number=episodeNumber(row.episodeLabel,row.binding)?.episode;
+    return <><button className={primary} onClick={()=>provider ? setRequested(batch) : select()}>
+      查找{number?'第'+(number+1)+'集':'下一集'}片源
+    </button><Link href={resumeLink(row)}>继续上集 · {formatTime(row.playbackPosition)}</Link></>;
+  }
   if (next.data) return <>
     {next.data.cross ? <button className={primary} onClick={async()=>{
       const expected=next.data?.href;
@@ -136,6 +146,10 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
 
   useEffect(()=>{
     if(!rows || failed) return;
+    if(recoverSeasonMarks(library,rows)!==library){
+      save(data=>recoverSeasonMarks(data,rows));
+      return;
+    }
     const changes: Record<string,typeof library.entries[string]> = {};
     for (const row of rows) {
       const id = rowKey(library,row);
@@ -148,8 +162,7 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
       changes[id] = current ? {...current,hidden:false} :
         {title:row.title,pic:row.pic?.match(/^https?:\/\//i)?row.pic:undefined,added:row.timestamp};
     }
-    const fixed = rows.find(r => r.main && workKey(r,library)===library.pin);
-    const release = fixed && fixed.totalEpisodes===1 && fixed.watched;
+    const release = pinComplete(rows,library);
     if(release || Object.keys(changes).length) save(data=>({...data,
       pin:release && data.pin===library.pin ? undefined : data.pin,
       entries:{...data.entries,...changes}}));

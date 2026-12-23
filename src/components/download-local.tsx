@@ -35,9 +35,9 @@ export function LocalPlayer({ task, onBack }: { task: SavedDownload; onBack: () 
       const input = await verifiedDownloadInput(task);
       if (stopped) return;
       setIndependent(!input);
-      const session = startViewing(input ?? {
+      const session = startViewing({...(input ?? {
         sourceKey: 'local', vodId: task.id, title: task.title, mediaUrl: task.id, episodeIndex: 0, totalEpisodes: 1,
-      });
+      }),localTaskId:task.id});
       const position = await session.restore();
       if (stopped) return;
       document.querySelectorAll('video').forEach(item => { if (item !== element) item.pause(); });
