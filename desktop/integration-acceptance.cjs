@@ -111,6 +111,10 @@ function createIntegrationSaveDialog(profile) {
     async showSaveDialog(_window, { defaultPath }) {
       // The renderer never controls any part of a path. The final fixture
       // cancels once and then attempts to overwrite a known existing file.
+      const stream = /^overlap-([012])\.ts$/.exec(defaultPath);
+      if (stream && directory) {
+        return { canceled: false, filePath: path.join(await directory, 'overlap-' + stream[1] + '.ts') };
+      }
       const episode = / S01E(08|09|10|11)\.mp4$/.exec(defaultPath)?.[1];
       if (!episode) throw new Error('Unexpected fixture name');
       if (episode === '11' && !cancelled) {
@@ -931,7 +935,101 @@ async function waitForVisiblePage() {
   });
 }
 
-async function observeVisibleMp4(window, profile, output, log) {
+// Run inside the visible smoke renderer. The streams use the real protocol,
+// lease IPC and Windows writer. They do not change the user's download queue.
+async function measureOverlap(taskId, prefix) {
+  const bridge = window.libretvDownloads;
+  const video = document.createElement('video');
+  video.muted = video.loop = true;
+  video.style.cssText = 'position:fixed;top:0;left:0;width:320px;z-index:2147483647';
+  const ids = [0, 1, 2].map(i => 'dl_100_load' + i);
+  const leases = [];
+  const writes = [];
+  let media;
+  let frames = 0;
+  let tick;
+  const decoded = () => { frames++; tick = video.requestVideoFrameCallback(decoded); };
+  try {
+    media = await bridge.play(taskId, false);
+    video.src = '/api/local-download/' + media;
+    document.body.append(video);
+    await video.play();
+    for (const [i, id] of ids.entries()) {
+      const lease = await bridge.pick(id, 'overlap-' + i + '.ts');
+      leases.push(lease.leaseId);
+    }
+    const start = performance.now();
+    let lastFrame = start;
+    let lastCount = 0;
+    let rounds = 0;
+    tick = video.requestVideoFrameCallback(decoded);
+    do {
+      await Promise.all(leases.map(async (lease, i) => {
+        const response = await fetch(prefix + 'clip-00' + i + '.ts', {
+          cache: 'no-store', signal: AbortSignal.timeout(4000),
+        });
+        if (!response.ok) throw new Error('Fixture unavailable');
+        const bytes = await response.arrayBuffer();
+        const sent = performance.now();
+        await bridge.write(lease, bytes);
+        writes.push(performance.now() - sent);
+      }));
+      rounds++;
+      if (frames > lastCount) lastFrame = performance.now();
+      lastCount = frames;
+      if (video.error || video.paused || performance.now() - lastFrame > 4000) throw new Error('Playback stopped');
+      if (performance.now() - start >= 61000) break;
+      await new Promise(resolve => setTimeout(resolve, 400));
+    } while (rounds < 160);
+    const overlapMs = Math.round(performance.now() - start);
+    if (overlapMs < 60000 || frames < 60 || rounds < 60) throw new Error('Incomplete concurrent workload');
+    await Promise.all(leases.map(id => bridge.finish(id)));
+    leases.length = 0;
+    const receipts = await bridge.reconcile();
+    if (!ids.every(id => receipts.some(r => r.taskId === id && r.status === 'completed'))) {
+      throw new Error('Missing native receipt');
+    }
+    writes.sort((a,b) => a-b);
+    return { overlapMs, frames, rounds, writes: writes.length,
+      ipcP95Ms: Math.ceil(writes[Math.floor(writes.length * 0.95)]), ipcMaxMs: Math.ceil(writes.at(-1)) };
+  } finally {
+    if (tick !== undefined) video.cancelVideoFrameCallback(tick);
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    video.remove();
+    await Promise.allSettled(leases.map(id => bridge.abort(id)));
+    if (media) await bridge.release(media);
+  }
+}
+
+async function checkOverlap(window, profile, taskId) {
+  const name = 'long-playback-downloads';
+  try {
+    const metrics = await window.webContents.executeJavaScript(
+      '(' + measureOverlap.toString() + ')(' + JSON.stringify(taskId) + ',' + JSON.stringify(mediaPrefix) + ')', true);
+    const folders = (await fs.readdir(profile)).filter(entry => entry.startsWith(outputPrefix));
+    if (folders.length !== 1 || !Number.isInteger(metrics.rounds) || metrics.rounds < 60 || metrics.rounds > 160) {
+      throw new Error('Invalid overlap evidence');
+    }
+    for (const i of [0, 1, 2]) {
+      const bytes = await readContainedFile(path.join(profile, folders[0]), 'overlap-' + i + '.ts', 10 * 1024 * 1024);
+      const length = bytes?.length / metrics.rounds;
+      if (!Number.isInteger(length)) throw new Error('Partial stream');
+      for (let offset = 0; offset < bytes.length; offset += length) {
+        const digest = createHash('sha256').update(bytes.subarray(offset, offset + length)).digest('hex');
+        if (digest !== checkedFixtures['clip-00' + i + '.ts']) throw new Error('Unexpected stream data');
+      }
+      metrics['bytes' + i] = bytes.length;
+    }
+    return { name, status: 'PARTIAL', metrics,
+      detail: '同进程循环解码已下载短片，同时三路合成分片写入超过一分钟，逐段校验和原生回执通过。未覆盖持续长片与真实上游。' };
+  } catch {
+    return { name, status: 'FAIL', code: 'CONCURRENT_PLAYBACK_FAILED' };
+  }
+}
+
+async function observeVisibleMp4(window, profile, output, log, taskId) {
   let restoreHidden = false;
   const failure = (code) => [{ name: 'downloaded-file-chromium', status: 'FAIL', code }];
   try {
@@ -949,6 +1047,7 @@ async function observeVisibleMp4(window, profile, output, log) {
     }
     const checks = [];
     if (output) checks.push(await probeMp4(window, 'downloaded-file-chromium', output.bytes, output.sha256));
+    if (output && taskId) checks.push(await checkOverlap(window, profile, taskId));
     return [...checks, ...await compareMp4Controls(window, profile, output?.sha256)];
   } catch {
     return failure('MP4_VISIBLE_WINDOW_ERROR');
@@ -1024,7 +1123,7 @@ async function observeBusiness(window, log, { profile, phase, origin, fixture })
       }
       await fs.writeFile(path.join(profile, 'acceptance-observed.json'), JSON.stringify(observed.observed), { flag: 'wx' });
       const controls = await fs.lstat(path.join(profile, 'acceptance-fixtures', 'mp4-controls')).catch(() => null);
-      if (output || controls) observed.checks.push(...await observeVisibleMp4(window, profile, output, log));
+      if (output || controls) observed.checks.push(...await observeVisibleMp4(window, profile, output, log, observed.observed.download));
     } else if (phase === 'restart' && args.previous?.downloadSha256) {
       const output = await inspectDownload(profile);
       if (args.previous.batch) {

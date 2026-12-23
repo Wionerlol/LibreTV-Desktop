@@ -1,4 +1,6 @@
 const { createHash, randomBytes, timingSafeEqual } = require('node:crypto');
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { subscribe } = require('node:diagnostics_channel');
 const { once } = require('node:events');
 const http = require('node:http');
 const https = require('node:https');
@@ -218,12 +220,31 @@ async function boundedBody(request, signal) {
   return Buffer.concat(chunks, bytes);
 }
 
+// Transport events can arrive after Next returns or in another async context.
+// Keep only relative timings. Never retain the request, socket or URL in a trace.
+const chartContext = new AsyncLocalStorage();
+const transportEvents = new WeakMap();
+subscribe('undici:request:create', ({ request }) => {
+  const mark = chartContext.getStore();
+  if (!mark) return;
+  mark('fetchMs');
+  transportEvents.set(request, mark);
+});
+for (const [event, field] of Object.entries({
+  headers: 'headersMs', trailers: 'transportDoneMs', error: 'transportErrorMs',
+})) {
+  subscribe('undici:request:' + event, ({ request }) => {
+    transportEvents.get(request)?.(field);
+  });
+}
+
 function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 30_000, offline = () => false } = {}) {
   const admission = randomBytes(32).toString('base64url');
   const expected = Buffer.from(admission);
   const peers = new Map();
   const admitted = new WeakMap();
   const activeHandlers = new Map();
+  const chartRequests = [];
   let draining = false;
   let handleRequest;
   let localMedia;
@@ -273,7 +294,18 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     }
     res.setHeader('Content-Security-Policy', CSP);
     // Closing a client socket can leave its async Next handler running.
-    const handled = Promise.resolve().then(() => handleRequest(req, res));
+    let mark;
+    if (pathname === '/api/hot-list') {
+      const start = performance.now();
+      const trace = {};
+      mark = (field) => { trace[field] = Math.round(performance.now() - start); };
+      chartRequests.push(trace);
+      if (chartRequests.length > APP_ACTIVE_LIMIT) chartRequests.shift();
+      res.once('close', () => mark('clientClosedMs'));
+    }
+    const handled = Promise.resolve().then(() => mark
+      ? chartContext.run(mark, handleRequest, req, res)
+      : handleRequest(req, res));
     // Never include query strings, filenames or arbitrary paths in diagnostics.
     const category = ['/api/hot-list', '/api/douban', '/api/bangumi/calendar', '/api/ratings'].includes(pathname)
       ? pathname : pathname.startsWith('/api/') ? 'other-api' : isBundledAsset(pathname) ? 'bundled-asset' : 'page';
@@ -284,6 +316,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
       if (res.headersSent) res.destroy();
       else res.writeHead(500).end();
     } finally {
+      mark?.('handlerDoneMs');
       activeHandlers.delete(handled);
     }
   });
@@ -594,6 +627,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
 
   const drainStatus = () => ({
     listenerListening: server.listening, sockets: peers.size,
+    chartRequests: chartRequests.map(trace => ({ ...trace })),
     handlers: activeHandlers.size, handlerKinds: [...activeHandlers.values()],
     appRequests: appActive, mediaRequests: mediaActive,
   });

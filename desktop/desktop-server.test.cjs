@@ -662,3 +662,42 @@ for (const phase of ['before headers', 'during body']) {
     assert.equal(f.bridge.drainStatus().handlers, 0);
   });
 }
+
+test('榜单退出诊断区分上游、连接关闭和处理器返回，不记录请求内容', { timeout: 5000 }, async (t) => {
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200);
+    res.write('partial');
+  });
+  upstream.listen(0, HOST);
+  await once(upstream, 'listening');
+  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+  const reading = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  upstream.once('connection', socket => socket.once('close', closed.resolve));
+  const route = '/api/hot-list?id=private-fixture';
+  const f = await fixture(t, { routes: {
+    async [route](_req, res) {
+      const controller = new AbortController();
+      res.once('close', () => controller.abort());
+      const reply = await fetch('http://' + HOST + ':' + upstream.address().port + '/private-fixture', {
+        signal: controller.signal,
+      });
+      reading.resolve();
+      await reply.text().catch(() => {});
+    },
+  } });
+  if (!f) return;
+  const pending = f.invoke(request(route));
+  await reading.promise;
+  await f.bridge.drain();
+  await Promise.all([pending, closed.promise]);
+  const status = f.bridge.drainStatus();
+  assert.equal(status.handlers, 0);
+  assert.doesNotMatch(JSON.stringify(status), /private-fixture|ltv_session|fixture-password/);
+  const [trace] = status.chartRequests;
+  assert.ok(trace.headersMs >= trace.fetchMs);
+  assert.ok(trace.clientClosedMs >= trace.headersMs);
+  assert.ok(trace.handlerDoneMs >= trace.clientClosedMs);
+  assert.ok(trace.transportErrorMs >= trace.headersMs);
+  assert.equal(trace.transportDoneMs, undefined);
+});

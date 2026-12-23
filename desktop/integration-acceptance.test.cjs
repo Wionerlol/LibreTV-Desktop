@@ -72,7 +72,16 @@ test('batch acceptance picker is confined to the smoke profile and exercises can
   const dialog=createIntegrationSaveDialog(profile);
   const pick=number=>dialog.showSaveDialog(null,{defaultPath:'../bad S01E'+number+'.mp4'});
   await assert.rejects(pick(12),/Unexpected/);
+  const stream = defaultPath => dialog.showSaveDialog(null, { defaultPath });
+  await assert.rejects(stream('overlap-0.ts'), /Unexpected/);
   const nine=await pick('09');
+  for (const file of ['overlap-3.ts', '../overlap-1.ts', 'overlap-2.mp4']) {
+    await assert.rejects(stream(file), /Unexpected/);
+  }
+  for (const id of [0, 1, 2]) {
+    const name = 'overlap-' + id + '.ts';
+    assert.equal((await stream(name)).filePath, path.join(path.dirname(nine.filePath), name));
+  }
   assert.deepEqual(await pick(11),{canceled:true});
   assert.deepEqual(await pick(11),nine);
   const destinations=[nine,await pick('08'),await pick(10)].map(result=>result.filePath);

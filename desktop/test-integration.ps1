@@ -458,7 +458,7 @@ if ($candidate.MediaOnly) {
     $focusedChecks = @('packaged-integration', 'autologin', 'anonymous-access', 'media-playback', 'native-download', 'local-playback', 'downloaded-file-chromium', 'mp4-standard-control', 'mp4-remux-control', 'business-persistence')
     $required = @($required | Where-Object Check -in $focusedChecks)
 }
-if ($setupError -or @($results.Values | Where-Object { $_.Check -notin $optional -and $_.Status -eq 'FAIL' }).Count -or
+if ($setupError -or $results['long-playback-downloads'].Status -eq 'FAIL' -or @($results.Values | Where-Object { $_.Check -notin $optional -and $_.Status -eq 'FAIL' }).Count -or
     @($rawRows | Where-Object { $_.Case -eq 'renderer-compatibility' -and $_.Status -eq 'FAIL' }).Count) { exit 1 }
 if (@($required | Where-Object Status -ne 'PASS').Count) { exit 2 }
 exit 0
