@@ -7,7 +7,7 @@ export async function POST(req: Request) {
   if (!isPasswordConfigured()) {
     return NextResponse.json(
       { success: false, error: '服务器未设置 PASSWORD 环境变量，请联系管理员配置' },
-      { status: 503 }
+      { status: 503, headers: { 'X-LibreTV-Setup': 'required' } }
     );
   }
 

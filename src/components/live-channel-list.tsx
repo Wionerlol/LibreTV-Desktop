@@ -371,7 +371,7 @@ export function LiveChannelList({ channels, groups, currentUrl, onSelect, onFilt
                 : view === 'recent'
                   ? '暂无观看记录'
                   : channels.length === 0
-                    ? '暂无频道，请先在设置中添加直播源'
+                    ? '未找到可显示的频道'
                     : aliveFilter !== 'off' && probeResults.size > 0
                       ? '没有匹配该可用性的频道，可放宽或清除筛选'
                       : '没有匹配的频道'

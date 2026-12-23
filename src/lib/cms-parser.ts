@@ -52,21 +52,16 @@ export function parseSearchList(
  * 真实 m3u8 在后面的线路里，因此优先取包含 m3u8 直链的线路；均无 m3u8 时回退第一条。
  */
 export function extractEpisodesFromPlayUrl(playUrl: string): string[] {
-  if (!playUrl) return [];
-  const groups = playUrl
-    .split('$$$')
-    .map((group) =>
-      group
-        .split('#')
-        .map((ep) => {
-          const parts = ep.split('$');
-          return parts.length > 1 ? parts[1] : '';
-        })
-        .filter((url) => url.startsWith('http://') || url.startsWith('https://'))
-    )
-    .filter((eps) => eps.length > 0);
-  if (groups.length === 0) return [];
-  return groups.find((eps) => eps.some((url) => url.includes('.m3u8'))) ?? groups[0];
+  return episodeGroup(playUrl).map(row => row.url);
+}
+
+function episodeGroup(playUrl: string) {
+  const groups = playUrl.split('$$$').map(group => group.split('#').flatMap(ep => {
+    const [label, url] = ep.split('$');
+    return /^https?:\/\//.test(url ?? '') ? [{ label: label.trim(), url }] : [];
+  }));
+  return groups.find(group => group.some(row => row.url.includes('.m3u8'))) ??
+    groups.find(group => group.length > 0) ?? [];
 }
 
 /** 从简介文本中兜底提取 m3u8 链接 */
@@ -86,12 +81,39 @@ export function parseDetail(
     throw new Error('获取到的详情内容无效');
   }
   const vod = d.list[0];
-  let episodes = extractEpisodesFromPlayUrl(String(vod.vod_play_url ?? ''));
+  const group = episodeGroup(String(vod.vod_play_url ?? ''));
+  let episodes = group.map(row => row.url);
   if (episodes.length === 0) {
     episodes = extractM3u8FromText(String(vod.vod_content ?? ''));
   }
+  // A provider may include per-episode metadata. Require a unique exact
+  // label or URL, since the playable line can be reordered or replaced.
+  const extras = Array.isArray(vod.episodeInfo) ? vod.episodeInfo : Array.isArray(vod.vod_episodes) ? vod.vod_episodes : [];
+  const unique = new Map<string,Record<string,unknown>|null>();
+  for(const extra of extras){
+    if(!extra || typeof extra!=='object')continue;
+    const key=extra.url ? 'url:'+extra.url : 'label:'+extra.label;
+    unique.set(key,unique.has(key) ? null : extra);
+  }
+  const seen=new Set<string>(),duplicates=new Set<string>();
+  for(const {label,url} of group)for(const key of ['label:'+label,'url:'+url]){
+    if(seen.has(key))duplicates.add(key);
+    seen.add(key);
+  }
+  const metadata = group.map(({label,url})=>{
+    const key=unique.has('url:'+url) ? 'url:'+url : 'label:'+label;
+    const extra=unique.get(key);
+    if(!extra || duplicates.has(key) || extra.label && extra.label!==label)return {label};
+    const {image,description,duration}=extra;
+    return {label,
+      ...(typeof image==='string' && /^https?:\/\//i.test(image) ? {image} : {}),
+      ...(typeof description==='string' ? {description:description.trim().slice(0,4096)} : {}),
+      ...(typeof duration==='number' && Number.isSafeInteger(duration) && duration>0 ? {duration} : {}),
+    };
+  });
   return {
     episodes,
+    episodeInfo: group.length ? metadata : undefined,
     videoInfo: {
       title: str(vod.vod_name),
       cover: str(vod.vod_pic),

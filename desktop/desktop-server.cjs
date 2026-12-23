@@ -1,10 +1,12 @@
 const { createHash, randomBytes, timingSafeEqual } = require('node:crypto');
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { subscribe } = require('node:diagnostics_channel');
 const { once } = require('node:events');
 const http = require('node:http');
 const https = require('node:https');
 const dns = require('node:dns/promises');
 const net = require('node:net');
-const { Readable } = require('node:stream');
+const { PassThrough, Readable } = require('node:stream');
 const { setTimeout: wait } = require('node:timers/promises');
 
 const HOST = '127.0.0.1';
@@ -79,6 +81,11 @@ function pathnameAllowed(method, pathname, bootstrap) {
   if (bootstrap) return (method === 'POST' || method === 'GET') && pathname === '/api/auth';
   return READ.has(method) || (method === 'POST' && WRITE.has(pathname)) ||
     (method === 'DELETE' && pathname === '/api/auth');
+}
+
+function isBundledAsset(pathname) {
+  return pathname.startsWith('/_next/static/') || pathname.startsWith('/icons/') ||
+    ['/favicon.ico', '/player-poster.png', '/robots.txt'].includes(pathname);
 }
 
 function isApiPath(pathname) {
@@ -157,6 +164,35 @@ function requestReply(send, body, headerTimeout, idleTimeout) {
   });
 }
 
+// Next waits for 'finish' when sending assets and ending JSON responses.
+// Keep a finite reply flowing after the renderer abandons its branch.
+// Never use this for streaming APIs or media.
+function finiteReply(request, reply, headers, signal) {
+  if (signal.aborted) {
+    reply.resume();
+    return response(502);
+  }
+  if (request.method === 'HEAD' || [204, 205, 304].includes(reply.statusCode)) {
+    return streamReply(request, reply, headers);
+  }
+  const branch = new PassThrough({ highWaterMark: STREAM_BUFFER });
+  branch.statusCode = reply.statusCode;
+  const discard = () => {
+    reply.unpipe(branch);
+    reply.resume();
+    branch.destroy();
+  };
+  signal.addEventListener('abort', discard, { once: true });
+  branch.once('close', () => {
+    signal.removeEventListener('abort', discard);
+    if (!reply.readableEnded) reply.resume();
+  });
+  reply.once('error', error => branch.destroy(error));
+  const result = streamReply(request, branch, headers);
+  reply.pipe(branch);
+  return result;
+}
+
 function streamReply(request, reply, headers) {
   const noBody = request.method === 'HEAD' || [204, 205, 304].includes(reply.statusCode);
   if (noBody) reply.resume();
@@ -183,14 +219,38 @@ async function boundedBody(request, signal) {
   return Buffer.concat(chunks, bytes);
 }
 
-function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 30_000 } = {}) {
+// Transport events can arrive after Next returns or in another async context.
+// Keep only relative timings. Never retain the request, socket or URL in a trace.
+const chartContext = new AsyncLocalStorage();
+const transportEvents = new WeakMap();
+subscribe('undici:request:create', ({ request }) => {
+  const mark = chartContext.getStore();
+  if (!mark) return;
+  mark('fetchMs');
+  transportEvents.set(request, mark);
+});
+for (const [event, field] of Object.entries({
+  headers: 'headersMs', trailers: 'transportDoneMs', error: 'transportErrorMs',
+})) {
+  subscribe('undici:request:' + event, ({ request }) => {
+    transportEvents.get(request)?.(field);
+  });
+}
+
+function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 30_000, offline = () => false } = {}) {
   const admission = randomBytes(32).toString('base64url');
   const expected = Buffer.from(admission);
   const peers = new Map();
   const admitted = new WeakMap();
-  const activeHandlers = new Set();
+  const activeHandlers = new Map();
+  const chartRequests = [];
   let draining = false;
   let handleRequest;
+  let localMedia;
+  // Electron protocol.handle omits Sec-Fetch-Dest. Check the native resource
+  // type and the exact main frame before dispatch, then consume the decision
+  // synchronously. Neither a renderer header nor the URL alone grants access.
+  const mediaRequests = new Map();
   let navigation;
   let cookieUrl;
   let appSession;
@@ -200,7 +260,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
   let retryAfter = 0;
   const sessionLifecycle = new AbortController();
   let signedOut = false;
-  let appActive = 0;
+  const appActive = new Set();
   let mediaActive = 0;
 
   const server = http.createServer({
@@ -233,14 +293,46 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     }
     res.setHeader('Content-Security-Policy', CSP);
     // Closing a client socket can leave its async Next handler running.
-    const handled = Promise.resolve().then(() => handleRequest(req, res));
-    activeHandlers.add(handled);
+    let mark;
+    if (pathname === '/api/hot-list') {
+      // Next installs a backpressure listener before its first Web Stream
+      // write. Destroying the socket in that gap strands its finish promise.
+      // Give that finite JSON pipe one turn to commit, then recheck. Pending
+      // upstream fetches without a writer still cancel synchronously.
+      const signal = authority.signal;
+      const cancelPending = () => {
+        if (!res.headersSent) res.destroy();
+      };
+      const cancel = () => {
+        if (res.headersSent) return;
+        if (res.listenerCount('drain')) setImmediate(cancelPending);
+        else cancelPending();
+      };
+      if (signal.aborted) return res.destroy();
+      signal.addEventListener('abort', cancel, { once: true });
+      res.once('close', () => signal.removeEventListener('abort', cancel));
+      const start = performance.now();
+      const trace = {};
+      res.once('finish', () => mark('responseDoneMs'));
+      mark = (field) => { trace[field] = Math.round(performance.now() - start); };
+      chartRequests.push(trace);
+      if (chartRequests.length > APP_ACTIVE_LIMIT) chartRequests.shift();
+      res.once('close', () => mark('clientClosedMs'));
+    }
+    const handled = Promise.resolve().then(() => mark
+      ? chartContext.run(mark, handleRequest, req, res)
+      : handleRequest(req, res));
+    // Never include query strings, filenames or arbitrary paths in diagnostics.
+    const category = ['/api/hot-list', '/api/douban', '/api/bangumi/calendar', '/api/ratings'].includes(pathname)
+      ? pathname : pathname.startsWith('/api/') ? 'other-api' : isBundledAsset(pathname) ? 'bundled-asset' : 'page';
+    activeHandlers.set(handled, category);
     try {
       await handled;
     } catch {
       if (res.headersSent) res.destroy();
       else res.writeHead(500).end();
     } finally {
+      mark?.('handlerDoneMs');
       activeHandlers.delete(handled);
     }
   });
@@ -275,9 +367,10 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
       }
       // Only write the admission credential after both ends of this live TCP
       // connection have been correlated inside Main. No automatic retry.
-      admitted.set(peer, { bootstrap, cookie });
+      const chart = url.pathname === '/api/hot-list';
+      admitted.set(peer, { bootstrap, cookie, signal: chart ? signal : undefined });
       return await requestReply((resolve) => http.request({
-        hostname: HOST, port, path: url.pathname + url.search, method, signal,
+        hostname: HOST, port, path: url.pathname + url.search, method, signal: chart ? undefined : signal,
         createConnection: () => socket,
         headers: { ...headers, Host: AUTHORITY, Connection: 'close', [ADMISSION]: admission,
           ...(body ? { 'Content-Length': body.length } : {}) },
@@ -378,12 +471,24 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
   }
 
   async function serve(request, url) {
+    const mediaPath = url.pathname.startsWith('/api/local-download/');
+    if (mediaPath) {
+      const expires = mediaRequests.get(request.url);
+      mediaRequests.delete(request.url);
+      if (!expires || expires < performance.now() || request.initiatorOrigin !== ORIGIN ||
+          request.method !== 'GET' || url.search) return response(403);
+    }
     if (!trustedRequest(request, navigation)) return response(403);
     if (!pathnameAllowed(request.method, url.pathname, false)) return response(405);
     const logout = request.method === 'DELETE' && url.pathname === '/api/auth';
     if (signedOut) return response(401);
-    if (!logout && appActive >= APP_ACTIVE_LIMIT) return response(429);
-    appActive += 1;
+    if (!logout && appActive.size >= APP_ACTIVE_LIMIT) return response(429);
+    const pending = Promise.withResolvers();
+    appActive.add(pending.promise);
+    const release = () => {
+      appActive.delete(pending.promise);
+      pending.resolve();
+    };
     let reply;
     try {
       const signal = logout ? request.signal : AbortSignal.any([request.signal, sessionLifecycle.signal]);
@@ -391,8 +496,13 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
       const body = logout ? undefined : await boundedBody(request, signal);
       const cookie = await waitFor(logout ? signOut() : activeSession(), signal);
       if (!cookie) return response(401);
+      if (mediaPath) {
+        if (!localMedia) return response(403);
+        return await localMedia(url.pathname.slice('/api/local-download/'.length), request, signal);
+      }
+      const asset = isBundledAsset(url.pathname);
       reply = await localRequest(request.method, url, {
-        headers: cleanRequestHeaders(request.headers), body, cookie, signal,
+        headers: cleanRequestHeaders(request.headers), body, cookie, signal: asset ? undefined : signal,
       });
       const headers = cleanResponseHeaders(reply.headers);
       if (isApiPath(url.pathname)) {
@@ -406,14 +516,16 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
         reply.destroy();
         return response(502);
       }
-      return streamReply(request, reply, headers);
+      return asset || url.pathname === '/api/hot-list'
+        ? finiteReply(request, reply, headers, signal)
+        : streamReply(request, reply, headers);
     } catch (error) {
       reply?.destroy();
       if (error.status === 413 || error.status === 415) return response(error.status);
       return response(error.name === 'TimeoutError' || error.cause?.name === 'TimeoutError' ? 504 : 502);
     } finally {
-      if (reply && !reply.destroyed) reply.once('close', () => { appActive -= 1; });
-      else appActive -= 1;
+      if (reply && !reply.destroyed) reply.once('close', release);
+      else release();
     }
   }
 
@@ -500,6 +612,16 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     });
     // Native requests, including any request that bypasses protocol interception,
     // never carry an app secret. Filter cookies case-insensitively.
+    appSession.webRequest.onBeforeRequest({ urls: [ORIGIN + '/api/local-download/*'] }, (details, callback) => {
+      const url = urlFor(details.url);
+      const allowed = url?.origin === ORIGIN && !url.search && details.method === 'GET' &&
+        details.resourceType === 'media' && details.webContentsId === webContents.id &&
+        details.frame && details.frame === webContents.mainFrame && isAppUrl(details.frame.url);
+      if (!allowed) return callback({ cancel: true });
+      mediaRequests.clear();
+      mediaRequests.set(details.url, performance.now() + 2000);
+      callback({ cancel: false });
+    });
     appSession.webRequest.onBeforeSendHeaders((details, callback) => {
       const headers = details.requestHeaders;
       for (const name of Object.keys(headers)) {
@@ -509,6 +631,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     });
     const intercept = (request) => {
       const url = urlFor(request.url);
+      if (offline() && url?.origin !== ORIGIN) return response(503);
       return url?.origin === ORIGIN ? serve(request, url) : external(request, url);
     };
     appSession.protocol.handle('http', intercept);
@@ -526,13 +649,30 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     }
   }
 
-  async function drain() {
+  const drainStatus = () => ({
+    listenerListening: server.listening, sockets: peers.size,
+    chartRequests: chartRequests.map(trace => ({ ...trace })),
+    handlers: activeHandlers.size, handlerKinds: [...activeHandlers.values()],
+    appRequests: appActive.size, mediaRequests: mediaActive,
+  });
+
+  async function drain(observe = () => {}) {
     draining = true;
+    // Cancel outstanding renderer requests before waiting for Next to finish.
+    // Their handlers still drain, including any queued persistence work.
+    sessionLifecycle.abort();
+    observe('renderer-abort');
     if (server.listening) await new Promise((resolve) => server.close(resolve));
-    await Promise.allSettled(activeHandlers);
+    observe('listener-close');
+    // server.close can resolve before the peer close callbacks and the
+    // local HTTP client drain. Include both in the same shutdown deadline.
+    await Promise.allSettled([
+      ...activeHandlers.keys(), ...appActive,
+      ...Array.from(peers.values(), socket => new Promise(resolve => socket.once('close', resolve))),
+    ]);
   }
 
-  return { server, bindWindow, load, bootstrap, drain, enable: (handler) => { handleRequest = handler; } };
+  return { server, bindMedia: (handler) => { localMedia = handler; }, bindWindow, load, bootstrap, drain, drainStatus, enable: (handler) => { handleRequest = handler; } };
 }
 
 module.exports = { HOST, PORT, ORIGIN, createDesktopServer };

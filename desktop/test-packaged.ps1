@@ -33,7 +33,11 @@ $profileStorageRoot = Join-Path $runtimeTemp 'LibreTVDesktop-smoke'
 New-Item -ItemType Directory -Path $profileStorageRoot | Out-Null
 Write-Output "Smoke evidence directory: $runRoot"
 Write-Output "Smoke profile data directory: $profileStorageRoot"
+$buildStamp = Join-Path (Split-Path -Parent $exe) 'resources\libretv-runtime\desktop-build.json'
 ([pscustomobject]@{
+    BuildStampSha256 = if (Test-Path -LiteralPath $buildStamp -PathType Leaf) {
+        (Get-FileHash -LiteralPath $buildStamp -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
     Executable = $exe
     Sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     Windows = [Environment]::OSVersion.VersionString
@@ -286,8 +290,16 @@ function Assert-NormalExit([System.Diagnostics.Process] $Process, [string] $Prof
     Assert-Observed ($Process.WaitForExit(15000) -and $Process.ExitCode -eq 0) 'Normal close did not return exit 0'
     $events = @(Get-Events $ProfileId $Process.Id)
     Assert-Observed ($events.stage -contains 'smoke-close-requested') 'Application did not acknowledge the controller close request'
-    Assert-Observed ($events.stage -notcontains 'shutdown-deadline' -and ($events | Where-Object stage -eq 'shutdown').listenerClosed -eq $true) 'Application did not report a graceful listener close'
+    $shutdown = $events | Where-Object stage -eq 'shutdown' | Select-Object -Last 1
+    $deadline = $events | Where-Object stage -eq 'shutdown-deadline' | Select-Object -Last 1
+    $terminal = if ($deadline) { $deadline } else { $shutdown }
+    $trace = if ($null -ne $terminal.elapsedMs) {
+        " elapsed=$($terminal.elapsedMs)ms pending=[$($terminal.pendingStages -join ',')] failed=[$($terminal.failedStages -join ',')]" +
+        " sockets=$($terminal.sockets) handlers=$($terminal.handlers) app=$($terminal.appRequests) media=$($terminal.mediaRequests) downloads=$($terminal.downloads)"
+    } else { '' }
+    Assert-Observed (!$deadline -and $shutdown.listenerClosed -eq $true -and !$shutdown.failedStages.Count) "Application did not report a graceful listener close.$trace"
     Assert-Released $Process.Id
+    if ($trace -and $case -eq 'renderer-compatibility') { Write-Host "Renderer compatibility shutdown (PID $($Process.Id)):$trace" }
 }
 
 function Record-Pass([int] $MainId, [string] $Observation) {
@@ -379,8 +391,24 @@ try {
         $events = Wait-Smoke $main $id
         Assert-Running $main $events
         $crashed = $main.Id
+        # Count unexpected reconnects only. Never accept or read a request.
+        $guard = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 17888)
+        $guard.ExclusiveAddressUse = $true
+        $crashClock = [Diagnostics.Stopwatch]::StartNew()
         $main.Kill()
         Assert-Observed ($main.WaitForExit(8000)) 'Force-killed Main did not exit'
+        try {
+            $guard.Start()
+            $boundMs = $crashClock.ElapsedMilliseconds
+            do {
+                Assert-Observed (!$guard.Pending()) 'Unexpected loopback reconnect after forced exit'
+                Start-Sleep -Milliseconds 50
+            } while ($crashClock.ElapsedMilliseconds - $boundMs -lt 2000)
+            Assert-Observed (!$guard.Pending()) 'Unexpected late reconnect after forced exit'
+            Write-Host "Post-crash loopback guard bound after ${boundMs}ms, zero pending connections over 2s"
+        } finally {
+            $guard.Stop()
+        }
         Assert-Released $crashed
         $main = Start-Smoke $id
         $events = Wait-Smoke $main $id

@@ -86,6 +86,7 @@ async function fixture(t, { serverOptions, routes = {}, beforeLogin } = {}) {
   const cookieCalls = [];
   let savedCookie;
   let stripHeaders;
+  let beforeRequest;
   let checkPermission;
   let requestPermission;
   let page = ORIGIN + '/';
@@ -93,7 +94,7 @@ async function fixture(t, { serverOptions, routes = {}, beforeLogin } = {}) {
     setPermissionCheckHandler(callback) { checkPermission = callback; },
     setPermissionRequestHandler(callback) { requestPermission = callback; },
     setDevicePermissionHandler() {},
-    webRequest: { onBeforeSendHeaders(callback) { stripHeaders = callback; } },
+    webRequest: { onBeforeRequest(filter, cb) { beforeRequest = cb; }, onBeforeSendHeaders(callback) { stripHeaders = callback; } },
     protocol: { handle(scheme, handler) { handlers.set(scheme, handler); } },
     cookies: {
       async set(cookie) {
@@ -108,11 +109,11 @@ async function fixture(t, { serverOptions, routes = {}, beforeLogin } = {}) {
   });
   await bridge.bootstrap(session, fixturePassword);
   const window = { webContents: Object.assign(new EventEmitter(), {
-    session, getURL: () => page, setWindowOpenHandler() {},
+    session, id: 3, mainFrame: { url: ORIGIN + "/" }, getURL: () => page, setWindowOpenHandler() {},
   }) };
   bridge.bindWindow(window);
   const invoke = (req) => handlers.get(new URL(req.url).protocol.slice(0, -1))(req);
-  return { bridge, window, invoke, stripHeaders, events, cookieCalls, checkPermission, requestPermission,
+  return { bridge, window, invoke, beforeRequest, stripHeaders, events, cookieCalls, checkPermission, requestPermission,
     setPage: (url) => { page = url; },
     forgetCookie: () => { savedCookie = undefined; },
     tamperCookie: () => { savedCookie = { ...savedCookie, value: fakeCookie.replace(/a$/, 'b') }; },
@@ -122,6 +123,33 @@ async function fixture(t, { serverOptions, routes = {}, beforeLogin } = {}) {
 function ReadableStreamFromRequest(req) {
   return require('node:stream').Readable.toWeb(req);
 }
+
+test('draining cancels a pending renderer lookup without waiting for its upstream timeout', async (t) => {
+  const started = Promise.withResolvers();
+  const disconnected = Promise.withResolvers();
+  const f = await fixture(t, { routes: {
+    async '/api/hot-list'(_req, res) {
+      res.once('close', disconnected.resolve);
+      started.resolve();
+      await disconnected.promise;
+    },
+  } });
+  if (!f) return;
+  const abort = new AbortController();
+  const pending = f.invoke(request('/api/hot-list', { signal: abort.signal }));
+  await started.promise;
+  const timer = setTimeout(() => abort.abort(), 2000);
+  try {
+    await f.bridge.drain();
+    await disconnected.promise;
+    await pending;
+    assert.equal(abort.signal.aborted, false);
+    assert.equal(f.bridge.server.listening, false);
+  } finally {
+    clearTimeout(timer);
+    abort.abort();
+  }
+});
 
 test('shutdown waits for an admitted Next handler after the renderer socket and listener close', async (t) => {
   const started = Promise.withResolvers();
@@ -144,13 +172,21 @@ test('shutdown waits for an admitted Next handler after the renderer socket and 
     await started.promise;
     abort.abort();
     await disconnected.promise;
-    await new Promise((resolve) => f.bridge.server.close(resolve));
-    assert.equal(f.bridge.server.listening, false);
-    const drain = f.bridge.drain().then(() => { drained = true; });
-    await wait(0);
+    const observation = Promise.withResolvers();
+    const reports = [];
+    const drain = f.bridge.drain((step) => {
+      reports.push({ step, ...f.bridge.drainStatus() });
+      if (step === 'listener-close') observation.resolve();
+    }).then(() => { drained = true; });
+    await observation.promise;
+    assert.deepEqual(reports.map(({ step }) => step), ['renderer-abort', 'listener-close']);
+    assert.equal(reports[1].listenerListening, false);
+    assert.equal(reports[1].handlers, 1);
+    assert.deepEqual(reports[1].handlerKinds, ['other-api']);
     assert.equal(drained, false);
     finish.resolve();
     await drain;
+    assert.equal(f.bridge.drainStatus().handlers, 0);
     assert.equal(drained, true);
     await response;
   } finally {
@@ -559,4 +595,180 @@ test('aborting a streaming JSON POST cancels the upload and leaves Next untouche
   assert.equal((await outgoing).status, 502);
   await cancelled;
   assert.equal(f.events.length, 2);
+});
+
+test('local playback stays inside an authenticated video request, with no fallback to Next', async t => {
+  const h = await fixture(t);
+  if (!h) return;
+  const route = '/api/local-download/sample';
+  const video = { headers: { range: 'bytes=0-' } };
+  const admit = (change = {}) => {
+    let result;
+    h.beforeRequest({ url: ORIGIN + route, resourceType: 'media', method: 'GET',
+      webContentsId: 3, frame: h.window.webContents.mainFrame, ...change }, decision => { result = decision; });
+    return !result.cancel;
+  };
+  for (const change of [{ frame: null }, { frame: { url: ORIGIN } }, { webContentsId: 4 },
+    { resourceType: 'xhr' }, { resourceType: undefined }, { method: 'POST' }]) assert.equal(admit(change), false);
+  assert.equal((await h.invoke(request(route, { headers: { 'sec-fetch-dest': 'video' } }))).status, 403);
+  let reads = 0;
+  h.bridge.bindMedia(id => {
+    assert.equal(id, 'sample');
+    reads++;
+    return new Response('media');
+  });
+  assert.equal((await h.invoke(request(route))).status, 403);
+  assert.ok(admit());
+  assert.equal((await h.invoke(request(route, video, 'https://example.org'))).status, 403);
+  assert.equal((await h.invoke(request(route + '?file=x', video))).status, 403);
+  assert.ok(admit());
+  assert.equal(await (await h.invoke(request(route, video))).text(), 'media');
+  assert.equal((await h.invoke(request(route, video))).status, 403);
+  await h.invoke(request('/api/auth', { method: 'DELETE' }));
+  assert.ok(admit());
+  assert.equal((await h.invoke(request(route, video))).status, 401);
+  assert.equal(reads, 1);
+  assert.ok(!h.events.some(row => row.addressed.startsWith(route)));
+});
+
+for (const phase of ['before headers', 'during body']) {
+  test('cancelled Next asset still reaches response finish ' + phase, async (t) => {
+    const started = Promise.withResolvers();
+    const unblock = Promise.withResolvers();
+    const events = [];
+    const path = '/_next/static/chunks/fixture.js';
+    const f = await fixture(t, { routes: {
+      async [path](_req, res) {
+        res.once('finish', () => events.push('finish'));
+        res.once('close', () => events.push('close'));
+        if (phase === 'during body') res.write('prefix');
+        started.resolve();
+        await unblock.promise;
+        res.end(Buffer.alloc(512 * 1024));
+      },
+    } });
+    if (!f) return;
+    const abort = new AbortController();
+    const pending = f.invoke(request(path, { signal: abort.signal }));
+    await started.promise;
+    if (phase === 'during body') await (await pending).body.cancel();
+    abort.abort();
+    const drain = f.bridge.drain();
+    await wait(25);
+    unblock.resolve();
+    await pending;
+    await drain;
+    assert.equal(events[0], 'finish');
+    assert.equal(f.bridge.drainStatus().handlers, 0);
+  });
+}
+
+test('榜单退出诊断区分上游、连接关闭和处理器返回，不记录请求内容', { timeout: 5000 }, async (t) => {
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200);
+    res.write('partial');
+  });
+  upstream.listen(0, HOST);
+  await once(upstream, 'listening');
+  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+  const reading = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  upstream.once('connection', socket => socket.once('close', closed.resolve));
+  const route = '/api/hot-list?id=private-fixture';
+  const f = await fixture(t, { routes: {
+    async [route](_req, res) {
+      const controller = new AbortController();
+      res.once('close', () => controller.abort());
+      const reply = await fetch('http://' + HOST + ':' + upstream.address().port + '/private-fixture', {
+        signal: controller.signal,
+      });
+      reading.resolve();
+      await reply.text().catch(() => {});
+    },
+  } });
+  if (!f) return;
+  const pending = f.invoke(request(route));
+  await reading.promise;
+  await f.bridge.drain();
+  await Promise.all([pending, closed.promise]);
+  const status = f.bridge.drainStatus();
+  assert.equal(status.handlers, 0);
+  assert.doesNotMatch(JSON.stringify(status), /private-fixture|ltv_session|fixture-password/);
+  const [trace] = status.chartRequests;
+  assert.ok(trace.headersMs >= trace.fetchMs);
+  assert.ok(trace.clientClosedMs >= trace.headersMs);
+  assert.ok(trace.handlerDoneMs >= trace.clientClosedMs);
+  assert.ok(trace.transportErrorMs >= trace.headersMs);
+  assert.equal(trace.transportDoneMs, undefined);
+});
+
+for (const started of [false, true]) {
+  test('榜单取消与 Next 返回交错时' + (started ? '已提交的有限响应可以完成' : '发送响应前同步关闭服务端'), {timeout: 4000}, async t => {
+    const ready = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let finished = false;
+    const f = await fixture(t, { routes: {
+      async '/api/hot-list'(_req, res) {
+        res.once('finish', () => { finished = true; });
+        if (started) res.write('{"items":');
+        ready.resolve(res);
+        await release.promise;
+        // Like pipeToNodeResponse, do not start writing after the socket closes.
+        if (res.destroyed) return;
+        res.end('[]}');
+      },
+    } });
+    if (!f) return;
+    const controller = new AbortController();
+    const pending = f.invoke(request('/api/hot-list', { signal: controller.signal }));
+    const res = await ready.promise;
+    if (started) await pending;
+    controller.abort();
+    const closedBeforeWrite = res.destroyed;
+    const draining = f.bridge.drain();
+    if (started) await wait(40);
+    release.resolve();
+    await Promise.all([draining, pending]);
+    assert.equal(closedBeforeWrite, !started);
+    assert.equal(finished, started);
+    assert.equal(f.bridge.drainStatus().handlers, 0);
+  });
+}
+
+test('榜单管道已监听背压但首个写入尚在微任务中，退出仍收齐 finish 和处理器', { timeout: 4000 }, async t => {
+  const trace = [];
+  const draining = Promise.withResolvers();
+  const f = await fixture(t, { routes: {
+    async '/api/hot-list'(_req, res) {
+      // Match Next's pipeToNodeResponse ordering without requiring the web
+      // workspace in the standalone desktop test installation.
+      const finished = once(res, 'finish');
+      const drain = () => {};
+      res.on('drain', drain);
+      res.once('close', () => res.off('drain', drain));
+      queueMicrotask(() => {
+        trace.push(['abort', res.headersSent]);
+        draining.resolve(f.bridge.drain());
+      });
+      await Response.json({ items: [] }).body.pipeTo(new WritableStream({
+        write(chunk) {
+          trace.push(['write', res.destroyed]);
+          res.flushHeaders();
+          res.write(chunk);
+        },
+        async close() {
+          res.end();
+          await finished;
+          trace.push(['finish', res.writableFinished]);
+        },
+      }));
+    },
+  } });
+  if (!f) return;
+  await Promise.all([f.invoke(request('/api/hot-list')), draining.promise]);
+  assert.deepEqual(trace, [['abort', false], ['write', false], ['finish', true]]);
+  assert.equal(f.bridge.drainStatus().handlers, 0);
+  assert.equal(f.bridge.server.listening, false);
+  assert.equal(f.bridge.drainStatus().sockets, 0);
+  assert.equal(f.bridge.drainStatus().appRequests, 0);
 });

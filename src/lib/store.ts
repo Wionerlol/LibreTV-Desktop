@@ -758,6 +758,7 @@ export const useAppStore = create<AppState>()(
             ...(imageTouched ? { imageProxyModeTouched: true } : null),
             selectedKeys: get().selectedKeys.filter((k) => !adultKeys.has(k)),
           });
+          if (patch.autoplayNext !== undefined) flushPendingPersist();
           return;
         }
         set({
@@ -765,6 +766,8 @@ export const useAppStore = create<AppState>()(
           ...(touched ? { recommendSourceTouched: true } : null),
           ...(imageTouched ? { imageProxyModeTouched: true } : null),
         });
+        // A deliberate playback-mode change must survive an immediate exit.
+        if (patch.autoplayNext !== undefined) flushPendingPersist();
       },
     }),
     {
@@ -935,4 +938,12 @@ export function isInDisabledSubscription(
   return state.subscriptions.some(
     (s) => s.enabled === false && keyBelongsToSubscription(key, subKeyPrefix(s.url))
   );
+}
+
+// Background lookups must honor both manual and temporary source exclusions.
+export function enabledSource(key: string) {
+  const state = useAppStore.getState();
+  const source = resolveSource(state, key);
+  if (state.selectedKeys.includes(key) && !(source?.isAdult && state.yellowFilter) &&
+      !isInDisabledSubscription(state, key) && !isSourceDisabled(state, key)) return source;
 }

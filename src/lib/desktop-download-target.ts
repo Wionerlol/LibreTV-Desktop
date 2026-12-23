@@ -10,6 +10,8 @@ interface DesktopDownloadBridge {
   write(leaseId: string, data: ArrayBuffer): Promise<void>;
   finish(leaseId: string): Promise<void>;
   abort(leaseId: string): Promise<void>;
+  play?(taskId: string, relocate: boolean): Promise<string | null>;
+  release?(id: string): Promise<void>;
   reconcile?(): Promise<DesktopDownloadRecovery[]>;
 }
 

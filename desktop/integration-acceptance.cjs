@@ -47,6 +47,16 @@ async function readContainedFile(folder, name, limit) {
   }
 }
 
+// Only split the hash-verified offline fixture. Different lengths reveal
+// swapped tasks even when the three titles and native receipts look correct.
+function episodePlaylist(bytes,count) {
+  const lines = bytes.toString('utf8').trim().split(/\r?\n/);
+  const first = lines.findIndex(line => line.startsWith('#EXTINF:'));
+  if (first < 0 || lines[first+6] !== '#EXT-X-ENDLIST' || ![1,2].includes(count))
+    throw new Error('Unexpected fixture playlist');
+  return Buffer.from([...lines.slice(0,first + count*2),'#EXT-X-ENDLIST',''].join('\n'));
+}
+
 async function prepareIntegrationFixtures(profile) {
   try {
     verifySmokeProfile(profile);
@@ -58,11 +68,17 @@ async function prepareIntegrationFixtures(profile) {
       return [name, bytes];
     }));
     const files = Object.fromEntries(entries.filter(Boolean));
+
+    if (files['clip.m3u8']) {
+      files['episode-9.m3u8'] = episodePlaylist(files['clip.m3u8'],2);
+      files['episode-10.m3u8'] = episodePlaylist(files['clip.m3u8'],1);
+      files['episode-11.m3u8'] = files['clip.m3u8'];
+    }
     const names = Object.keys(checkedFixtures).filter((name) => name !== 'sources.json');
     return {
       sources: files['sources.json'] ? JSON.parse(files['sources.json'].toString('utf8')) : null,
       media: names.every((name) => files[name])
-        ? new Map(names.map((name) => [mediaPrefix + name, files[name]])) : null,
+        ? new Map([...names, 'episode-9.m3u8', 'episode-10.m3u8', 'episode-11.m3u8'].map((name) => [mediaPrefix + name, files[name]])) : null,
     };
   } catch {
     return { sources: null, media: null, error: 'INTEGRATION_FIXTURE_INVALID' };
@@ -78,27 +94,74 @@ function serveIntegrationMedia(fixture, request, response) {
     'Content-Length': bytes.length,
     'Cache-Control': 'no-store',
   });
-  response.end(request.method === 'HEAD' ? undefined : bytes);
+  // Keep the last synthetic manifest in flight through several video
+  // frames. This short overlap check does not establish long-load limits.
+  if (request.method === 'GET' && request.url === mediaPrefix + 'episode-10.m3u8') {
+    const timer = setTimeout(() => response.end(bytes), 700);
+    response.once('close', () => clearTimeout(timer));
+  } else response.end(request.method === 'HEAD' ? undefined : bytes);
   return true;
 }
 
 function createIntegrationSaveDialog(profile) {
   verifySmokeProfile(profile);
+  let directory;
+  let cancelled = false;
   return {
-    async showSaveDialog() {
-      const folder = await fs.mkdtemp(path.join(profile, outputPrefix));
-      return { canceled: false, filePath: path.join(folder, videoFile) };
+    async showSaveDialog(_window, { defaultPath }) {
+      // The renderer never controls any part of a path. The final fixture
+      // cancels once and then attempts to overwrite a known existing file.
+      const stream = /^overlap-([012])\.ts$/.exec(defaultPath);
+      if (stream && directory) {
+        return { canceled: false, filePath: path.join(await directory, 'overlap-' + stream[1] + '.ts') };
+      }
+      const episode = / S01E(08|09|10|11)\.mp4$/.exec(defaultPath)?.[1];
+      if (!episode) throw new Error('Unexpected fixture name');
+      if (episode === '11' && !cancelled) {
+        cancelled = true;
+        return { canceled: true };
+      }
+      directory ??= fs.mkdtemp(path.join(profile, outputPrefix));
+      const folder = await directory;
+      const name = episode === '08' ? videoFile : episode === '10' ? 'ten.mp4' : 'nine.mp4';
+      return { canceled: false, filePath: path.join(folder, name) };
     },
   };
 }
 
-async function inspectDownload(profile) {
+async function inspectDownload(profile, name = videoFile) {
   const folders = (await fs.readdir(profile, { withFileTypes: true }))
     .filter((entry) => entry.isDirectory() && entry.name.startsWith(outputPrefix));
   if (folders.length !== 1) return null;
-  const bytes = await readContainedFile(path.join(profile, folders[0].name), videoFile, maxOutputBytes);
+  const bytes = await readContainedFile(path.join(profile, folders[0].name), name, maxOutputBytes);
   if (!bytes || bytes.length < 1024 || bytes.toString('ascii', 4, 8) !== 'ftyp') return null;
   return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
+// Execute before installing the renderer fixture shim. These requests must reach
+// the packaged routes and return the specific validation response. No external
+// endpoint or historical subscription is needed for this negative control.
+async function verifyPackagedRoutes() {
+  const metrics = {};
+  const cases = [
+    ['subscription', '/api/source-list', '无效的订阅地址'],
+    ['search', '/api/search', '请至少选择一个点播源', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ wd: 'Desktop smoke', sources: [] }),
+    }],
+    ['detail', '/api/detail?id=123', '无效的点播源配置'],
+  ];
+  for (const [name, path, expected, options] of cases) {
+    const start = performance.now();
+    const response = await fetch(path, { ...options, cache: 'no-store', signal: AbortSignal.timeout(4000) });
+    const payload = await response.json();
+    metrics[name + 'Ms'] = Math.round(performance.now() - start);
+    metrics[name + 'Status'] = response.status;
+    if (response.status !== 400 || payload?.error !== expected) {
+      return { status: 'FAIL', code: 'PACKAGED_ROUTE_' + name.toUpperCase(), metrics };
+    }
+  }
+  return { status: 'PASS', detail: '真实订阅、搜索、详情接口均返回预期的参数校验结果，未连接上游。', metrics };
 }
 
 // This routine runs inside the existing smoke profile only. It exercises the
@@ -142,10 +205,10 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, text);
     field.dispatchEvent(new Event('input', { bubbles: true }));
   };
-  const readDatabase = async (table) => {
-    if (!(await indexedDB.databases()).some((info) => info.name === 'libretv')) return [];
+  const readDatabase = async (table, name = 'libretv') => {
+    if (!(await indexedDB.databases()).some((info) => info.name === name)) return [];
     return new Promise((resolve, reject) => {
-      const open = indexedDB.open('libretv');
+      const open = indexedDB.open(name);
       open.onerror = () => reject(new Error('应用数据库无法读取'));
       open.onsuccess = () => {
         const db = open.result;
@@ -160,12 +223,62 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       };
     });
   };
-  const getDownload = async () => (await readDatabase('downloads')).find((item) => item.title === title);
+  // Only in the isolated smoke profile. Old-format rows deliberately have
+  // no derived replay flag, as would be the case when upgrading an existing library.
+  const movie = '跨会话续播样本';
+  const movieKey = JSON.stringify(['sample', 'movie']);
+  const libraryKey = 'libretv-library-v1';
+  const seedReplay = async () => {
+    const rows = await readDatabase('facts','libretv-viewing');
+    const base = Math.max(0,...rows.map(row=>row.sequence));
+    const old = crypto.randomUUID(), current = crypto.randomUUID();
+    const facts = [2300,120,180,900].map((position,i)=>({
+      sourceKey:'sample',vodId:'movie',title:movie,totalEpisodes:1,episodeIndex:0,
+      id:crypto.randomUUID(),origin:'a'.repeat(64),round:i===0 ? old : current,
+      intent:['resume','rewatch','resume','trial'][i],duration:5400,
+      playbackPosition:position,intervals:[[i===2 ? 120 : i===3 ? 899 : 0,position]],
+      timestamp:Date.now(),sequence:base+i+1,eligible:i!==3,sustained:i===0,watched:false,
+    }));
+    await new Promise((resolve,reject)=>{
+      const open = indexedDB.open('libretv-viewing');
+      open.onerror = () => reject(new Error('无法打开观看记录'));
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction('facts','readwrite');
+        tx.oncomplete = () => {db.close();resolve();};
+        tx.onabort = () => {db.close();reject(new Error('合成记录写入失败'));};
+        for (const row of facts) tx.objectStore('facts').add(row);
+      };
+    });
+    const library = JSON.parse(localStorage.getItem(libraryKey) || '{"entries":{},"lists":[]}');
+    library.entries[movieKey] = {title:movie,added:Date.now(),watched:true,follow:false};
+    localStorage.setItem(libraryKey, JSON.stringify(library));
+    return { rows:facts.length };
+  };
+  const tasks = async () => (await readDatabase('downloads')).filter(item => item.origin?.vodId === vodId);
+  const episodeTitle = n => title + ' S01E' + String(n).padStart(2, '0');
+  const getDownload = async () => (await tasks()).find(item => item.title === episodeTitle(8));
+  const batchIds = async () => {
+    const entries = await tasks();
+    if (entries.some(item => item.status === 'error')) throw new Error('批量下载任务失败');
+    if (entries.length !== 3) return;
+    const receipts = await window.libretvDownloads.reconcile();
+    const ids = [8,9,10].map(n => entries.find(item => item.title === episodeTitle(n) &&
+      item.origin.episodeIndex === n-8 && item.origin.episodeLabel === episodeTitle(n).slice(-6) &&
+      item.status === 'completed')?.id);
+    if (new Set(ids).size === 3 && ids.every(id => id &&
+        receipts.some(r => r.taskId === id && r.status === 'completed'))) return ids;
+  };
   const getRecords = async () => {
     const download = await getDownload();
+    const facts = (await readDatabase('facts', 'libretv-viewing')).filter(item =>
+      item.title === title && item.vodId === vodId && item.episodeIndex === 0);
+    const progress = facts.find(item => item.playbackPosition > 0 && item.duration >= item.playbackPosition &&
+      item.intervals.some(([start, end]) => end > start));
     return {
-      history: (await readDatabase('history')).some((item) => item.title === title && item.vodId === vodId),
-      progress: (await readDatabase('progress')).some((item) => String(item.key).endsWith('_' + vodId + '_0') && item.position > 0),
+      history: facts.length > 0,
+      progress: Boolean(progress),
+      factId: progress?.id, position: progress?.playbackPosition,
       download: download?.status === 'completed' ? download.id : undefined,
     };
   };
@@ -192,7 +305,7 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
     } else await run('business-persistence', async () => {
       const observed = await eventually(async () => {
         const rows = await getRecords();
-        return (!previous.history || rows.history) && (!previous.progress || rows.progress) &&
+        return (!previous.history || rows.history) && (!previous.progress || rows.progress && rows.factId === previous.factId && rows.position === previous.position) &&
           (!previous.download || rows.download === previous.download) && rows;
       });
       if (previous.download) {
@@ -207,6 +320,73 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       return { history: observed.history, progress: observed.progress, download: Boolean(observed.download) };
     }, previous.history && previous.progress && previous.downloadSha256 && previous.sources ? 'PASS' : 'PARTIAL',
     '复查上一轮实际写入的观看、进度、源设置和下载状态');
+    if (previous.batch) await run('batch-restart', async () => {
+      const ids = await eventually(batchIds);
+      if (JSON.stringify(ids) !== JSON.stringify(previous.batch)) throw new Error('批量任务身份变化');
+      return { completed: ids.length };
+    }, 'PASS', '重启后核对 8、9、10 集下载记录与原生回执。');
+    if (previous.replay) await run('rewatch-restart',async()=>{
+      const hero = await eventually(()=>document.querySelector('.home-hero')?.textContent.includes(movie)
+        && document.querySelector('.home-hero'));
+      if (!hero.textContent.includes('03:00') || !hero.querySelector('a[href*="origin="]'))
+        throw new Error('首页重看位置异常');
+      const records = (await readDatabase('facts','libretv-viewing')).filter(row=>row.title===movie);
+      if (records.length!==4 || !records.some(row=>row.playbackPosition===2300) ||
+        !records.some(row=>row.intent==='trial' && row.playbackPosition===900)) throw new Error('历史丢失');
+      const entry = JSON.parse(localStorage.getItem(libraryKey)).entries[movieKey];
+      if (entry.watched!==true || entry.follow!==false) throw new Error('个人标记变化');
+      (await eventually(()=>document.querySelector('a[href="/?view=library"]'))).click();
+      const wall = await eventually(()=>document.querySelector('section[aria-label="我的片库"]'));
+      for (const tab of ['在看','已看']) {
+        button(tab,wall).click();
+        await eventually(()=>button(tab,wall)?.getAttribute('aria-pressed')==='true' &&
+          Array.from(wall.querySelectorAll('article')).some(el=>el.textContent.includes(movie) &&
+            (tab==='已看' || el.textContent.includes('03:00'))));
+      }
+      return { records:records.length, positionSeconds:180 };
+    },'PASS','合成旧格式轮次重启后，首页与片库在看保留三分钟位置，已看和历史并存。');
+    if (previous.download) {
+      await run('local-playback', async () => {
+        if ((await fetch('/api/detail?id=offline-check')).status !== 503)
+          throw new Error('未确认测试包已阻断在线接口');
+        window.dispatchEvent(new CustomEvent('libretv:show-download-manager'));
+        const decoded = [];
+        for (const number of previous.batch ? [8,9,10] : [8]) {
+          const card = await eventually(() => Array.from(document.querySelectorAll('.card')).find(item =>
+            item.textContent.includes(episodeTitle(number)) && button('本地播放', item)));
+          const group = card.closest('details');
+          if (group && !group.open) group.querySelector('summary').click();
+          button('本地播放', card).click();
+          const video = await eventually(() => document.querySelector('video[src^="/api/local-download/"]'));
+          await eventually(() => {
+            if (video.error) throw new Error('本地视频错误 ' + video.error.code);
+            return video.readyState >= 2 && video.duration > 0;
+          }, 12000);
+          video.muted = true;
+          await video.play();
+          const start = video.currentTime;
+          await eventually(() => video.currentTime > start + 0.1);
+          video.pause();
+          const target = video.duration * 0.5;
+          video.currentTime = target;
+          await eventually(() => !video.seeking && Math.abs(video.currentTime - target) < 0.15);
+          const frames = video.getVideoPlaybackQuality().totalVideoFrames;
+          if (!video.videoWidth || !frames || !video.currentSrc.startsWith(origin + '/api/local-download/')) {
+            throw new Error('没有本地视频帧');
+          }
+          const duration = video.duration;
+          button('返回下载').click();
+          // These hash-checked TS segments retain their 1.4s timestamp offset in MP4.
+          // Independent ffprobe and Chromium controls measure 7.443, 5.443 and 3.443s.
+          const expected = 7.443 - (number - 8) * 2;
+          if (!Number.isFinite(duration) || Math.abs(duration - expected) > 0.1)
+            throw new Error('Local playback E' + number + ' expected ' + expected + 's, got ' + duration + 's');
+          await eventually(()=>!document.querySelector('video[src^="/api/local-download/"]'));
+          decoded.push({number, frames, target, duration});
+        }
+        return { frames:decoded[0].frames, target:decoded[0].target, decoded };
+      }, 'PASS', '重启时隔离外部请求及在线 API，下载页本地视频解码、计时和定位。未断开主机网络。');
+    }
     if (previous.presets) {
       await run('preset-restart', async () => {
         const result = await presetState();
@@ -242,10 +422,11 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
   const sourceRows = [...(!presets && sourceList?.sources || []), source];
   const nativeFetch = window.fetch;
   const cover = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
-  const hits = { search: 0, detail: 0 };
+  const hits = { subscription: 0, search: 0, detail: 0 };
   window.fetch = async function (input, init) {
     const url = new URL(input instanceof Request ? input.url : input, origin);
     if (url.origin === origin && url.pathname === '/api/source-list' && url.searchParams.get('url') === subscriptionURL) {
+      hits.subscription++;
       return Response.json({ name: '集成验收', version: 2, sources: sourceRows, liveSources: [] });
     }
     if (url.origin === origin && url.pathname === '/api/search') {
@@ -264,17 +445,18 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       const params = JSON.parse(url.searchParams.get('source') || '{}');
       if (params.url !== source.url) throw new Error('详情源身份不符');
       hits.detail += 1;
-      return Response.json({ episodes: [playlistURL], episodeNames: ['合成第一集'],
+      return Response.json({ episodes: [playlistURL, ...[9,10,11].map(n => new URL('episode-' + n + '.m3u8', playlistURL).href)],
+        episodeInfo: [8,9,10,11].map(n => ({ label: episodeTitle(n).slice(-6) })),
         videoInfo: { title, cover, desc: '合成测试画面', sourceKey: params.key, sourceName: source.name } });
     }
     return nativeFetch.call(this, input, init);
   };
 
   try {
-    const imported = await run('source-import', async () => {
+    const imported = await run('source-import-ui', async () => {
       (await eventually(() => button('设置') || button('打开设置'))).click();
-      const section = await eventually(() => button('数据源订阅') || button('源管理'));
-      if (section === button('源管理')) {
+      const section = await eventually(() => button('数据源订阅') || button('片源与直播'));
+      if (section === button('片源与直播')) {
         section.click();
         (await eventually(() => button('数据源订阅'))).click();
       } else section.click();
@@ -304,8 +486,11 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
       const close = button('关闭设置') || button('关闭', subscription.closest('[role="dialog"]') || document);
       if (close) close.click();
       else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      return { historicalImported: sourceRows.length - 1, historicalAlreadySeeded: presets?.count || 0, syntheticSources: 1 };
-    }, 'PARTIAL', '打包设置界面导入经校验的本地清单，订阅 HTTP 返回由隔离夹具提供');
+      if (!hits.subscription) throw new Error('未观察到订阅请求');
+      return { subscriptions: hits.subscription, historicalImported: sourceRows.length - 1, historicalAlreadySeeded: presets?.count || 0, syntheticSources: 1 };
+    }, 'PASS', '订阅夹具经过设置界面导入，已检查字段、数量与去重。');
+    note('source-import', imported ? 'PARTIAL' : 'FAIL',
+      '订阅上游 HTTP 使用夹具。实际远端订阅和生产解析链路仍需独立验证。');
 
     if (imported && presets) {
       // Use the ordinary settings operations and preserve their results for restart.
@@ -326,28 +511,65 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
         throw new Error(stage + '超时（合成搜索请求 ' + hits.search + '，合成详情请求 ' + hits.detail + '）');
       }
     };
-    const searched = await run('vod-search', async () => {
+    const picker = () => document.querySelector('[role="dialog"][aria-label="确认下载"]');
+    const manager = () => document.querySelector('[role="dialog"][aria-label="下载管理"]');
+    const closeManager = async () => {
+      button('关闭', await eventually(manager)).click();
+      await eventually(() => !manager() && !picker());
+    };
+    const range = async (existing) => {
+      const panel = await eventually(picker);
+      button('接下来 3 集', panel).click();
+      await eventually(() => panel.querySelectorAll('li').length === 3);
+      const rows = [...panel.querySelectorAll('li')];
+      for (const [i,n] of [8,9,10].entries()) {
+        if (!rows[i].textContent.includes(episodeTitle(n)) ||
+            rows[i].textContent.includes('已有文件或任务') !== existing.includes(n)) {
+          throw new Error('下载预览集号或去重异常');
+        }
+      }
+      if (!panel.textContent.includes('选中 3 项，新增 ' + (3-existing.length) + ' 项')) throw new Error('选集数量异常');
+      return panel;
+    };
+    const searched = await run('vod-search-ui', async () => {
       const field = await searchWait('等待搜索框', () => document.querySelector('input[aria-label="搜索影片"]'));
       setText(field, title);
       await sleep(150);
       if (field.form) field.form.requestSubmit();
       else field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      (await searchWait('等待原始搜索入口', () => button('搜片源'))).click();
       const card = await searchWait('等待搜索结果卡片', () => {
         const area = document.querySelector('section[aria-label="搜索结果"]');
         return area && Array.from(area.querySelectorAll('button, [role="button"]')).find((item) =>
           item.getAttribute('aria-label')?.includes(title) || item.textContent.includes(title));
       });
       card.click();
-      const modal = await searchWait('等待详情对话框', () => Array.from(document.querySelectorAll('[role="dialog"]')).find((item) =>
+      let modal = await searchWait('等待详情对话框', () => Array.from(document.querySelectorAll('[role="dialog"]')).find((item) =>
+        item.getAttribute('aria-label')?.includes(title)));
+      await run('batch-detail', async () => {
+        (await eventually(() => {
+          const trigger = button('下载', modal);
+          return trigger && !trigger.disabled && trigger;
+        })).click();
+        button('取消', await range([])).click();
+        await eventually(() => !picker() && !manager());
+        if ((await tasks()).length) throw new Error('取消后有任务');
+        return { cancelled: true };
+      }, 'PASS', '详情选 8–10，取消后无任务。');
+      if (!modal.isConnected || !modal.querySelector('button')) card.click();
+      modal = await searchWait('重新打开详情', () => Array.from(document.querySelectorAll('[role="dialog"]')).find(item =>
         item.getAttribute('aria-label')?.includes(title)));
       const episode = await searchWait('等待合成剧集', () => Array.from(modal.querySelectorAll('button')).find((item) =>
-        /^(?:1|第\s*1\s*集|合成第一集)$/.test(item.textContent.trim())));
+        /^S01E08$/.test(item.textContent.trim())));
       if (hits.search === 0 || hits.detail === 0) throw new Error('缺少搜索或详情请求观察');
       episode.click();
       await searchWait('等待进入播放页', () => location.pathname === '/watch');
       return { searches: hits.search, details: hits.detail };
-    }, 'PARTIAL', '真实搜索卡片、详情剧集和进入播放页，应用 API 返回由隔离夹具提供');
+    }, 'PASS', '搜索夹具经过结果卡片和详情选集进入播放页，已核对请求。');
+    note('vod-search', searched ? 'PARTIAL' : 'FAIL',
+      '应用搜索和详情响应使用夹具。真实上游、换源和续播仍需独立验证。');
 
+    let batch;
     if (searched) {
       const fault = (code) => Object.assign(new Error(code), { code });
       const waitStage = (code, probe, timeout) => eventually(probe, timeout).catch((error) => {
@@ -385,6 +607,12 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
           checkVideo();
           return video.currentTime > 0.15 && video.videoWidth > 0;
         });
+        await waitStage('MEDIA_FACT_TIMEOUT', async () => (await getRecords()).progress);
+        // The library only includes sustained plays. A single progress tick
+        // does not establish that the episode is eligible for the wall.
+        await waitStage('MEDIA_SUSTAINED_TIMEOUT', async () =>
+          (await readDatabase('facts','libretv-viewing')).some(item =>
+            item.vodId === vodId && item.episodeIndex === 0 && item.sustained && item.eligible));
         const duration = video.duration;
         const seekTime = duration / 2;
         video.currentTime = seekTime;
@@ -414,10 +642,38 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
         if (task?.status === 'error') throw fault('DOWNLOAD_TASK_ERROR');
         return task;
       };
+      const single = async (number) => {
+        button('下载本集').click();
+        const panel = await eventually(picker);
+        button('清空', panel).click();
+        await eventually(() => !panel.querySelector('li'));
+        panel.querySelector('[title="' + episodeTitle(number) + '"]').click();
+        await eventually(() => panel.querySelector('li')?.textContent.includes(episodeTitle(number)));
+        button('开始下载', panel).click();
+        await eventually(manager);
+      };
+      await run('batch-preflight', async () => {
+        await single(9);
+        await eventually(async () => (await tasks()).some(item => item.title === episodeTitle(9) && item.status === 'completed'),14000);
+        await closeManager();
+        for (const message of ['已取消下载','尚不存在的目标文件']) {
+          await single(11);
+          await eventually(() => document.body.innerText.includes(message));
+          if ((await tasks()).length !== 1) throw fault('UNEXPECTED_QUEUED_DOWNLOAD');
+          await closeManager();
+        }
+        return { existing: 9, cancelled: true, collisionRejected: true };
+      }, 'PASS', '播放器实际下载第 9 集。模拟保存框取消及重名选择均无新任务。');
+      let playbackStart;
       await run('native-download', async () => {
         const trigger = await waitStage('DOWNLOAD_BUTTON_TIMEOUT', () => button('下载本集'));
         beforeDownload = mediaRequests('fetch');
         trigger.click();
+        await range([9]);
+        video.muted = true;
+        await video.play();
+        playbackStart = video.currentTime;
+        (await waitStage('DOWNLOAD_CONFIRM_TIMEOUT', () => button('开始下载'))).click();
         await waitStage('DOWNLOAD_QUEUE_TIMEOUT', readTask);
         const completed = await waitStage('DOWNLOAD_COMPLETE_TIMEOUT', async () => {
           const entry = await readTask();
@@ -429,11 +685,38 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
         }
         return { ...downloadMetrics(), completed: true };
       }, 'PASS', '下载按钮经过生产下载器、IPC 和磁盘写入，原生完成回执可核对', downloadMetrics);
+      await run('batch-download', async () => {
+        batch = await eventually(batchIds,14000);
+        const overlapMs = Math.round((video.currentTime - playbackStart) * 1000);
+        video.pause();
+        if (!(overlapMs > 100)) throw fault('NO_SHORT_PLAYBACK_PROGRESS');
+        await closeManager();
+        return { completed: batch.length, overlapMs };
+      }, 'PASS', '播放器选 8–10，跳过已存 9，三个任务均有原生回执。');
+      if (batch) await run('batch-library', async () => {
+        document.querySelector('a[aria-label="回首页"]').click();
+        (await eventually(() => document.querySelector('a[href="/?view=library"]'))).click();
+        const wall = await eventually(() => document.querySelector('section[aria-label="我的片库"]'));
+        button('管理',wall).click();
+        (await eventually(() => [...wall.querySelectorAll('article button[aria-pressed]')].find(el => el.textContent.includes(title)))).click();
+        (await eventually(() => {
+          const trigger = button('批量下载',wall);
+          return trigger && !trigger.disabled && trigger;
+        })).click();
+        (await eventually(() => button('选择下载范围',wall))).click();
+        const panel = await range([8,9,10]);
+        if (!button('开始下载',panel).disabled) throw fault('DUPLICATE_BATCH_ENABLED');
+        button('取消',panel).click();
+        await eventually(() => !picker());
+        if (JSON.stringify(await batchIds()) !== JSON.stringify(batch)) throw fault('BATCH_CHANGED');
+        return { skipped: 3 };
+      }, 'PASS', '片库管理重新选 8–10，三项均已有记录，未重复下载。');
     } else {
       note('media-playback', 'NOT RUN', '未进入合成播放页面');
       note('native-download', 'NOT RUN', '未进入合成播放页面');
     }
-    const observed = { ...(await getRecords()), sources: imported, presets };
+    const observed = { ...(await getRecords()), sources: imported, presets, batch };
+    if (observed.history) observed.replay = await run('rewatch-seed',seedReplay,'PASS','隔离配置写入已看、重看、续播和试播样本。');
     return { checks, observed };
   } finally {
     window.fetch = nativeFetch;
@@ -652,7 +935,101 @@ async function waitForVisiblePage() {
   });
 }
 
-async function observeVisibleMp4(window, profile, output, log) {
+// Run inside the visible smoke renderer. The streams use the real protocol,
+// lease IPC and Windows writer. They do not change the user's download queue.
+async function measureOverlap(taskId, prefix) {
+  const bridge = window.libretvDownloads;
+  const video = document.createElement('video');
+  video.muted = video.loop = true;
+  video.style.cssText = 'position:fixed;top:0;left:0;width:320px;z-index:2147483647';
+  const ids = [0, 1, 2].map(i => 'dl_100_load' + i);
+  const leases = [];
+  const writes = [];
+  let media;
+  let frames = 0;
+  let tick;
+  const decoded = () => { frames++; tick = video.requestVideoFrameCallback(decoded); };
+  try {
+    media = await bridge.play(taskId, false);
+    video.src = '/api/local-download/' + media;
+    document.body.append(video);
+    await video.play();
+    for (const [i, id] of ids.entries()) {
+      const lease = await bridge.pick(id, 'overlap-' + i + '.ts');
+      leases.push(lease.leaseId);
+    }
+    const start = performance.now();
+    let lastFrame = start;
+    let lastCount = 0;
+    let rounds = 0;
+    tick = video.requestVideoFrameCallback(decoded);
+    do {
+      await Promise.all(leases.map(async (lease, i) => {
+        const response = await fetch(prefix + 'clip-00' + i + '.ts', {
+          cache: 'no-store', signal: AbortSignal.timeout(4000),
+        });
+        if (!response.ok) throw new Error('Fixture unavailable');
+        const bytes = await response.arrayBuffer();
+        const sent = performance.now();
+        await bridge.write(lease, bytes);
+        writes.push(performance.now() - sent);
+      }));
+      rounds++;
+      if (frames > lastCount) lastFrame = performance.now();
+      lastCount = frames;
+      if (video.error || video.paused || performance.now() - lastFrame > 4000) throw new Error('Playback stopped');
+      if (performance.now() - start >= 61000) break;
+      await new Promise(resolve => setTimeout(resolve, 400));
+    } while (rounds < 160);
+    const overlapMs = Math.round(performance.now() - start);
+    if (overlapMs < 60000 || frames < 60 || rounds < 60) throw new Error('Incomplete concurrent workload');
+    await Promise.all(leases.map(id => bridge.finish(id)));
+    leases.length = 0;
+    const receipts = await bridge.reconcile();
+    if (!ids.every(id => receipts.some(r => r.taskId === id && r.status === 'completed'))) {
+      throw new Error('Missing native receipt');
+    }
+    writes.sort((a,b) => a-b);
+    return { overlapMs, frames, rounds, writes: writes.length,
+      ipcP95Ms: Math.ceil(writes[Math.floor(writes.length * 0.95)]), ipcMaxMs: Math.ceil(writes.at(-1)) };
+  } finally {
+    if (tick !== undefined) video.cancelVideoFrameCallback(tick);
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    video.remove();
+    await Promise.allSettled(leases.map(id => bridge.abort(id)));
+    if (media) await bridge.release(media);
+  }
+}
+
+async function checkOverlap(window, profile, taskId) {
+  const name = 'long-playback-downloads';
+  try {
+    const metrics = await window.webContents.executeJavaScript(
+      '(' + measureOverlap.toString() + ')(' + JSON.stringify(taskId) + ',' + JSON.stringify(mediaPrefix) + ')', true);
+    const folders = (await fs.readdir(profile)).filter(entry => entry.startsWith(outputPrefix));
+    if (folders.length !== 1 || !Number.isInteger(metrics.rounds) || metrics.rounds < 60 || metrics.rounds > 160) {
+      throw new Error('Invalid overlap evidence');
+    }
+    for (const i of [0, 1, 2]) {
+      const bytes = await readContainedFile(path.join(profile, folders[0]), 'overlap-' + i + '.ts', 10 * 1024 * 1024);
+      const length = bytes?.length / metrics.rounds;
+      if (!Number.isInteger(length)) throw new Error('Partial stream');
+      for (let offset = 0; offset < bytes.length; offset += length) {
+        const digest = createHash('sha256').update(bytes.subarray(offset, offset + length)).digest('hex');
+        if (digest !== checkedFixtures['clip-00' + i + '.ts']) throw new Error('Unexpected stream data');
+      }
+      metrics['bytes' + i] = bytes.length;
+    }
+    return { name, status: 'PARTIAL', metrics,
+      detail: '同进程循环解码已下载短片，同时三路合成分片写入超过一分钟，逐段校验和原生回执通过。未覆盖持续长片与真实上游。' };
+  } catch {
+    return { name, status: 'FAIL', code: 'CONCURRENT_PLAYBACK_FAILED' };
+  }
+}
+
+async function observeVisibleMp4(window, profile, output, log, taskId) {
   let restoreHidden = false;
   const failure = (code) => [{ name: 'downloaded-file-chromium', status: 'FAIL', code }];
   try {
@@ -670,6 +1047,7 @@ async function observeVisibleMp4(window, profile, output, log) {
     }
     const checks = [];
     if (output) checks.push(await probeMp4(window, 'downloaded-file-chromium', output.bytes, output.sha256));
+    if (output && taskId) checks.push(await checkOverlap(window, profile, taskId));
     return [...checks, ...await compareMp4Controls(window, profile, output?.sha256)];
   } catch {
     return failure('MP4_VISIBLE_WINDOW_ERROR');
@@ -687,8 +1065,16 @@ async function observeBusiness(window, log, { profile, phase, origin, fixture })
   } catch {
     log('integration-check', { name: 'indexeddb', status: 'FAIL', code: 'INDEXEDDB_PROBE_EXECUTION' });
   }
+  if (phase === 'initial') {
+    try {
+      const routes = await window.webContents.executeJavaScript('(' + verifyPackagedRoutes.toString() + ')()');
+      log('integration-check', { name: 'packaged-route-controls', ...routes });
+    } catch {
+      log('integration-check', { name: 'packaged-route-controls', status: 'FAIL', code: 'ROUTE_CONTROL_EXECUTION' });
+    }
+  }
   const names = phase === 'initial' ? ['preset-initial', 'source-import', 'vod-search', 'media-playback', 'native-download', 'downloaded-file-chromium']
-    : ['business-persistence', 'preset-restart'];
+    : ['business-persistence', 'preset-restart', 'local-playback'];
   let args;
   let observed;
   try {
@@ -723,11 +1109,31 @@ async function observeBusiness(window, log, { profile, phase, origin, fixture })
           download.detail += '。文件已读回并计算 SHA-256。';
         }
       }
+      if (observed.observed.batch) {
+        const extra = await Promise.all(['nine.mp4','ten.mp4'].map(name => inspectDownload(profile,name)));
+        if (!output || extra.some(file => !file)) throw new Error('Missing batch output');
+        if (new Set([output,...extra].map(file=>file.sha256)).size !== 3)
+          throw new Error('Batch download content not distinct');
+        observed.observed.extraHashes = extra.map(file => file.sha256);
+        const batch = observed.checks.find(check => check.name === 'batch-download');
+        if (batch?.status === 'PASS') Object.assign(batch.metrics, {
+          nineSha256: extra[0].sha256, tenSha256: extra[1].sha256,
+          nineBytes: extra[0].bytes.length, tenBytes: extra[1].bytes.length,
+        });
+      }
       await fs.writeFile(path.join(profile, 'acceptance-observed.json'), JSON.stringify(observed.observed), { flag: 'wx' });
       const controls = await fs.lstat(path.join(profile, 'acceptance-fixtures', 'mp4-controls')).catch(() => null);
-      if (output || controls) observed.checks.push(...await observeVisibleMp4(window, profile, output, log));
+      if (output || controls) observed.checks.push(...await observeVisibleMp4(window, profile, output, log, observed.observed.download));
     } else if (phase === 'restart' && args.previous?.downloadSha256) {
       const output = await inspectDownload(profile);
+      if (args.previous.batch) {
+        const extra = await Promise.all(['nine.mp4','ten.mp4'].map(name => inspectDownload(profile,name)));
+        if (extra.some((file,i) => !file || file.sha256 !== args.previous.extraHashes?.[i])) {
+          const batch = observed.checks.find(check => check.name === 'batch-restart');
+          if (batch) Object.assign(batch, { status:'FAIL', detail:'重启后批量文件摘要不符' });
+          throw new Error('Batch output changed');
+        }
+      }
       const persistence = observed.checks.find((check) => check.name === 'business-persistence');
       if (output?.sha256 !== args.previous.downloadSha256) {
         persistence.status = 'FAIL';
@@ -747,4 +1153,4 @@ async function observeBusiness(window, log, { profile, phase, origin, fixture })
   for (const check of observed.checks) log('integration-check', check);
 }
 
-module.exports = { createIntegrationSaveDialog, observeBusiness, prepareIntegrationFixtures, serveIntegrationMedia };
+module.exports = { episodePlaylist, verifyPackagedRoutes, createIntegrationSaveDialog, observeBusiness, prepareIntegrationFixtures, serveIntegrationMedia };

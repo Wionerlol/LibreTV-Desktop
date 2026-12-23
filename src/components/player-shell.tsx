@@ -1,6 +1,11 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { bufferingWatch } from '@/lib/player-failover';
+import { mountPreview } from './player-preview';
+import { isDirectMedia } from '@/lib/preview';
+import type { startViewing } from '@/lib/viewing';
 import Artplayer from 'artplayer';
 import Hls, { type HlsConfig } from 'hls.js';
 
@@ -33,17 +38,27 @@ interface PlayerShellProps {
   url: string;
   title: string;
   adFilter: boolean;
-  autoplayNext: boolean;
+  viewing: ReturnType<typeof startViewing>;
+  pausedOnLoad: boolean;
+  overlay?: ReactNode;
+  onMedia: (video: HTMLVideoElement | null) => void;
+  onOpenEpisodes: () => void;
+  onOpenSettings: () => void;
+  onDownload: () => void;
+  hasEpisodes: boolean;
+  showSettings: boolean;
+  onCloseSettings: () => void;
+  autoMode: 'progressive' | 'immediate' | 'manual';
+  onMode: (mode: PlayerShellProps['autoMode']) => void;
   /** 剧集标识 `${source}:${vodId}:${episodeIndex}`（片段缓存按集淘汰的分组键） */
   episodeKey?: string;
   /** 下一集 m3u8 地址：当前集预取完成后预热下一集前 7 分钟 */
   nextUrl?: string;
+  nextAction?: {label:string; play:()=>void};
   nextEpisodeKey?: string;
   /** 进度恢复：优先 URL position，其次查询该回调（返回 0 表示无记录） */
   getRestorePosition?: () => number | Promise<number>;
-  onTimeUpdate?: (position: number, duration: number) => void;
   onEnded?: () => void;
-  onPause?: (position: number, duration: number) => void;
   /**
    * 实测画质（视频高度，像素）。
    * 单码率 m3u8 / 直链的分辨率只能等解码后才知道，播放一次后回写缓存，
@@ -52,32 +67,27 @@ interface PlayerShellProps {
   onQuality?: (height: number) => void;
   /** 恢复策略判源不可用（重试耗尽/格式硬失败）时回调：父级弹出换源面板 */
   onRequestSwitchSource?: (reason: string) => void;
-  /** 控制条上的上一集 / 下一集：不在播放器里也能切集，省得回到页面按钮 */
-  onPrevEpisode?: () => void;
-  onNextEpisode?: () => void;
-  hasPrevEpisode?: boolean;
-  hasNextEpisode?: boolean;
 }
 
 export function PlayerShell({
   url,
   title,
   adFilter,
-  autoplayNext,
+  viewing, pausedOnLoad, overlay, onMedia, onOpenEpisodes, onOpenSettings, onDownload, hasEpisodes,
+  showSettings, onCloseSettings, autoMode, onMode,
   episodeKey,
-  nextUrl,
+  nextUrl, nextAction,
   nextEpisodeKey,
   getRestorePosition,
-  onTimeUpdate,
   onEnded,
-  onPause,
   onQuality,
   onRequestSwitchSource,
-  onPrevEpisode,
-  onNextEpisode,
-  hasPrevEpisode,
-  hasNextEpisode,
 }: PlayerShellProps) {
+  const [tail,setTail]=useState<string>();
+  const [surface, setSurface] = useState<HTMLDivElement | null>(null);
+  const [media, setMedia] = useState<{ url: string }>();
+  const stalls = useRef(bufferingWatch());
+  const detachViewing = useRef<(() => void) | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const artRef = useRef<any>(null);
@@ -90,14 +100,12 @@ export function PlayerShell({
 
   // 始终持有最新 props/回调，避免重建播放器
   const propsRef = useRef({
-    url, title, adFilter, autoplayNext, episodeKey, nextUrl, nextEpisodeKey,
-    getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onRequestSwitchSource,
-    onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode,
+    url, title, adFilter, viewing, pausedOnLoad, onMedia, onOpenEpisodes, onOpenSettings, onDownload, hasEpisodes, episodeKey, nextUrl, nextEpisodeKey,
+    getRestorePosition, onEnded, onQuality, onRequestSwitchSource,
   });
   propsRef.current = {
-    url, title, adFilter, autoplayNext, episodeKey, nextUrl, nextEpisodeKey,
-    getRestorePosition, onTimeUpdate, onEnded, onPause, onQuality, onRequestSwitchSource,
-    onPrevEpisode, onNextEpisode, hasPrevEpisode, hasNextEpisode,
+    url, title, adFilter, viewing, pausedOnLoad, onMedia, onOpenEpisodes, onOpenSettings, onDownload, hasEpisodes, episodeKey, nextUrl, nextEpisodeKey,
+    getRestorePosition, onEnded, onQuality, onRequestSwitchSource,
   };
 
   /** 上报实测画质：多次上报取大值由调用方决定，这里只管把拿到的高度传出去 */
@@ -122,8 +130,6 @@ export function PlayerShell({
   const currentMediaUrlRef = useRef(url);
   // 本集的恢复策略实例：跨直连/代理两级重建共享计数
   const recoveryRef = useRef<PlaybackRecovery | null>(null);
-  // 自然播完标记，卸载时不回写进度（避免覆盖「已看完」记录）
-  const endedRef = useRef(false);
 
   const showHint = (text: string) => {
     setHint(text);
@@ -159,7 +165,7 @@ export function PlayerShell({
   // 当前集预取（episodeKey 缺省 = 关闭，见 ensure 内部 settings.enabled 判断）
   const ensurePrefetch = (mediaUrl: string, currentTime: number, horizonSeconds?: number) => {
     const p = propsRef.current;
-    if (!p.episodeKey) return;
+    if (!p.episodeKey || isDirectMedia(mediaUrl)) return;
     getVideoPrefetcher().ensure({
       m3u8Url: mediaUrl,
       currentTime,
@@ -187,10 +193,19 @@ export function PlayerShell({
   const setupHls = (video: HTMLVideoElement, mediaUrl: string, allowProxyFallback: boolean) => {
     restoreCleanupRef.current?.();
     restoreCleanupRef.current = null;
+    const rate = video.playbackRate;
+    video.defaultPlaybackRate = rate;
+    const wasPlaying = !video.paused;
+    const previous = restoredRef.current ? video.currentTime : undefined;
+    const resumePaused = restoredRef.current ? !wasPlaying : propsRef.current.pausedOnLoad;
+    restoredRef.current = false;
+    detachViewing.current?.();
+    detachViewing.current = null;
     hlsRef.current?.destroy();
+    hlsRef.current = null;
     currentMediaUrlRef.current = mediaUrl;
-    const hls = new Hls(buildHlsConfig());
-    hlsRef.current = hls;
+    setMedia({ url: mediaUrl });
+    let cancelled = false;
 
     let restoreInFlight = false;
     const restoreAndStart = async () => {
@@ -203,10 +218,11 @@ export function PlayerShell({
 
       restoreInFlight = true;
       try {
-        const saved = (await propsRef.current.getRestorePosition?.()) ?? 0;
+        const saved = previous ?? (await propsRef.current.getRestorePosition?.()) ?? 0;
+        if (cancelled) return;
         const currentDuration = artRef.current?.duration || video.duration || duration;
         let prefetchAnchor = video.currentTime;
-        if (saved > 10 && Number.isFinite(currentDuration) && saved < currentDuration - 2) {
+        if (saved > 0 && Number.isFinite(currentDuration) && saved < currentDuration) {
           if (artRef.current) artRef.current.currentTime = saved;
           prefetchAnchor = saved;
           showHint(`已从 ${formatTime(saved)} 继续播放`);
@@ -215,7 +231,10 @@ export function PlayerShell({
         restoreCleanupRef.current?.();
         restoreCleanupRef.current = null;
         ensurePrefetch(mediaUrl, prefetchAnchor);
-        video.play().catch(() => {});
+        video.playbackRate = rate;
+        detachViewing.current = propsRef.current.viewing.attach(video, () => showHint('观看记录保存失败'));
+        setShowPoster(false);
+        if (!resumePaused) video.play().catch(() => showHint('点击播放继续'));
       } catch {
         // IndexedDB 读取失败时不阻塞播放，后续事件仍可再次尝试恢复。
       } finally {
@@ -227,9 +246,16 @@ export function PlayerShell({
     const onRestoreEvent = () => { void restoreAndStart(); };
     restoreEvents.forEach((event) => video.addEventListener(event, onRestoreEvent));
     restoreCleanupRef.current = () => {
+      cancelled = true;
       restoreEvents.forEach((event) => video.removeEventListener(event, onRestoreEvent));
     };
 
+    if (isDirectMedia(mediaUrl)) {
+      video.src = mediaUrl;
+      return;
+    }
+    const hls = new Hls(buildHlsConfig());
+    hlsRef.current = hls;
     hls.loadSource(mediaUrl);
     hls.attachMedia(video);
 
@@ -257,7 +283,7 @@ export function PlayerShell({
     });
 
     hls.on(Hls.Events.ERROR, (_evt, data) => {
-      if (!data.fatal) return;
+      if (!data.fatal || hlsRef.current !== hls) return;
       const recovery = recoveryRef.current;
       if (!recovery) return;
       const decision = recovery.onFatal(data.type, data.details);
@@ -292,9 +318,12 @@ export function PlayerShell({
           const message = `${describeHlsError(data.type, data.details)}：${decision.reason}`;
           if (playbackStartedRef.current) {
             showHint(message);
-            propsRef.current.onRequestSwitchSource?.(decision.reason);
+            if (data.details !== 'bufferStalledError') {
+              propsRef.current.onRequestSwitchSource?.(decision.reason);
+            }
           } else {
             setError(`视频加载失败，${message}，请尝试其他视频源`);
+            if (data.details !== 'bufferStalledError') propsRef.current.onRequestSwitchSource?.('startup');
           }
           break;
         }
@@ -304,15 +333,41 @@ export function PlayerShell({
 
   /** 换集：重置每集状态并切换到新 HLS 源（不重建 ArtPlayer）。 */
   const loadEpisode = (targetUrl: string) => {
-    if (!targetUrl) return;
+    if (!targetUrl) {
+      // The new route is still being checked. Release the previous session
+      // without removing the DOM element owned by the Fullscreen API.
+      restoreCleanupRef.current?.();
+      detachViewing.current?.();
+      detachViewing.current = null;
+      recoveryRef.current?.dispose();
+      const activeVideo = artRef.current?.video;
+      // load() resets playbackRate even when we retain the same player.
+      if (activeVideo) activeVideo.defaultPlaybackRate = activeVideo.playbackRate;
+      hlsRef.current?.destroy();
+      hlsRef.current = null;
+      currentMediaUrlRef.current = '';
+      playbackStartedRef.current = false;
+      setMedia(undefined);
+      setTail(undefined);
+      const video = artRef.current?.video;
+      video?.pause();
+      video?.removeAttribute('src');
+      video?.load();
+      getVideoPrefetcher().stop();
+      getNextEpisodePrefetcher().stop();
+      return;
+    }
     mediaHealthyRef.current = true;
+    stalls.current = bufferingWatch();
     playbackStartedRef.current = false;
     videoErrorRetryUsedRef.current = false;
     restoredRef.current = false;
     lastPrefetchEnsureRef.current = 0;
+    recoveryRef.current?.dispose();
     recoveryRef.current = new PlaybackRecovery();
     // 换集时清掉上一集的预取窗口，避免带宽被旧集占用
     getVideoPrefetcher().stop();
+    getNextEpisodePrefetcher().stop();
     setError('');
     setShowPoster(true);
     const art = artRef.current;
@@ -328,28 +383,28 @@ export function PlayerShell({
     // 触屏没有 hover，自动隐藏会让按钮来不及点（issue #937）：改为常驻，
     // 由「点按视频 toggle」收起。CONTROL_HIDE_TIME 是 static，创建后修改立即生效。
     const touchPointer = prefersTouchPointer();
-    Artplayer.CONTROL_HIDE_TIME = touchPointer ? TOUCH_CONTROL_HIDE_MS : DESKTOP_CONTROL_HIDE_MS;
+    Artplayer.CONTROL_HIDE_TIME = TOUCH_CONTROL_HIDE_MS;
 
     // 初始化每集状态
     mediaHealthyRef.current = true;
+    stalls.current = bufferingWatch();
     playbackStartedRef.current = false;
     videoErrorRetryUsedRef.current = false;
     restoredRef.current = false;
+    recoveryRef.current?.dispose();
     recoveryRef.current = new PlaybackRecovery();
-    endedRef.current = false;
 
-    let lastSave = 0;
 
     const art = new Artplayer({
       container: containerRef.current,
       url: initialUrl,
       type: 'm3u8',
       volume: 0.8,
-      autoplay: true,
-      pip: true,
+      autoplay: false,
+      pip: false,
       autoMini: true,
-      screenshot: true,
-      setting: true,
+      screenshot: false,
+      setting: false,
       playbackRate: true,
       aspectRatio: true,
       fullscreen: true,
@@ -363,28 +418,13 @@ export function PlayerShell({
       theme: '#2563eb',
       lang: navigator.language.toLowerCase().startsWith('zh') ? 'zh-cn' : 'en',
       moreVideoAttr: { crossOrigin: 'anonymous', playsInline: true },
-      // 上/下集放在播放键右侧：换集是看剧最高频的动作，不该让用户滚回页面下方找按钮
       controls: [
-        {
-          name: 'prev-episode',
-          index: 11,
-          position: 'left',
-          html: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24"><path fill="currentColor" d="M6 6h2v12H6V6zm3.5 6l8.5 6V6l-8.5 6z"/></svg>',
-          tooltip: '上一集 (Alt+←)',
-          click: () => {
-            if (propsRef.current.hasPrevEpisode) propsRef.current.onPrevEpisode?.();
-          },
-        },
-        {
-          name: 'next-episode',
-          index: 12,
-          position: 'left',
-          html: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24"><path fill="currentColor" d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>',
-          tooltip: '下一集 (Alt+→)',
-          click: () => {
-            if (propsRef.current.hasNextEpisode) propsRef.current.onNextEpisode?.();
-          },
-        },
+        { name: 'episodes', index: 1, position: 'right', html: '<button type="button">选集</button>',
+          click: () => propsRef.current.onOpenEpisodes() },
+        { name: 'sources', index: 2, position: 'right', html: '<button type="button">换源</button>',
+          click: () => propsRef.current.onRequestSwitchSource?.('manual') },
+        { name: 'options', index: 3, position: 'right', html: '<button type="button" aria-label="播放设置">⚙</button>',
+          click: () => propsRef.current.onOpenSettings() },
       ],
       customType: {
         m3u8: (video: HTMLVideoElement, mediaUrl: string) => {
@@ -393,6 +433,8 @@ export function PlayerShell({
       },
     });
     artRef.current = art;
+    propsRef.current.onMedia(art.video);
+    setSurface(art.template.$player);
 
     /**
      * 读解码后的真实分辨率。
@@ -427,6 +469,7 @@ export function PlayerShell({
       reportVideoHeight();
     });
     art.on('video:error', () => {
+      if (!propsRef.current.url) return;
       mediaHealthyRef.current = false;
       // 起播阶段的 video 元素级错误（MSE/解码偶发失败）：重建一次播放链路自愈，
       // 而不是直接钉死错误遮罩——重建后视频轨重新 append，黑屏有声即可解除
@@ -437,13 +480,12 @@ export function PlayerShell({
         return;
       }
       setError('视频播放失败，请尝试其他视频源');
+      propsRef.current.onRequestSwitchSource?.(playbackStartedRef.current ? 'terminal' : 'startup');
     });
     art.on('video:timeupdate', () => {
+      const remaining = art.duration - art.currentTime;
+      setTail(remaining>0 && remaining<=Math.min(240,art.duration*0.08) ? propsRef.current.url : undefined);
       const now = Date.now();
-      if (now - lastSave > 5000) {
-        lastSave = now;
-        propsRef.current.onTimeUpdate?.(art.currentTime, art.duration);
-      }
       // 每 30s 续跑一次前向预取窗口（ensure 幂等，窗口未覆盖足够余量才会重建）
       if (now - lastPrefetchEnsureRef.current > 30_000) {
         lastPrefetchEnsureRef.current = now;
@@ -456,7 +498,6 @@ export function PlayerShell({
       ensurePrefetch(currentMediaUrlRef.current, art.currentTime);
     });
     art.on('video:pause', () => {
-      propsRef.current.onPause?.(art.currentTime, art.duration);
       // 暂停 = 预取黄金窗口：解除限速并无限铺满整集（用户主动行为，带宽占用可接受）
       // waiting 触发的限速在此解除，否则黄金窗口会被 500ms 轮询冻结
       getVideoPrefetcher().setThrottled(false);
@@ -465,12 +506,15 @@ export function PlayerShell({
     art.on('video:waiting', () => {
       // 卡顿：预取临时让出带宽给播放
       getVideoPrefetcher().setThrottled(true);
+      if (playbackStartedRef.current && stalls.current(art.video, navigator.onLine, performance.now())) {
+        propsRef.current.onRequestSwitchSource?.('buffering');
+      }
     });
     art.on('video:playing', () => {
       getVideoPrefetcher().setThrottled(false);
     });
     art.on('video:ended', () => {
-      endedRef.current = true;
+      setTail(undefined);
       propsRef.current.onEnded?.();
     });
 
@@ -478,11 +522,13 @@ export function PlayerShell({
     const shortcuts = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
       // 输入框或按钮获得焦点时不劫持按键：否则空格会吞掉按钮的默认激活
+      if (!propsRef.current.url || e.isComposing || e.defaultPrevented || target.isContentEditable ||
+        target.closest('select, [role=dialog], [role=slider]')) return;
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.closest('button')) return;
       const current = artRef.current;
       if (!current) return;
-      if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); return; } // 由父层处理集数切换
-      if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); return; }
+      // Let the episode handler prevent browser navigation once it has a valid target.
+      if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
       switch (e.key) {
         case 'ArrowLeft':
           if (current.currentTime > 5) { current.currentTime -= 5; showHint('快退 5s'); e.preventDefault(); }
@@ -519,8 +565,8 @@ export function PlayerShell({
       art.controls.show = true;
       if (controlHideTimer) clearTimeout(controlHideTimer);
       controlHideTimer = setTimeout(() => {
-        if (!art.setting.show) art.controls.show = false;
-      }, 800);
+        if (!art.template.$progress.matches(':hover') && !art.template.$player.querySelector('[role=dialog]')) art.controls.show = false;
+      }, DESKTOP_CONTROL_HIDE_MS);
     };
     const hideControlsOnMouseLeave = () => {
       if (controlHideTimer) clearTimeout(controlHideTimer);
@@ -571,24 +617,8 @@ export function PlayerShell({
     el?.addEventListener('touchmove', onTouchMove, { passive: false });
     el?.addEventListener('contextmenu', onContextMenu);
 
-    // 卸载与页面隐藏时保存进度
-    const saveOnHide = () => {
-      if (document.visibilityState === 'hidden') {
-        propsRef.current.onPause?.(art.currentTime, art.duration);
-      }
-    };
-    document.addEventListener('visibilitychange', saveOnHide);
-
     return () => {
-      // 卸载前刷一次最终进度，避免丢失最后几秒。
-      // 已自然播完的集数不回写，避免覆盖 onEnded 里清除的「已看完」记录
-      if (!endedRef.current) {
-        try {
-          propsRef.current.onPause?.(art.currentTime, art.duration);
-        } catch { /* 忽略 */ }
-      }
       document.removeEventListener('keydown', shortcuts);
-      document.removeEventListener('visibilitychange', saveOnHide);
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
       el?.removeEventListener('touchstart', onTouchStart);
       el?.removeEventListener('touchend', onTouchEnd);
@@ -602,30 +632,28 @@ export function PlayerShell({
       restoreCleanupRef.current?.();
       restoreCleanupRef.current = null;
       Artplayer.CONTROL_HIDE_TIME = ART_DEFAULT_CONTROL_HIDE_MS;
+      detachViewing.current?.();
+      detachViewing.current = null;
       hlsRef.current?.destroy();
       hlsRef.current = null;
       recoveryRef.current?.dispose();
       getVideoPrefetcher().stop();
+      getNextEpisodePrefetcher().stop();
+      propsRef.current.onMedia(null);
       art.destroy();
       artRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // —— 上/下集禁用态：走 ArtPlayer 的 controls API 更新样式，不直接改 DOM ——
-  // 直接 querySelector 改 style 在控件重建（切全屏/播放器重绘）后不会恢复，且依赖内部 class 名。
   useEffect(() => {
-    const controls = artRef.current?.controls;
-    if (!controls) return;
-    controls.update({
-      name: 'prev-episode',
-      style: { opacity: hasPrevEpisode ? '1' : '0.4', pointerEvents: hasPrevEpisode ? 'auto' : 'none' },
-    });
-    controls.update({
-      name: 'next-episode',
-      style: { opacity: hasNextEpisode ? '1' : '0.4', pointerEvents: hasNextEpisode ? 'auto' : 'none' },
-    });
-  }, [hasPrevEpisode, hasNextEpisode, url]);
+    const button = surface?.querySelector<HTMLElement>('.art-control-episodes');
+    if (button) button.style.display = hasEpisodes ? '' : 'none';
+  }, [surface, hasEpisodes]);
+
+  useEffect(() => {
+    if (surface && media && artRef.current) return mountPreview(artRef.current, media.url, adFilter);
+  }, [surface, media, adFilter, episodeKey]);
 
   // —— 换集：仅切换 HLS 源，不重建播放器（保留网页全屏等状态） ——
   const firstUrlRef = useRef(true);
@@ -634,7 +662,7 @@ export function PlayerShell({
     if (firstUrlRef.current) { firstUrlRef.current = false; return; }
     loadEpisode(url);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url]);
+  }, [url, episodeKey]);
 
   // —— 广告过滤开关变化：重建 HLS loader（无需重建整个播放器） ——
   const firstAdFilterRef = useRef(true);
@@ -650,6 +678,55 @@ export function PlayerShell({
   return (
     <div className="relative w-full h-full">
       <div ref={containerRef} className="w-full h-full" style={{ WebkitTouchCallout: 'none' }} />
+      {surface && createPortal(<>
+      {!url && <div className="absolute inset-0 z-[110] grid place-items-center bg-black text-white" role="status">正在核对片源…</div>}
+      {overlay}
+      {tail===url && autoMode==='progressive' && nextAction && !showSettings &&
+        <button className="absolute bottom-16 right-4 z-30 rounded-lg px-4 py-2 bg-black/80 text-white"
+          onClick={nextAction.play}>播放下一集 · {nextAction.label}</button>}
+      {showSettings && <div className="absolute inset-0 z-[100] flex items-end justify-end p-3 pb-14" onClick={onCloseSettings}>
+        <section role="dialog" aria-label="播放设置" className="grid gap-3 text-sm text-white rounded-xl max-h-full overflow-auto bg-black/85 p-4 w-64" onClick={e => e.stopPropagation()}>
+          <div className="flex justify-between">播放设置<button onClick={onCloseSettings}>关闭</button></div>
+          <label className="flex justify-between">倍速
+            <select className="bg-neutral-800 rounded px-2" defaultValue={artRef.current?.playbackRate}
+              onChange={e => { artRef.current.playbackRate = Number(e.target.value); }}>
+              {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map(rate => <option key={rate} value={rate}>{rate}×</option>)}
+            </select>
+          </label>
+          <label className="flex justify-between">连播
+            <select className="bg-neutral-800 rounded px-2" value={autoMode}
+              onChange={e => onMode(e.target.value as PlayerShellProps['autoMode'])}>
+              <option value="progressive">渐进式 · 5 秒</option>
+              <option value="immediate">播完自动连播</option>
+              <option value="manual">手动切集</option>
+            </select>
+          </label>
+          <label className="flex justify-between">画面比例
+            <select className="bg-neutral-800 rounded px-2" defaultValue={artRef.current?.aspectRatio}
+              onChange={e => { artRef.current.aspectRatio = e.target.value; }}>
+              <option value="default">原始比例</option><option>16:9</option><option>4:3</option>
+            </select>
+          </label>
+          <div className="flex justify-between gap-2">
+            {document.pictureInPictureEnabled && <button onClick={() => { artRef.current.pip = !artRef.current.pip; }}>画中画</button>}
+            <button onClick={() => void artRef.current.screenshot().catch(() => showHint('当前来源不支持截图'))}>截图</button>
+            <button onClick={onDownload}>下载</button>
+          </div>
+          <details className="border-t border-white/20 pt-2">
+            <summary className="cursor-pointer">高级设置</summary>
+            <label className="flex justify-between mt-3">画面翻转
+              <select className="bg-neutral-800 rounded px-2" defaultValue={artRef.current?.flip ?? 'normal'}
+                onChange={e => { artRef.current.flip = e.target.value; }}>
+                <option value="normal">正常</option><option value="horizontal">水平</option><option value="vertical">垂直</option>
+              </select>
+            </label>
+            <div className="mt-3 text-xs text-white/75">
+              播放信息 · {artRef.current?.video?.videoHeight ? artRef.current.video.videoWidth + ' × ' + artRef.current.video.videoHeight : '等待画面'}
+            </div>
+            <p className="mt-2 text-xs text-white/75">空格 播放或暂停 · Alt + 左右键 切集</p>
+          </details>
+        </section>
+      </div>}
       {showPoster && !error && (
         <div
           className="absolute inset-0 bg-black pointer-events-none"
@@ -662,23 +739,20 @@ export function PlayerShell({
         />
       )}
       {error && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/80">
+        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 bg-black/80">
           <p className="text-danger text-sm">{error}</p>
-          <button className="btn-ghost text-xs" onClick={() => location.reload()}>
+          <button className="btn-primary" onClick={() => onRequestSwitchSource?.('manual')}>换源</button>
+          <button className="btn-ghost text-xs" onClick={() => loadEpisode(url)}>
             重新加载
           </button>
         </div>
       )}
       {hint && (
-        <div className="absolute top-4 left-1/2 -translate-x-1/2 bg-black/70 text-white text-sm px-3 py-1.5 rounded-full pointer-events-none animate-fade-in">
+        <div className="absolute z-40 top-4 left-1/2 -translate-x-1/2 bg-black/70 text-white text-sm px-3 py-1.5 rounded-full pointer-events-none animate-fade-in">
           {hint}
         </div>
       )}
-      {autoplayNext && !error && (
-        <div className="absolute bottom-16 right-3 text-[10px] text-muted bg-black/50 px-2 py-0.5 rounded pointer-events-none">
-          自动连播已开启
-        </div>
-      )}
+      </>, surface)}
     </div>
   );
 }

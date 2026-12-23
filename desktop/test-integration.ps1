@@ -7,6 +7,7 @@ param(
     [string] $MediaComparisonDirectory,
     [switch] $MediaOnly,
     [string] $ReuseEvidence,
+    [switch] $VerifyProtectedInstall,
     [switch] $KnownManagedStartupBlock
 )
 
@@ -54,6 +55,7 @@ $checks = [ordered]@{
     'blob-worker' = 'Chromium Blob Worker'
     'persistent-profile' = 'Chromium profile across restart'
     'indexeddb' = 'Chromium IndexedDB write/read'
+    'credential-cross-port' = 'Explicit denial at a monitored alternate port'
     'credential-canary' = 'Cookie and admission credential containment'
     'native-fullscreen' = 'Native display fullscreen and restoration'
     'native-fullscreen-windowed-escape' = 'Windowed native fullscreen and Escape'
@@ -61,15 +63,27 @@ $checks = [ordered]@{
     'native-fullscreen-second-display' = 'Native fullscreen on a second display'
     'preset-initial' = 'First-launch desktop VOD presets'
     'preset-restart' = 'Desktop VOD presets across restart'
+    'packaged-route-controls' = 'Packaged subscription, search and detail request validation'
+    'source-import-ui' = 'Subscription fixture through settings and persisted source fields'
+    'vod-search-ui' = 'Fixture search results through detail to player'
     'source-import' = 'VOD source import'
     'vod-search' = 'Synthetic VOD search and detail'
     'media-playback' = 'Authorized media playback'
+    'local-playback' = 'Restarted local playback through the download manager'
+    'batch-detail' = 'Detail batch preview and cancellation'
+    'batch-preflight' = 'Existing download, simulated picker cancellation and collision'
+    'batch-download' = 'Player batch selection and native receipts'
+    'batch-library' = 'Library deduplication after batch download'
+    'batch-restart' = 'Batch task identity and native receipts after restart'
     'native-download' = 'Native download with size and SHA-256'
     'mp4-standard-control' = 'Chromium playback of the standard MP4 control'
     'downloaded-file-chromium' = 'Chromium playback of the downloaded MP4'
     'mp4-remux-control' = 'Chromium playback of the remuxed MP4 control'
+    'rewatch-seed' = 'Isolated multi-round watched movie fixture'
+    'rewatch-restart' = 'Resumed replay on home and in both library filters after restart'
     'business-persistence' = 'Business data and task recovery across restart'
     'main-resources' = 'Windows Main startup time, CPU and working set'
+    'main-sampling' = 'Initial and restart Main event loop, CPU and memory sampling'
     'main-response' = 'Authenticated request timing and Main event loop'
     'long-playback-downloads' = 'Long playback with concurrent downloads'
     'protected-install' = 'Non-admin runtime in protected installation'
@@ -86,8 +100,39 @@ function Set-Check([string] $Name, [string] $Status, [string] $Observation) {
     }
 }
 
+# This optional check never changes permissions or writes an existing file.
+# Run against a separate, already ACL-protected copy under a standard user.
+function Test-ProtectedTree([string] $Root) {
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Requires a non-admin token.' }
+    foreach ($sub in @('.', 'resources', 'resources\libretv-runtime', 'resources\libretv-runtime\.next')) {
+        $folder = Get-Item -LiteralPath (Join-Path $Root $sub) -Force
+        if (!$folder.PSIsContainer -or $folder.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Expected real package directories.'
+        }
+        $probe = Join-Path $folder.FullName ('.test-write-' + [guid]::NewGuid().ToString('N'))
+        try {
+            $file = [IO.FileStream]::new($probe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
+                [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+            $file.Dispose()
+            throw 'Install path allowed writing a new file.'
+        } catch [UnauthorizedAccessException] { continue }
+    }
+    $digest = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+    try {
+        foreach ($item in (Get-ChildItem -LiteralPath $Root -Recurse -Force -File | Sort-Object FullName)) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link in installed tree.' }
+            $digest.AppendData([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetRelativePath($Root,$item.FullName) + [char]0))
+            $inputFile = $item.OpenRead()
+            try { $digest.AppendData([Security.Cryptography.SHA256]::HashData($inputFile)) }
+            finally { $inputFile.Dispose() }
+        }
+        return [Convert]::ToHexString($digest.GetHashAndReset())
+    } finally { $digest.Dispose() }
+}
+
 $candidate = [ordered]@{
-    Executable = $Executable; Sha256 = $null; AppAsarSha256 = $null; Commit = $null
+    Executable = $Executable; Sha256 = $null; AppAsarSha256 = $null; BuildStampSha256 = $null; Commit = $null
     BuildId = $null; Electron = $null; Next = $null; RequestedCycles = $Cycles
     Windows = [Environment]::OSVersion.VersionString; PowerShell = $PSVersionTable.PSVersion.ToString()
     Mode = if ($ReuseEvidence) { 'reuse-existing-evidence' } elseif ($MediaOnly) { 'execute-packaged-media' } else { 'execute-packaged-app' }
@@ -120,19 +165,25 @@ try {
         throw 'The selected package cannot run the dedicated media probes.'
     }
     if (!$candidate.RuntimeProbe) {
-        foreach ($name in @('credential-canary', 'native-fullscreen', 'indexeddb', 'preset-initial', 'preset-restart', 'source-import', 'vod-search', 'media-playback', 'native-download', 'mp4-standard-control', 'downloaded-file-chromium', 'mp4-remux-control', 'business-persistence', 'main-response')) {
+        foreach ($name in @('credential-canary', 'native-fullscreen', 'indexeddb', 'preset-initial', 'preset-restart', 'source-import', 'vod-search', 'media-playback', 'native-download', 'local-playback', 'mp4-standard-control', 'downloaded-file-chromium', 'mp4-remux-control', 'business-persistence', 'main-response')) {
             Set-Check $name 'NOT RUN' 'The selected package does not contain the dedicated integration probe.'
         }
     }
     $buildStamp = Join-Path $resources 'libretv-runtime\desktop-build.json'
     if (Test-Path -LiteralPath $buildStamp -PathType Leaf) {
         $build = Get-Content -LiteralPath $buildStamp -Raw | ConvertFrom-Json
+        $candidate.BuildStampSha256 = (Get-FileHash -LiteralPath $buildStamp -Algorithm SHA256).Hash.ToLowerInvariant()
         $candidate.Commit = $build.commit
         $candidate.BuildId = $build.buildId
         $candidate.Electron = $build.electron
         $candidate.Next = $build.next
     }
 
+    if ($VerifyProtectedInstall) {
+        if ($ReuseEvidence -or $MediaOnly) { throw 'Protected install verification requires live lifecycle and replay.' }
+        $installRoot = Split-Path -Parent $exe
+        $candidate.BeforeInstallSha256 = Test-ProtectedTree $installRoot
+    }
     if ($ReuseEvidence) {
         $rawRoot = (Get-Item -LiteralPath $ReuseEvidence).FullName
         $identity = Get-Content -LiteralPath (Join-Path $rawRoot 'run.json') -Raw | ConvertFrom-Json
@@ -163,6 +214,9 @@ try {
     }
 
     $identity = Get-Content -LiteralPath (Join-Path $rawRoot 'run.json') -Raw | ConvertFrom-Json
+    if ($identity.BuildStampSha256 -and $identity.BuildStampSha256 -ne $candidate.BuildStampSha256) {
+        throw 'Evidence build manifest differs from the selected runtime.'
+    }
     $candidate.MediaOnly = [bool]$identity.MediaOnly
     $candidate.MediaComparison = [bool]$identity.MediaComparison
     if ($candidate.MediaOnly) { $candidate.RequestedCycles = 0 }
@@ -233,6 +287,15 @@ try {
             }
         }
     }
+    # Frontend changes can leave both EXE and app.asar unchanged. Older
+    # evidence has no manifest digest, so require the actual runtime stamp.
+    $prepared = @($eventSamples | Where-Object stage -eq 'next-prepared')
+    if ($candidate.BuildId -and @($prepared | Where-Object {
+        $_.buildId -cne $candidate.BuildId -or $_.commit -cne $candidate.Commit
+    }).Count) { throw 'Observed runtime commit or Next build ID differs from this application.' }
+    if ($ReuseEvidence -and !$identity.BuildStampSha256 -and (!$candidate.BuildId -or !$candidate.Commit -or !$prepared.Count)) {
+        throw 'Recorded evidence cannot be attributed to this application build.'
+    }
     $authenticated = @($eventSamples | Where-Object stage -eq 'smoke-renderer')
     $badAuth = @($authenticated | Where-Object {
         $_.status -ne 200 -or $_.auth -ne 200 -or $_.verified -ne $true -or $_.authVerified -ne $true -or
@@ -257,7 +320,12 @@ try {
     foreach ($observation in $probeEvents) {
         $name = [string]$observation.name
         $status = [string]$observation.status
-        if (!$results.Contains($name) -or $statuses -cnotcontains $status) { continue }
+        if (!$results.Contains($name) -or $statuses -cnotcontains $status) {
+            if ($status -eq 'FAIL' -or $statuses -cnotcontains $status) {
+                Set-Check packaged-integration FAIL 'An unknown failure or invalid integration status was recorded.'
+            }
+            continue
+        }
         $code = [string]$observation.code
         if ($code -cnotmatch '^[A-Za-z0-9_-]{1,80}$') { $code = $null }
         $metrics = [ordered]@{}
@@ -287,6 +355,42 @@ try {
         Set-Check $name $status $detail
     }
 
+    # These observations prove capture quality only. The mixed workload
+    # still requires the independent long-stream and download measurements.
+    $samples = @($probeEvents | Where-Object name -eq 'main-response')
+    $complete = @($eventSamples | Where-Object stage -eq 'integration-complete')
+    $phases = @($complete | Where-Object { $_.phase -in @('initial','restart') } | Select-Object -ExpandProperty phase -Unique)
+    $valid = @($samples | Where-Object {
+        $m = $_.metrics
+        $missing = @('elapsedMs','cpuMs','rssMiB','delaySamples','p50Ms','p95Ms','p99Ms','maxMs' |
+            Where-Object { $m.$_ -isnot [ValueType] -or $m.$_ -is [bool] -or $m.$_ -lt 0 })
+        !$missing.Count -and $m.delaySamples -gt 0 -and $m.elapsedMs -gt 0 -and $m.rssMiB -gt 0 -and
+            $m.p50Ms -le $m.p95Ms -and $m.p95Ms -le $m.p99Ms -and $m.p99Ms -le $m.maxMs
+    })
+    if ($samples.Count -and $valid.Count -ne $samples.Count) {
+        Set-Check main-sampling FAIL 'A phase had missing samples or inconsistent timing metrics.'
+    } elseif ($valid.Count -eq 2 -and $complete.Count -eq 2 -and $phases.Count -eq 2 -and
+        @($valid | Select-Object -ExpandProperty pid -Unique).Count -eq 2 -and
+        !@($valid | Where-Object { $_.pid -notin $complete.pid }).Count) {
+        Set-Check main-sampling PASS 'Both short phases supplied consistent timing and resource samples. No long-load claim.'
+    } elseif ($samples.Count) {
+        Set-Check main-sampling PARTIAL 'Missing paired initial and restart samples.'
+    }
+
+    if ($VerifyProtectedInstall) {
+        $candidate.AfterInstallSha256 = Test-ProtectedTree $installRoot
+        $confirmed = @('lifecycle','autologin','packaged-integration','business-persistence','local-playback',
+            'rewatch-restart','native-download','media-playback')
+        if ($candidate.BeforeInstallSha256 -ne $candidate.AfterInstallSha256) {
+            Set-Check protected-install FAIL 'Installed file inventory changed during the protected run.'
+            throw 'Unexpected protected installation change.'
+        } elseif (@($confirmed | Where-Object { $results[$_].Status -ne 'PASS' }).Count -or !$profileStorageRoot -or
+              [IO.Path]::GetFullPath($profileStorageRoot).StartsWith($installRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+            Set-Check protected-install PARTIAL 'No content change. Incomplete lifecycle or isolated data evidence.'
+        } else {
+            Set-Check protected-install PASS 'Non-admin token, write rejection before and after, unchanged installed inventory, isolated playback and persistence across restart.'
+        }
+    }
     $fullscreenChecks = @('native-fullscreen-windowed-escape', 'native-fullscreen-maximized-button', 'native-fullscreen-second-display')
     $fullscreenStates = $fullscreenChecks | ForEach-Object { $results[$_].Status }
     if ($fullscreenStates -contains 'FAIL') {
@@ -319,7 +423,7 @@ try {
         '# LibreTV Desktop Windows integration', '',
         "| Build identity | Value |", '| --- | --- |',
         "| EXE SHA-256 | $($candidate.Sha256) |", "| ASAR SHA-256 | $($candidate.AppAsarSha256) |",
-        "| Commit | $($candidate.Commit) |", "| Next.js build ID | $($candidate.BuildId) |",
+        "| Build manifest SHA-256 | $($candidate.BuildStampSha256) |", "| Commit | $($candidate.Commit) |", "| Next.js build ID | $($candidate.BuildId) |",
         "| Mode | $($candidate.Mode) |", '',
         '| Check | Status | Observation |', '| --- | --- | --- |'
     )
@@ -351,10 +455,10 @@ if (!$candidate.MediaComparison) { $optional += @('mp4-standard-control', 'mp4-r
 if (!$candidate.RuntimeProbe -or !$hasLifecycle) { $optional += 'packaged-integration' }
 $required = @($results.Values | Where-Object Check -notin $optional)
 if ($candidate.MediaOnly) {
-    $focusedChecks = @('packaged-integration', 'autologin', 'anonymous-access', 'media-playback', 'native-download', 'downloaded-file-chromium', 'mp4-standard-control', 'mp4-remux-control', 'business-persistence')
+    $focusedChecks = @('packaged-integration', 'autologin', 'anonymous-access', 'media-playback', 'native-download', 'local-playback', 'downloaded-file-chromium', 'mp4-standard-control', 'mp4-remux-control', 'business-persistence')
     $required = @($required | Where-Object Check -in $focusedChecks)
 }
-if ($setupError -or @($results.Values | Where-Object { $_.Check -notin $optional -and $_.Status -eq 'FAIL' }).Count -or
+if ($setupError -or $results['long-playback-downloads'].Status -eq 'FAIL' -or @($results.Values | Where-Object { $_.Check -notin $optional -and $_.Status -eq 'FAIL' }).Count -or
     @($rawRows | Where-Object { $_.Case -eq 'renderer-compatibility' -and $_.Status -eq 'FAIL' }).Count) { exit 1 }
 if (@($required | Where-Object Status -ne 'PASS').Count) { exit 2 }
 exit 0

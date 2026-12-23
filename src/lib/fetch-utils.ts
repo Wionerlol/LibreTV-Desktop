@@ -60,9 +60,17 @@ export async function fetchWithSafeRedirects(
     else init.signal.addEventListener('abort', () => controller.abort(init.signal?.reason), { once: true });
   }
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-    const verdict = allowPrivate
-      ? await checkLiveUrlAllowed(current)
-      : await checkUpstreamAllowed(current);
+    // OS hostname resolution cannot be cancelled. Stop waiting on disconnect
+    // and never start a request from the result of an abandoned lookup.
+    const { signal } = controller;
+    signal.throwIfAborted();
+    const check = allowPrivate ? checkLiveUrlAllowed(current) : checkUpstreamAllowed(current);
+    const verdict = await new Promise<Awaited<typeof check>>((resolve, reject) => {
+      const cancel = () => reject(signal.reason);
+      signal.addEventListener('abort', cancel, { once: true });
+      check.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel));
+    });
+    signal.throwIfAborted();
     if (!verdict.ok) {
       throw new Error(`跳转目标被拒绝: ${verdict.reason}`);
     }

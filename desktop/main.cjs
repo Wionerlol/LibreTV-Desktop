@@ -5,6 +5,7 @@ const { appendFileSync, mkdirSync, existsSync, readFileSync } = require('node:fs
 const path = require('node:path');
 const { verifyRuntime } = require('./runtime.cjs');
 const { HOST, PORT, ORIGIN, createDesktopServer } = require('./desktop-server.cjs');
+const { readPlacement, rememberPlacement } = require('./window-state.cjs');
 const { registerDesktopDownloads } = require('./native-downloads.cjs');
 const { waitForSmokeClose } = require('./smoke-control.cjs');
 const { observeRenderer } = require('./renderer-acceptance.cjs');
@@ -68,25 +69,55 @@ async function listen(server) {
 async function shutdown() {
   shuttingDown = true;
   const listener = desktop?.server;
+  const started = performance.now();
+  const pendingStages = new Set();
+  const completedStages = [];
+  const failedStages = [];
   let deadlineReached = false;
   let timer;
+  const progress = (name, status) => log('shutdown-stage', {
+    name, status, elapsedMs: Math.round(performance.now() - started),
+    ...desktop?.drainStatus(), downloads: closeDownloads?.pendingCount() ?? 0,
+  });
+  const summary = () => ({
+    elapsedMs: Math.round(performance.now() - started), pendingStages: [...pendingStages],
+    completedStages: [...completedStages], failedStages: [...failedStages],
+    ...desktop?.drainStatus(), downloads: closeDownloads?.pendingCount() ?? 0,
+  });
   const limit = new Promise((resolve) => {
     timer = setTimeout(() => {
       deadlineReached = true;
-      log('shutdown-deadline');
+      log('shutdown-deadline', summary());
       listener?.closeAllConnections();
       resolve();
     }, 4_000);
   });
+  async function runStage(name, operation) {
+    pendingStages.add(name);
+    progress(name, 'started');
+    try {
+      await operation();
+      completedStages.push(name);
+      progress(name, 'completed');
+    } catch (error) {
+      failedStages.push(name);
+      progress(name, 'failed');
+      throw error;
+    } finally {
+      pendingStages.delete(name);
+    }
+  }
   // Next seals its background-task awaiter when it closes. Requests still
   // unwinding after a renderer disconnect must finish before that happens.
   const closeNext = async () => {
-    await desktop?.drain();
-    if (!deadlineReached) await nextApp?.close();
+    if (desktop) await runStage('request-drain', () => desktop.drain((step) => progress(step, 'completed')));
+    if (!deadlineReached && nextApp) await runStage('next-close', () => nextApp.close());
   };
-  await Promise.race([Promise.allSettled([closeNext(), closeDownloads?.()]), limit]);
+  await Promise.race([
+    Promise.allSettled([closeNext(), closeDownloads && runStage('downloads-close', closeDownloads)]), limit,
+  ]);
   clearTimeout(timer);
-  log('shutdown', { listenerClosed: !listener?.listening });
+  log('shutdown', { ...summary(), listenerClosed: !listener?.listening });
   shutdownFinished = true;
   if (exitCode) app.exit(exitCode);
   else app.quit();
@@ -160,7 +191,10 @@ async function start() {
   const { manifest, runtimeRequire } = verifyRuntime(runtime);
   const password = configureNext();
 
-  desktop = createDesktopServer();
+  // Restart verification runs with external renderer requests and every
+  // upstream-backed Next API disabled. The local auth/session path remains real.
+  let offline = false;
+  desktop = createDesktopServer({ offline: () => offline });
   await listen(desktop.server);
   log('owned-listener', { origin: ORIGIN });
 
@@ -170,10 +204,17 @@ async function start() {
   if (shuttingDown) return;
   const handleNext = nextApp.getRequestHandler();
   const fixture = integration === 'initial' ? await prepareIntegrationFixtures(profile) : undefined;
-  desktop.enable(fixture?.media ? (request, response) => {
-    if (serveIntegrationMedia(fixture, request, response)) return;
+  desktop.enable((request, response) => {
+    const pathname = new URL(request.url, ORIGIN).pathname;
+    if (offline && pathname.startsWith('/api/') &&
+        !['/api/status', '/api/auth'].includes(pathname)) {
+      response.writeHead(503);
+      response.end();
+      return;
+    }
+    if (fixture?.media && serveIntegrationMedia(fixture, request, response)) return;
     return handleNext(request, response);
-  } : handleNext);
+  });
   log('next-prepared', {
     buildId: manifest.buildId, commit: manifest.commit, next: manifest.next,
     electron: process.versions.electron, node: process.versions.node, arch: process.arch,
@@ -189,11 +230,11 @@ async function start() {
   }
   if (shuttingDown) return;
   log('desktop-auth-ready');
+  const placement = readPlacement(profile, screen);
   window = new BrowserWindow({
     title: 'LibreTV Desktop',
     icon: path.join(runtime, 'public', 'favicon.ico'),
-    width: 1280,
-    height: 840,
+    ...placement.bounds,
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'download-preload.cjs'),
@@ -206,6 +247,19 @@ async function start() {
     ipcMain, dialog: integration === 'initial' ? createIntegrationSaveDialog(profile) : dialog,
     getWindow: () => window, origin: ORIGIN, profilePath: profile,
   });
+  desktop.bindMedia(closeDownloads.serveMedia);
+  window.on('close', (event) => {
+    const count = closeDownloads.pendingCount();
+    if (shuttingDown || !count) return;
+    const choice = dialog.showMessageBoxSync(window, {
+      type: 'question', title: '下载尚未完成',
+      message: '有 ' + count + ' 项下载正在排队、传输或保存',
+      detail: '退出后需重新选择保存位置。未完成的传输需从头下载，保存中的文件将在下次启动时核对。',
+      buttons: ['留在应用继续下载', '保存任务并退出'], defaultId: 0, cancelId: 0,
+    });
+    if (choice !== 1) event.preventDefault();
+  });
+  rememberPlacement(window, profile, screen, placement, log);
   window.on('closed', () => { window = undefined; });
   await desktop.load(window, '/');
   log('renderer-loaded', { route: '/' });
@@ -219,6 +273,7 @@ async function start() {
   await desktop.load(window, '/live');
   log('renderer-loaded', { route: '/live' });
   await smokeRenderer();
+  offline = integration === 'restart';
   if (integration) await observeIntegration(desktop, fixture);
   log('smoke-ready', { control: 'file-v1' });
   await waitForSmokeClose(profile);

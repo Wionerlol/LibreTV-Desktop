@@ -78,7 +78,8 @@ async function harness(t, prepare) {
     stop = registerDesktopDownloads(options);
   };
   const records = async () => JSON.parse(await fs.readFile(manifest, 'utf8')).tasks;
-  return { root, file, pick, invoke, event, handlers, frame, webContents, restart, records, manifest };
+  return { root, file, pick, invoke, event, handlers, frame, webContents, restart, records, manifest,
+    media: (id, range) => stop.serveMedia(id, new Request(ORIGIN, { headers: { range } }), new AbortController().signal) };
 }
 
 test('three native tasks write isolated partials while five leases stay queued', async (t) => {
@@ -363,4 +364,33 @@ test('1 GiB synthetic fixture is staged and finalized with matching SHA-256', {
   t.diagnostic('staged and final bytes=' + 1024 ** 3 + ' sha256=' + digest +
     ' rssStart=' + rssStart + ' rssPeak=' + rssPeak + ' rssIncrease=' + (rssPeak - rssStart));
   assert.ok(rssPeak - rssStart < 256 * 1024 ** 2, '1 GiB stream stays within 256 MiB of the fixture baseline');
+});
+
+test('profile capacity failure is distinct from the destination volume', async (t) => {
+  const h = await harness(t);
+  const lease = await h.pick(2, 'profile.ts');
+  t.mock.method(fs, 'statfs', async directory => ({ bavail: directory === h.root ? 100000n : 0n, bsize: 4096n }));
+  await assert.rejects(h.invoke('write', lease, Uint8Array.of(1).buffer), /应用数据盘空间不足/);
+  await h.invoke('abort', lease);
+  assert.deepEqual(await fs.readdir(h.root), []);
+});
+
+test('offline playback requires a verified receipt after restart and revokes seeks on release', async t => {
+  const h = await harness(t);
+  const lease = await h.pick(1, 'local.mp4');
+  const task = 'dl_123_1';
+  await assert.rejects(h.invoke('play', task, false), /没有可验证/);
+  await h.invoke('write', lease, Uint8Array.of(1, 2, 3, 4).buffer);
+  await h.invoke('finish', lease);
+  await h.restart();
+  await assert.rejects(h.invoke('play', h.file('local.mp4'), false), /无法打开/);
+  const id = await h.invoke('play', task, false);
+  const response = await h.media(id, 'bytes=1-2');
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get('content-range'), 'bytes 1-2/4');
+  assert.deepEqual([...await response.bytes()], [2, 3]);
+  await h.invoke('release', id);
+  assert.equal((await h.media(id, 'bytes=0-')).status, 404);
+  await fs.writeFile(h.file('local.mp4'), Uint8Array.of(4, 3, 2, 1));
+  await assert.rejects(h.invoke('play', task, false), /内容不匹配/);
 });

@@ -15,7 +15,7 @@ export async function GET(req: Request) {
   }
 
   try {
-    const items = await fetchHotList(id);
+    const items = await fetchHotList(id, req.signal);
     return NextResponse.json({ items });
   } catch (err) {
     return NextResponse.json(

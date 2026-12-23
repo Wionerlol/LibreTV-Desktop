@@ -41,11 +41,26 @@ export interface VideoInfo {
 }
 
 export interface VideoDetail {
+  episodeInfo?: { label: string; duration?: number; image?: string; description?: string }[];
   episodes: string[];
   videoInfo: VideoInfo;
 }
 
 export interface DoubanItem {
+  originalTitle?: string;
+  aliases?: string[];
+  directors?: string;
+  cast?: string;
+  retrieved?: number;
+  ratingUnknown?: boolean;
+  period?: string;
+  staleAt?: number;
+  rank?: number;
+  votes?: number;
+  year?: number;
+  summary?: string;
+  genre?: string;
+  region?: string;
   id: string;
   title: string;
   cover: string;

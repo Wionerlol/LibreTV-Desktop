@@ -23,28 +23,26 @@ import { allLiveSources, isSourceDisabled, keyBelongsToSubscription, resolveSour
 import type { SourceConfig } from '@/lib/types';
 import { useToast } from './toast';
 import { formatRelativeTime, hostnameOf, validateSourceUrl, cn } from '@/lib/utils';
-import { exportConfig, importConfig } from '@/lib/db';
-import { PERSIST_KEY } from '@/lib/persist-storage';
+import { BackupPanel, useProtection } from './backup-panel';
+import { ratingOrder } from '@/lib/backup';
+import { useTheme, type ThemeChoice } from './theme';
+import { loadDownloadSettings, saveDownloadSettings } from '@/lib/download-settings';
 import { copyToClipboard } from '@/lib/clipboard';
 import { useAuth } from './auth';
 import { api } from '@/lib/client-api';
 import { syncSourceSubscription } from '@/lib/subscription-sync';
 import { describeParseStats } from '@/lib/tvbox-parser';
 
-/**
- * 设置抽屉：顶部两级导航。
- * - 一级按性质分组：源管理 / 偏好设置 / 数据；
- * - 二级为该分组下的具体面板，每次只渲染一类内容，避免源很多时长距离滚动。
- * 选中位置记忆到 localStorage，再次打开回到上次所在面板。
- */
-
-type PrimaryTab = 'sources' | 'prefs' | 'data';
-type SecondaryTab = 'vod' | 'live' | 'subs' | 'playback' | 'image' | 'home' | 'io';
+type PrimaryTab = 'sources' | 'prefs' | 'data' | 'appearance' | 'downloads' | 'about';
+type SecondaryTab = 'vod' | 'live' | 'subs' | 'playback' | 'image' | 'home' | 'io' | 'storage' | 'diagnostics';
 
 const PRIMARY_TABS: { id: PrimaryTab; label: string; icon: IconName }[] = [
-  { id: 'sources', label: '源管理', icon: 'link' },
-  { id: 'prefs', label: '偏好设置', icon: 'gear' },
-  { id: 'data', label: '数据', icon: 'download' },
+  { id: 'appearance', label: '外观与浏览', icon: 'home' },
+  { id: 'prefs', label: '播放', icon: 'gear' },
+  { id: 'sources', label: '片源与直播', icon: 'link' },
+  { id: 'downloads', label: '下载与存储', icon: 'download' },
+  { id: 'data', label: '数据与备份', icon: 'undo' },
+  { id: 'about', label: '关于与诊断', icon: 'alert' },
 ];
 
 const SECONDARY_TABS: Record<PrimaryTab, { id: SecondaryTab; label: string }[]> = {
@@ -53,22 +51,26 @@ const SECONDARY_TABS: Record<PrimaryTab, { id: SecondaryTab; label: string }[]> 
     { id: 'live', label: '直播源' },
     { id: 'subs', label: '数据源订阅' },
   ],
-  prefs: [
-    { id: 'playback', label: '播放与过滤' },
-    { id: 'image', label: '封面图加载' },
-    { id: 'home', label: '首页与内容' },
-  ],
-  data: [{ id: 'io', label: '配置导入导出' }],
+  prefs: [{ id: 'playback', label: '播放与过滤' }],
+  appearance: [{ id: 'home', label: '外观与内容' }, { id: 'image', label: '封面图加载' }],
+  data: [{ id: 'io', label: '数据与备份' }],
+  downloads: [{ id: 'storage', label: '下载与存储' }],
+  about: [{ id: 'diagnostics', label: '关于与诊断' }],
 };
 
 const TAB_STORAGE_KEY = 'libretv-settings-tab';
 
-export function SourceManagerDrawer({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const [primary, setPrimary] = useState<PrimaryTab>('sources');
+export function SourceManagerDrawer({ open, onClose, initialTab }: { open: boolean; onClose: () => void; initialTab?: SecondaryTab }) {
+  useProtection();
+  const { version } = useAuth();
+  const [primary, setPrimary] = useState<PrimaryTab>('appearance');
   const [secondary, setSecondary] = useState<Record<PrimaryTab, SecondaryTab>>({
     sources: 'vod',
     prefs: 'playback',
     data: 'io',
+    downloads: 'storage',
+    about: 'diagnostics',
+    appearance: 'home',
   });
 
   // 挂载后读取上次位置（不在渲染期读 localStorage，避免 SSR/hydration 不一致）
@@ -106,6 +108,15 @@ export function SourceManagerDrawer({ open, onClose }: { open: boolean; onClose:
     }
   }, [primary, secondary]);
 
+  useEffect(() => {
+    if (!open || !initialTab) return;
+    const group = PRIMARY_TABS.find(t => SECONDARY_TABS[t.id].some(item => item.id === initialTab));
+    if (group) {
+      setPrimary(group.id);
+      setSecondary(prev => ({ ...prev, [group.id]: initialTab }));
+    }
+  }, [open, initialTab]);
+
   const current = secondary[primary];
 
   return (
@@ -136,7 +147,12 @@ export function SourceManagerDrawer({ open, onClose }: { open: boolean; onClose:
       {current === 'image' && <ImagePanel />}
       {current === 'home' && <HomePanel />}
       {current === 'subs' && <SourceSubscriptions />}
-      {current === 'io' && <ConfigIoPanel />}
+      {current === 'io' && <BackupPanel />}
+      {current === 'storage' && <StoragePanel />}
+      {current === 'diagnostics' && <section>
+        <SectionTitle title="LibreTV" hint={version ? '版本 ' + version : '未获取版本'} />
+        <p className="text-sm text-muted">播放异常时先在片源与直播中测试来源。导出备份可能包含私人数据，请勿用于公开诊断。</p>
+      </section>}
     </Drawer>
   );
 }
@@ -163,7 +179,7 @@ function TabRow<T extends string>({
     <div
       role="tablist"
       aria-label={ariaLabel}
-      className={cn('flex w-full gap-1', variant === 'primary' && 'p-0.5 bg-chip rounded-lg')}
+      className={cn('grid w-full gap-1', variant === 'primary' ? 'grid-cols-2 sm:grid-cols-3 p-0.5 bg-chip rounded-lg' : tabs.length === 2 ? 'grid-cols-2' : 'grid-cols-3')}
       onKeyDown={(e) => {
         if (e.key === 'ArrowRight') {
           e.preventDefault();
@@ -568,16 +584,75 @@ function PlaybackPanel() {
           checked={store.adFilter}
           onChange={(v) => store.updateSettings({ adFilter: v })}
         />
-        <ToggleRow
-          label="自动连播"
-          description="单集播放结束后自动播放下一集"
-          checked={store.autoplayNext}
-          onChange={(v) => store.updateSettings({ autoplayNext: v })}
-        />
+        <LocalChoice label="连播策略" storageKey="libretv-autoplay"
+          choices={{ progressive: '渐进式 · 5 秒', immediate: '播完连播', manual: '手动切集' }} />
+        <LocalChoice label="选源偏好" storageKey="libretv-source-priority"
+          choices={{ balanced: '综合平衡', quality: '画质优先', speed: '起播优先', stability: '稳定优先' }} />
+        <LocalChoice label="单集防剧透" storageKey="libretv-spoilers"
+          choices={{ strict: '严格', light: '轻度', off: '完整展示' }} />
       </div>
-      <VideoCachePanel />
     </section>
   );
+}
+
+function LocalChoice({ label, storageKey, choices }: { label:string; storageKey:string; choices:Record<string,string> }) {
+  const store = useAppStore();
+  const { toast } = useToast();
+  const [value, setValue] = useState(() => localStorage.getItem(storageKey) || Object.keys(choices)[0]);
+  const autoplay = storageKey === 'libretv-autoplay';
+  return <SelectRow label={label} value={autoplay && !store.autoplayNext ? 'manual' : value}
+    options={Object.entries(choices).map(([value, label]) => ({ value, label }))}
+    onChange={next => {
+      try {
+        if (next !== 'manual') {
+          localStorage.setItem(storageKey, next);
+          setValue(next);
+        }
+        if (autoplay) store.updateSettings({ autoplayNext: next !== 'manual' });
+        window.dispatchEvent(new Event('libretv-preferences'));
+      } catch { toast('偏好设置保存失败', 'error'); }
+    }} />;
+}
+
+function StoragePanel() {
+  const [proxy, setProxy] = useState(() => loadDownloadSettings().proxy);
+  const { toast } = useToast();
+  return <section>
+    <SectionTitle title="下载与存储" />
+    <ToggleRow label="经服务器中转下载" description="直连受限时可尝试中转，会增加服务器流量。" checked={proxy} onChange={value => {
+      saveDownloadSettings({ proxy: value });
+      if (loadDownloadSettings().proxy === value) setProxy(value);
+      else toast('下载设置保存失败', 'error');
+    }} />
+    <VideoCachePanel />
+  </section>;
+}
+
+function Appearance() {
+  const { theme, setTheme } = useTheme();
+  const { toast } = useToast();
+  const [order, setOrder] = useState(() => ratingOrder(localStorage.getItem('libretv-rating-order')));
+  function move(from: number, to: number) {
+    if (!Number.isInteger(from) || from < 0 || from >= order.length || to === from) return;
+    const next = order.slice();
+    next.splice(to, 0, ...next.splice(from, 1));
+    try {
+      localStorage.setItem('libretv-rating-order', JSON.stringify(next));
+      setOrder(next);
+      window.dispatchEvent(new Event('libretv-preferences'));
+    } catch { toast('评分顺序保存失败', 'error'); }
+  }
+  return <div className="mb-6 space-y-3">
+    <SelectRow label="主题" value={theme} options={[{value:'system',label:'跟随系统'}, {value:'light',label:'浅色'}, {value:'dark',label:'深色'}]}
+      onChange={value => { try {setTheme(value as ThemeChoice);} catch {toast('主题保存失败','error');} }} />
+    <p className="text-sm">评分平台顺序 <span className="text-xs text-muted">拖动或点击上移</span></p>
+    <div className="flex gap-1">{order.map((item, index) => <button className="btn-ghost flex-1 text-xs" draggable key={item}
+      onDragStart={e => e.dataTransfer.setData('application/x-rating', String(index))}
+      onDragOver={e => e.preventDefault()} onDrop={e => {
+        e.preventDefault();
+        move(parseInt(e.dataTransfer.getData('application/x-rating'), 10), index);
+      }} onClick={() => move(index, Math.max(0,index-1))}>{index+1} · {item}</button>)}</div>
+  </div>;
 }
 
 /** 片段缓存：开启/关闭 + 用量展示 + 清理（数据在浏览器本地，独立于配置导出） */
@@ -695,6 +770,7 @@ function HomePanel() {
   const store = useAppStore();
   return (
     <section>
+      <Appearance />
       <SectionTitle title="首页与内容过滤" />
       <div className="space-y-3">
         <ToggleRow
@@ -1064,128 +1140,6 @@ function SourceSubscriptions() {
       />
     </section>
   );
-}
-
-/** 配置导入导出（导出受登录门控；导入前先解析预览再确认，避免误覆盖） */
-function ConfigIoPanel() {
-  const { toast } = useToast();
-  const { verified, openLogin } = useAuth();
-  const [pending, setPending] = useState<{ file: File; summary: string } | null>(null);
-
-  const doExport = async () => {
-    if (verified === false) {
-      openLogin();
-      return;
-    }
-    try {
-      const json = await exportConfig();
-      const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `LibreTV-Settings_${Date.now()}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      toast('配置已导出', 'success');
-    } catch {
-      toast('导出失败', 'error');
-    }
-  };
-
-  const pickImport = async (file: File) => {
-    try {
-      const summary = summarizeConfig(await file.text());
-      setPending({ file, summary });
-    } catch (err) {
-      toast(err instanceof Error ? err.message : '导入失败', 'error');
-    }
-  };
-
-  const confirmImport = async () => {
-    if (!pending) return;
-    try {
-      const { historyImported, historySkipped, invalidHistoryRows } = await importConfig(await pending.file.text());
-      setPending(null);
-      const historyResult = historyImported || historySkipped
-        ? `。已导入 ${historyImported} 条观看历史，跳过 ${historySkipped} 条`
-        : '';
-      const invalidResult = invalidHistoryRows ? `（${invalidHistoryRows} 条格式无效）` : '';
-      toast(`配置导入完成${historyResult}${invalidResult}，即将刷新页面`, historySkipped ? 'warning' : 'success');
-      setTimeout(() => window.location.reload(), 1500);
-    } catch (err) {
-      toast(err instanceof Error ? err.message : '导入失败', 'error');
-    }
-  };
-
-  return (
-    <section>
-      <SectionTitle title="配置导入导出" hint="导出/导入包含数据源、订阅与偏好设置的整机配置" />
-      <div className="flex gap-2">
-        <button className="btn-ghost flex-1 text-xs" onClick={doExport}>
-          导出配置
-        </button>
-        <label className="btn-ghost flex-1 text-xs cursor-pointer">
-          导入配置
-          <input
-            type="file"
-            accept=".json,application/json"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void pickImport(f);
-              e.target.value = '';
-            }}
-          />
-        </label>
-      </div>
-
-      {/* 先展示概要，再确认覆盖配置并合并观看历史。 */}
-      <ConfirmDialog
-        open={pending !== null}
-        danger
-        title="导入配置与观看历史？"
-        message={pending ? `${pending.summary}。文件中的配置将覆盖当前配置，观看历史会合并并保留较新的记录。完成后将刷新页面。` : undefined}
-        confirmLabel="确认导入"
-        onCancel={() => setPending(null)}
-        onConfirm={confirmImport}
-      />
-    </section>
-  );
-}
-
-/** 解析配置文件概要（宽松，仅用于导入前预览） */
-function summarizeConfig(text: string): string {
-  let cfg: { name?: string; data?: Record<string, unknown> };
-  try {
-    cfg = JSON.parse(text) as { name?: string; data?: Record<string, unknown> };
-  } catch {
-    throw new Error('文件不是合法的 JSON');
-  }
-  if (cfg.name !== 'LibreTV-Settings') throw new Error('不是 LibreTV 的配置文件');
-
-  const parts: string[] = [];
-  const settingsRaw = cfg.data?.[PERSIST_KEY];
-  if (typeof settingsRaw === 'string') {
-    try {
-      const state = (JSON.parse(settingsRaw) as { state?: Record<string, unknown> }).state ?? {};
-      const vod = Array.isArray(state.customAPIs) ? state.customAPIs.length : 0;
-      const live = Array.isArray(state.liveSubscriptions) ? state.liveSubscriptions.length : 0;
-      const subs = Array.isArray(state.subscriptions) ? state.subscriptions.length : 0;
-      parts.push(`${vod} 个点播源`, `${live} 个直播源`, `${subs} 个订阅`);
-    } catch {
-      /* 设置片段损坏时忽略该部分统计 */
-    }
-  }
-  const historyRaw = cfg.data?.['viewingHistory'];
-  if (typeof historyRaw === 'string') {
-    try {
-      const h = JSON.parse(historyRaw);
-      if (Array.isArray(h)) parts.push(`${h.length} 条观看历史`);
-    } catch {
-      /* 忽略 */
-    }
-  }
-  return parts.length > 0 ? `该文件包含 ${parts.join('、')}` : '该文件未包含可导入的数据';
 }
 
 function SourceForm({
