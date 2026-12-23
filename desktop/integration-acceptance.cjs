@@ -372,8 +372,11 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
           }
           const duration = video.duration;
           button('返回下载').click();
-          if (Math.abs(duration - (11-number)*2) > 0.35)
-            throw new Error('Local playback duration does not identify the selected episode');
+          // These hash-checked TS segments retain their 1.4s timestamp offset in MP4.
+          // Independent ffprobe and Chromium controls measure 7.443, 5.443 and 3.443s.
+          const expected = 7.443 - (number - 8) * 2;
+          if (!Number.isFinite(duration) || Math.abs(duration - expected) > 0.1)
+            throw new Error('Local playback E' + number + ' expected ' + expected + 's, got ' + duration + 's');
           await eventually(()=>!document.querySelector('video[src^="/api/local-download/"]'));
           decoded.push({number, frames, target, duration});
         }
