@@ -113,3 +113,32 @@ it('sorts by the chosen rating platform only, retaining a remembered custom orde
   expect(arrangeCards(scored,[],'豆瓣评分/desc').map(x=>x.id)).toEqual(['b','a','c']);
   expect(arrangeCards(scored,[],'豆瓣评分/asc').map(x=>x.id)).toEqual(['a','b','c']);
 });
+
+it.each([false,true])('home advances over confirmed manual marks, never ignored or missing episodes, reversed=%s',async reversed=>{
+  const {homeSuccessor}=await import('./library-wall-model');
+  const {sourceId,rowEntry,emptyLibrary}=await import('@/lib/library');
+  const {releasedSeason,markReleased}=await import('@/lib/released');
+  const episodes=Array.from({length:11},(_,i)=>'S03E'+String(i+1).padStart(2,'0'));
+  episodes.push('SP1');
+  if(reversed)episodes.reverse();
+  const title='晴空 第3季';
+  const detail={episodes,episodeInfo:episodes.map(label=>({label})),videoInfo:{sourceKey:'a',sourceName:'样例',title}};
+  const ref={sourceKey:'a',vodId:'3'};
+  const id=sourceId(ref);
+  const batch=await releasedSeason(emptyLibrary,id,detail,async()=>[],undefined,[]);
+  const {origins}=batch;
+  const row={...ref,title,main:true,watched:true,episodeLabel:'S03E08',episodeIndex:episodes.indexOf('S03E08'),
+    origin:origins[7],playbackPosition:2699} as Viewing;
+  const data={...emptyLibrary,entries:{[id]:{title,added:1,follow:true,latest:11,releasedOrigins:origins,
+    updateOrigins:origins.slice(8)}}};
+  const marks=(count:number)=>rowEntry(markReleased(data,[{...batch,origins:origins.slice(0,count)}],true),row)!;
+  const done=marks(10);
+  expect(homeSuccessor(row,done,false)).toEqual({number:11,skip:origins.slice(8,10)});
+  expect(homeSuccessor(row,done,true)).toEqual({number:9,skip:[]});
+  expect(homeSuccessor(row,marks(8),false)).toEqual({number:9,skip:[]});
+  expect(homeSuccessor(row,{...marks(8),ignored:10},false)).toEqual({number:9,skip:[]});
+  expect(homeSuccessor(row,{...done,episodeMarks:{...done.episodeMarks,[origins[8]]:false}},false).number).toBe(9);
+  expect(homeSuccessor(row,{...done,episodeMarks:{...done.episodeMarks,[origins[9]]:false}},false).number).toBe(10);
+  expect(homeSuccessor({...row,origin:'different'},done,false).number).toBe(9);
+  expect(row.playbackPosition).toBe(2699);
+});

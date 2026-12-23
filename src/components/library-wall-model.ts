@@ -1,4 +1,5 @@
 import { selectScore, compareScores, platforms, type Platform, type Scores } from '@/lib/catalog';
+import { episodeNumber } from '@/lib/episode-label';
 import { followSource } from '@/lib/follow';
 import { canonicalKey, sourceId, rowEntry, rowKey, playbackState, releaseWatched, workKey, type Entry, type Library } from '@/lib/library';
 import type { Viewing } from '@/lib/viewing';
@@ -110,6 +111,21 @@ export function updateTarget(card:Card,data:Library) {
   const previous=card.row;
   return {key,entry,row,ref:row ? sourceId(row) : followSource(data,key),
     previous:previous && workKey(previous,data)===card.id && rowKey(data,previous)!==key ? previous : undefined};
+}
+
+// A notification may omit ignored episodes. Only skip an unbroken run
+// of explicit watched marks anchored to the same verified release list.
+export function homeSuccessor(row:Viewing,entry:Entry|undefined,playing:boolean) {
+  const current=episodeNumber(row.episodeLabel,row.binding)?.episode;
+  const published=entry?.releasedOrigins;
+  const skip:string[]=[];
+  if(current && published && !playing && (row.binding===undefined || row.binding==='auto')){
+    const anchor=published[current-1];
+    if(anchor && (anchor===row.origin || entry.releaseAliases?.[anchor]===row.origin)){
+      for(let i=current;i<published.length && entry.episodeMarks?.[published[i]];i++)skip.push(published[i]);
+    }
+  }
+  return {number:current ? current+skip.length+1 : undefined,skip};
 }
 
 export function homeUpdate(rows:Viewing[],data:Library,updates:Map<string,Card>,row?:Viewing,pinned=false) {

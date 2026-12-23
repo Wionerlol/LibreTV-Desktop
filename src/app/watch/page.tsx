@@ -102,7 +102,7 @@ function WatchContent() {
   const episodes = useMemo(() => detailQuery.data?.episodes ?? [], [detailQuery.data]);
   const videoTitle = titleParam || detailQuery.data?.videoInfo?.title || '未知视频';
 
-  const mode = searchParams.get('mode') || searchParams.get('intent');
+  const mode = searchParams.get('mode') || searchParams.get('intent') || (searchParams.has('position') ? 'legacy' : null);
   const resumeEvent = searchParams.get('resumeEvent') || undefined;
   const historyEvent=searchParams.get('historyEvent');
   const initial = Number(searchParams.get('position'));
@@ -181,11 +181,11 @@ function WatchContent() {
   // The decoder can attach before IndexedDB finishes. Keep its input local to
   // this exact media, so a delayed projection cannot leak into the next video.
   const input = useMemo<Parameters<typeof startViewing>[0]>(() => ({
-    sourceKey, vodId, title: videoTitle, pic: detailQuery.data?.videoInfo.cover,
+    sourceKey, vodId, title: videoTitle, pic: detailQuery.data?.videoInfo.cover, legacyPosition:mode==='legacy',
     episodeLabels:detail?.episodeInfo?.map(x=>x.label),
     episodeLabel: detail?.episodeInfo?.[currentIndex]?.label, proof:mediaProof(detail?.videoInfo), expectedOrigin:current?.origin,
     episodeIndex: currentIndex, totalEpisodes: episodes.length, mediaUrl: currentUrl, episodeUrls: episodes,
-  }), [sourceKey, vodId, videoTitle, detail, detailQuery.data, episodes, currentIndex, currentUrl,current]);
+  }), [sourceKey, vodId, videoTitle, detail, detailQuery.data, episodes, currentIndex, currentUrl,current,mode]);
   useEffect(() => {
     const i=navigation?.nextIndex;
     input.nextIndex = i!==undefined && !items?.[i]?.reused ? i : undefined;
@@ -239,6 +239,10 @@ function WatchContent() {
     if(mode==='trial' && !returning) {
       if(auto || sameCut)return false;
       params.set('mode','trial');
+      href='/watch?'+params;
+    }
+    if(mode==='legacy' && sameCut && !returning) {
+      params.set('intent','legacy');
       href='/watch?'+params;
     }
     const inSeries=params.get('source')===sourceKey && params.get('id')===vodId;
@@ -307,7 +311,8 @@ function WatchContent() {
         back.delete('position');
         for (const key of ['resumeEvent','legacy','generic','historyEvent']) back.delete(key);
         if(current)back.set('origin',current.origin);
-        if(mode!=='trial') {
+        if(mode==='legacy') back.set('intent','legacy');
+        else if(mode!=='trial') {
           back.delete('mode');
           back.delete('intent');
         }

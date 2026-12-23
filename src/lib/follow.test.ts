@@ -202,3 +202,41 @@ it.each([false,true])('tracks releases after two changes of the last played addr
   expect(watched).toMatchObject({origin:second.origins[2],watched:true});
   expect(older).toMatchObject({origin:first.origins[2],watched:false});
 });
+
+it.each([false,true])('keeps the latest played release across A → B → A, reversed=%s', async reversed=>{
+  const detail=(count:number,address:string)=>{
+    const episodeInfo=Array.from({length:count},(_,i)=>({label:'S03E0'+(i+1)}));
+    episodeInfo.push({label:'SP1'});
+    const episodes=episodeInfo.map(({label})=>label==='S03E03' ? address : label);
+    if(reversed){episodes.reverse();episodeInfo.reverse();}
+    return {episodes,episodeInfo,videoInfo:{sourceKey:'a',sourceName:'A',title:row.title}};
+  };
+  const make=(d:ReturnType<typeof detail>)=>releasedSeason(emptyLibrary,sourceId(row),d,async()=>[],undefined,[]);
+  const a=(await make(detail(3,'a'))).origins;
+  const b=(await make(detail(3,'b'))).origins;
+  const latest={...row,main:true,sequence:2,watched:true,episodeLabel:'S03E03',regularCount:3,
+    origin:b[2],playbackPosition:2699};
+  for(const watched of [false,true]){
+    const older={...latest,sequence:1,origin:a[2],watched,playbackPosition:watched?2699:1390};
+    let saved:Entry={...entry,follow:true,observed:2,latest:3,updateOrigins:[b[2]],releasedOrigins:b};
+    for(const count of [3,3,4,4]){
+      const offered=detail(count,'a');
+      const {origins}=await make(offered);
+      const series=await numberedSeries(latest,offered,origins,saved);
+      expect(series?.count).toBe(count);
+      const aliases=releasePlaybackAliases(saved,origins,offered,[latest,older]);
+      expect(aliases).toEqual({[a[2]]:b[2]});
+      const updates=await updateOrigins(latest,saved,offered.episodes,reversed,origins);
+      saved=JSON.parse(JSON.stringify(releaseSnapshot({...followChange(saved,latest,series!,count),
+        updateOrigins:updates ?? saved.updateOrigins},origins,false,aliases)));
+      expect(saved.updateOrigins?.filter(id=>!saved.releaseAliases?.[id])).toEqual(origins.slice(3));
+    }
+    const current=detail(4,'a');
+    const origins=saved.releasedOrigins!;
+    expect(releasePlaybackAliases(saved,origins,current,[older])).toEqual({});
+    expect(releasePlaybackAliases(saved,origins,current,[{...older,sequence:3},latest])).toEqual({});
+    expect(releasePlaybackAliases(saved,origins,current,[{...latest,binding:null},older])).toEqual({});
+    expect(older.playbackPosition).toBe(watched?2699:1390);
+    expect(latest.playbackPosition).toBe(2699);
+  }
+});

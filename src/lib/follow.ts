@@ -159,13 +159,15 @@ export function releasePlaybackAliases(entry:Entry,origins:string[],detail:Video
     const current=origins[i];
     const label=labels.get(i+1);
     if(!label)return [];
-    const prior=[old,entry.releaseAliases?.[old]].find(origin=>{
+    // On A → B → A both addresses can have main facts. Use the most
+    // recent compatible viewing, not the address listed by the last poll.
+    let latest:Viewing|undefined;
+    for(const origin of [old,entry.releaseAliases?.[old],current]){
       const fact=origin && facts.get(origin);
-      return fact && episodeNumber(fact.episodeLabel)?.episode===i+1 &&
-        mediaMatches(fact,{title:fact.title,proof,episodeLabel:label});
-    });
-    // Once the current address has its own verified fact, a previously
-    // rotated address must not keep owning the release slot.
-    return prior && !available.has(prior) ? [[current,prior]] : [];
+      if(fact && episodeNumber(fact.episodeLabel)?.episode===i+1 &&
+         mediaMatches(fact,{title:fact.title,proof,episodeLabel:label}) &&
+         (!latest || fact.sequence>latest.sequence))latest=fact;
+    }
+    return latest && !available.has(latest.origin) ? [[current,latest.origin]] : [];
   }));
 }

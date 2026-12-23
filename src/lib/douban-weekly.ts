@@ -9,6 +9,11 @@ import { fetchUpstream, getCache, setCache } from './fetch-utils';
  * 数据中心出口 IP 常被限流，Vercel 上不可依赖）；可用 60S_API_BASE 指向自部署实例。
  */
 
+// Only successful requests publish. Compare start order per chart, even if
+// two responses arrive in the same millisecond or expose no period.
+let nextRequest = 0;
+const published = new Map<HotListId, number>();
+
 const CACHE_TTL = 60 * 60 * 1000;
 const UA = 'LibreTV (+https://github.com/LibreSpark/LibreTV)';
 
@@ -119,6 +124,38 @@ function assertArray<T>(value: unknown, what: string): T[] {
   return value as T[];
 }
 
+// The transport receives the original client signal and its own deadline.
+// Some transports settle late after abort. Stop waiting independently, and
+// cancel any outstanding body without waiting for the upstream cleanup.
+async function readChart(url: string, signal?: AbortSignal): Promise<unknown> {
+  const timeoutMs = 8000;
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  stop.throwIfAborted();
+  const cancelled = Promise.withResolvers<never>();
+  const cancel = () => cancelled.reject(stop.reason);
+  stop.addEventListener('abort', cancel, { once: true });
+  try {
+    const read = fetchUpstream(url, {
+      timeoutMs, signal,
+      headers: { 'User-Agent': UA, Accept: 'application/json' },
+    }).then(res => {
+      if (stop.aborted || !res.ok) {
+        void res.body?.cancel(stop.reason).catch(() => {});
+        stop.throwIfAborted();
+        throw new Error(`60s API 响应异常 (${res.status})`);
+      }
+      // Response.json locks its input. Keep cancellation connected to the
+      // original stream while the JSON reader owns the downstream side.
+      if (!res.body) return res.json();
+      return new Response(res.body.pipeThrough(new TransformStream(), { signal: stop })).json();
+    });
+    return await Promise.race([read, cancelled.promise]);
+  } finally {
+    stop.removeEventListener('abort', cancel);
+  }
+}
+
 async function fetchJson(path: string, signal?: AbortSignal): Promise<unknown> {
   const primary = apiBase();
   // 主实例失败（限流/宕机/网络不通）时回退官方实例；两者相同则只试一次
@@ -127,12 +164,7 @@ async function fetchJson(path: string, signal?: AbortSignal): Promise<unknown> {
   let lastError: unknown;
   for (const base of bases) {
     try {
-      const res = await fetchUpstream(`${base}${path}`, {
-        timeoutMs: 8000, signal,
-        headers: { 'User-Agent': UA, Accept: 'application/json' },
-      });
-      if (!res.ok) throw new Error(`60s API 响应异常 (${res.status})`);
-      return await res.json();
+      return await readChart(`${base}${path}`, signal);
     } catch (err) {
       signal?.throwIfAborted();
       lastError = err;
@@ -142,10 +174,12 @@ async function fetchJson(path: string, signal?: AbortSignal): Promise<unknown> {
 }
 
 export async function fetchHotList(id: HotListId, signal?: AbortSignal): Promise<DoubanItem[]> {
+  signal?.throwIfAborted();
   const cacheKey = `hot-list:${id}`;
   const cached = getCache<DoubanItem[]>(cacheKey);
   if (cached) return cached;
 
+  const request = ++nextRequest;
   let items: DoubanItem[];
 
   const category = DOUBAN_WEEKLY_CATEGORY[id];
@@ -167,6 +201,10 @@ export async function fetchHotList(id: HotListId, signal?: AbortSignal): Promise
 
   if (items.length === 0) throw new Error('榜单数据为空');
 
-  setCache(cacheKey, items, CACHE_TTL);
+  signal?.throwIfAborted();
+  if (request > (published.get(id) ?? 0)) {
+    setCache(cacheKey, items, CACHE_TTL);
+    published.set(id, request);
+  }
   return items;
 }

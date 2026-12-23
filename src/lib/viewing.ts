@@ -1,4 +1,4 @@
-import { episodeNumber } from './episode-label';
+import { episodeLabel, episodeNumber } from './episode-label';
 import type { VideoInfo } from './types';
 import Dexie, { type EntityTable } from 'dexie';
 import type { HistoryEntry } from './db';
@@ -11,6 +11,7 @@ export type Input = Pick<HistoryEntry, 'sourceKey' | 'vodId' | 'title' | 'pic' |
   episodeLabel?: string;
   proof?: MediaProof;
   localTaskId?: string;
+  legacyPosition?: boolean;
   expectedOrigin?: string;
   expectedTimeline?: string;
   nextLabel?: string;
@@ -105,6 +106,16 @@ export function mediaEvidence(input: Pick<Input, 'title' | 'proof' | 'episodeLab
   return JSON.stringify([input.proof, input.episodeLabel]);
 }
 
+// A paused cutover has no played fact to match against yet. Only normalize
+// exact episode numbers, keeping missing seasons, cuts and all proof intact.
+// The original digest remains readable for confirmations saved before this change.
+async function confirmationEvidence(input: Pick<Input, 'title' | 'proof' | 'episodeLabel'>) {
+  const raw = mediaEvidence(input);
+  const normalized = episodeNumber(input.episodeLabel)
+    ? mediaEvidence({ ...input, episodeLabel: episodeLabel(0, input.episodeLabel) }) : raw;
+  return Promise.all((normalized === raw ? [raw] : [normalized, raw]).map(mediaDigest));
+}
+
 // Spaces inside a name are not provider list delimiters.
 export function sameDirector(a?:string,b?:string){
   const names=(text?:string)=>(text ?? '').split(/[、,，/|;；\n]+/)
@@ -138,13 +149,13 @@ export async function resolveMediaOrigin(input: Input, rows?: Viewing[], rules?:
   return (await inspectMediaOrigin(input, state.rows, state.rules)).origin;
 }
 
-function requiresOriginalRecord(rule?: Rule, evidence?: string) {
+function requiresOriginalRecord(rule: Rule | undefined, evidence: string[]) {
   if (!rule) return false;
   const revision = rule.revisions.at(-1);
   if (rule.sourceState === 'removed') return true;
   if (!revision || revision.target === 'auto' && !revision.shared) return false;
   // An older confirmation without media evidence cannot anchor an address.
-  return rule.sourceState !== 'confirmed-before-play' || !evidence || revision.confirmedMedia !== evidence;
+  return rule.sourceState !== 'confirmed-before-play' || !revision.confirmedMedia || !evidence.includes(revision.confirmedMedia);
 }
 
 export async function inspectMediaOrigin(input: Input, rows: Viewing[], rules: ViewingRules) {
@@ -159,7 +170,7 @@ export async function inspectMediaOrigin(input: Input, rows: Viewing[], rules: V
   const compatible:string[]=[];
   const confirmed:string[]=[];
   const direct=new Set<string>();
-  const evidence = await mediaDigest(mediaEvidence(input));
+  const evidence = await confirmationEvidence(input);
   const unverified = (origin: string) => !groups.has(origin) && requiresOriginalRecord(rules.get(origin), evidence);
   const result = (origin: string) => ({
     origin,
@@ -397,7 +408,7 @@ export function applyCorrection(plan: Awaited<ReturnType<typeof previewCorrectio
 // episode or cut from a title, and never override a detached origin.
 export async function linkEquivalent(from: string, to: string, targetMedia: Pick<Input, 'title' | 'proof' | 'episodeLabel'>) {
   if (!validOrigin(from) || !validOrigin(to) || from === to) throw new Error('请核对来源');
-  const evidence = await mediaDigest(mediaEvidence(targetMedia));
+  const [evidence] = await confirmationEvidence(targetMedia);
   await pendingWrites;
   return viewingDb.transaction('rw', viewingDb.rules, viewingDb.facts, async () => {
     const [a,b] = await viewingDb.rules.bulkGet([from,to]);
@@ -506,9 +517,9 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
     return nextPromise ??= resolveMediaOrigin({...input, episodeLabel:input.nextLabel, episodeIndex:i, mediaUrl:input.episodeUrls[i]});
   }
   const readOrigin = () => originPromise ??= resolveMediaOrigin(input);
-  let evidencePromise: Promise<string> | undefined;
-  const readEvidence = () => evidencePromise ??= mediaDigest(mediaEvidence(input));
-  function verify(origin:string,key:string,rows:Viewing[],rule:Rule|undefined,evidence:string) {
+  let evidencePromise: Promise<string[]> | undefined;
+  const readEvidence = () => evidencePromise ??= confirmationEvidence(input);
+  function verify(origin:string,key:string,rows:Viewing[],rule:Rule|undefined,evidence:string[]) {
     const group = rows.filter(row => row.origin === origin);
     if(input.expectedOrigin && input.expectedOrigin!==origin ||
        input.expectedTimeline && input.expectedTimeline!==key ||
@@ -568,14 +579,19 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
             const prior = selected ?? rows.find(r => r.main && r.timeline === key);
             if (resumeEvent && !seeking && !selected) throw new Error('所选记录已变化，请重新选择');
             const same = rows.find(r => r.id === eventId);
-            const round = same?.round ?? (intent === 'rewatch' && !seeking ? eventId : prior?.round ?? eventId);
+            // An old card has a position but no round identity. Once a main
+            // position exists, even sustained playback from that card is a
+            // separate visit. Only an explicit resumeEvent selects an old round.
+            const replay = input.legacyPosition && intent === 'resume' && !resumeEvent &&
+              (same?.intent === 'trial' || !!prior && prior.id !== eventId);
+            const round = same?.round ?? (replay || intent === 'rewatch' && !seeking ? eventId : prior?.round ?? eventId);
             const history = rows.filter(r => r.id !== eventId && r.round === round && r.timeline === key && r.eligible);
             const { sustained, watched } = viewingStatus(
               [...snapshot, ...history.flatMap(r => r.intervals)], duration, position, history.length);
             // A legacy link or a seek before the first sample can begin far
             // from the current round without emitting a previous interval.
             // Such a sample must qualify on its own, never on borrowed time.
-            const trial = intent === 'trial' || ((seeking || intent === 'resume') && !!prior && prior.id !== eventId &&
+            const trial = replay || intent === 'trial' || ((seeking || intent === 'resume') && !!prior && prior.id !== eventId &&
               Math.abs(snapshot[0][0] - prior.playbackPosition) > 3 &&
               (snapshot[0][0] < prior.playbackPosition || !viewingStatus(snapshot, duration, position).sustained));
             const eligible = !trial && (intent === 'rewatch' || sustained || !!prior &&
@@ -591,7 +607,7 @@ export function startViewing(input: Input, intent: Intent = 'resume', resumeEven
               episodeLabel: safeText(input.episodeLabel) ? input.episodeLabel : undefined,
               rewatchRound: !trial && (same?.rewatchRound || (intent === 'rewatch' && !seeking) ||
                 history.some(r => r.rewatchRound || r.intent === 'rewatch')),
-              sequence: (rows[0]?.sequence ?? 0) + 1, timestamp, duration, playbackPosition: position, round, intent, intervals: snapshot,
+              sequence: (rows[0]?.sequence ?? 0) + 1, timestamp, duration, playbackPosition: position, round, intent: replay ? 'trial' : intent, intervals: snapshot,
               eligible, sustained: !trial && sustained, watched: !trial && (watched || !!same?.watched),
             });
           });

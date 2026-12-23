@@ -9,8 +9,8 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/client-api';
 import { viewingDb, listViewings, mediaMatches, mediaProof, type Viewing } from '@/lib/viewing';
-import { homeUpdate, libraryCards, pendingUpdates } from './library-wall-model';
-import { atSeasonEnd, episodeLabel, episodeNumber, stepEpisode } from '@/lib/episode-label';
+import { homeSuccessor, homeUpdate, libraryCards, pendingUpdates } from './library-wall-model';
+import { atSeasonEnd, episodeLabel, stepEpisode } from '@/lib/episode-label';
 import { pinCaughtUp, reconcileViewingLibrary, rowEntry, playbackState, resumeRows, workKey } from '@/lib/library';
 import { buildWatchUrl, formatTime } from '@/lib/utils';
 import { enabledSource, useAppStore, resolveSource } from '@/lib/store';
@@ -41,10 +41,11 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
   const provider = useAppStore(s => resolveSource(s,row.sourceKey));
   const filter = useAppStore(s => s.adFilter);
   const entry=rowEntry(library,row);
-  const release=!playing && !row.nextOrigin && Math.max(entry?.latest ?? 0,entry?.releasedOrigins?.length ?? 0)>
-    Math.max(episodeNumber(row.episodeLabel,row.binding)?.episode ?? row.regularCount ?? row.totalEpisodes,entry?.ignored ?? 0);
+  const {number,skip}=homeSuccessor(row,entry,playing);
+  const release=!playing && (!row.nextOrigin || skip.length>0) && Math.max(entry?.latest ?? 0,entry?.releasedOrigins?.length ?? 0)>
+    Math.max(number ? number-1 : row.regularCount ?? row.totalEpisodes,entry?.ignored ?? 0);
   const [requested,setRequested]=useState('');
-  const batch=JSON.stringify([row.id,row.sequence,entry?.latest,entry?.updated,entry?.releasedOrigins]);
+  const batch=JSON.stringify([row.id,row.sequence,entry?.latest,entry?.updated,entry?.releasedOrigins,entry?.releaseAliases,number]);
   const nearEnd = (row.totalEpisodes > 1 || release) && row.duration > 0 &&
     (!playing || row.duration - row.playbackPosition <= Math.min(240, row.duration * 0.08));
   // Rule edits do not change a fact's sequence. Retire prepared links on
@@ -89,11 +90,21 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
         if(successor && !items[anchor].reused && !playbackConflict(library,row.sourceKey,row.vodId,detail,anchor,row) &&
            mediaMatches(row,{title:detail.videoInfo.title ?? row.title,proof:mediaProof(detail.videoInfo),episodeLabel:label})){
           const origin=origins[successor.index];
-          if(origin===published[position+1] && entry.updateOrigins?.includes(origin))i=successor.index;
+          if(origin===published[position+1] && (entry.updateOrigins?.includes(origin) || skip[0]===origin))i=successor.index;
         }
       }
-      if(i<0 || items[i].reused || playbackConflict(library,row.sourceKey,row.vodId,detail,i,items[i].prior))return null;
       if (row.nextOrigin && origins[i] !== row.nextOrigin) return null;
+      // Recheck each marked release against the fresh detail. A changed
+      // address, correction or gap must never permit an unchecked jump.
+      for(const marked of skip){
+        if(i<0 || origins[i]!==marked || items[i].reused ||
+           playbackConflict(library,row.sourceKey,row.vodId,detail,i,items[i].prior))return null;
+        const successor=stepEpisode(detail,i,1,bindings);
+        if(!successor || successor.cross)return null;
+        i=successor.index;
+      }
+      if(skip.length && number && origins[i]!==entry?.releasedOrigins?.[number-1])return null;
+      if(i<0 || items[i].reused || playbackConflict(library,row.sourceKey,row.vodId,detail,i,items[i].prior))return null;
       const { decodePreview } = await import('./player-preview');
       await decodePreview(urls[i],0,stop,filter);
       if (stop.aborted || enabledSource(row.sourceKey) !== provider) return null;
@@ -104,9 +115,8 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
   });
   const primary = 'rounded-full bg-white text-black font-semibold px-6 py-3';
   if(release && requested!==batch){
-    const number=episodeNumber(row.episodeLabel,row.binding)?.episode;
     return <><button className={primary} onClick={()=>provider ? setRequested(batch) : select()}>
-      查找{number?'第'+(number+1)+'集':'下一集'}片源
+      查找{number?'第'+number+'集':'下一集'}片源
     </button><Link href={resumeLink(row)}>继续上集 · {formatTime(row.playbackPosition)}</Link></>;
   }
   if (next.data) return <>

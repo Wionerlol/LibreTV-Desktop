@@ -278,7 +278,7 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
   return (
     <li className="relative group">
       <Link
-        href={href + '&position=' + item.playbackPosition + (match?'&origin='+match.origin+'&legacy=1':'')}
+        href={href + '&intent=legacy&position=' + item.playbackPosition + (match?'&origin='+match.origin+'&legacy=1':'')}
         onClick={e => {
           if (!match && item.playbackPosition > 0 && !window.confirm('旧记录只有源内集序，请核对集数和版本。仍从原时间继续吗？')) e.preventDefault();
         }}

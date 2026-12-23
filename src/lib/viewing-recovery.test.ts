@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { inspectEpisodes } from './catalog-playback';
 import {
-  applyCorrection, exportViewing, linkEquivalent, listViewings, previewCorrection, removeViewing, resolveMediaOrigin,
+  applyCorrection, exportViewing, linkEquivalent, listViewings, mediaDigest, previewCorrection, removeViewing, resolveMediaOrigin,
   restoreViewing, startViewing, undoCorrection, viewingDb, viewingOrigin,
   type Input,
 } from './viewing';
@@ -235,4 +235,83 @@ it('imports an independently corrected position after a smaller backup from the 
     expect(await startViewing(old).restore()).toBe(1390);
     expect(await startViewing(repaired).restore()).toBe(2100);
   }
+});
+
+async function replayLegacy(input: Input, seconds: number) {
+  const clock = vi.spyOn(performance,'now').mockReturnValue(1000);
+  try {
+    const video = Object.assign(new EventTarget(), {
+      currentTime:1390, paused:false, duration:2700, playbackRate:1, seeking:false,
+    });
+    const detach = startViewing({...input,legacyPosition:true}).attach(video as unknown as HTMLVideoElement,error=>{throw error;});
+    for (const delta of [seconds/2,seconds]) {
+      clock.mockReturnValue(1000+delta*1000);
+      video.currentTime = 1390+delta;
+      video.dispatchEvent(new Event('timeupdate'));
+    }
+    await detach();
+  } finally { clock.mockRestore(); }
+}
+
+it('keeps sustained playback from a legacy position when no modern round exists', async () => {
+  const input = media(8);
+  await replayLegacy(input,480);
+  expect(await startViewing(input).restore()).toBe(1870);
+  expect((await listViewings())[0]).toMatchObject({ intent:'resume', main:true, rewatchRound:false });
+});
+
+it.each([1,359,360,480])('keeps a legacy replay of %i seconds out of the current rewatch round', async seconds => {
+  const input = media(8);
+  await play(input,1390);
+  const [old] = await listViewings();
+  await play(input,120);
+  const [active] = await listViewings();
+  await replayLegacy(input,seconds);
+  const backup = await exportViewing();
+  await reset();
+  await importBackup(backup);
+  const [replay,main,prior] = await listViewings();
+  expect(replay).toMatchObject({ playbackPosition:1390+seconds, intent:'trial', eligible:false, rewatchRound:false });
+  expect(replay.round).not.toBe(active.round);
+  expect(main).toMatchObject({id:active.id,main:true,playbackPosition:120});
+  expect(prior).toMatchObject({id:old.id,main:false,playbackPosition:1390});
+  expect(await startViewing(input).restore()).toBe(120);
+  expect(await startViewing(input,'resume',old.id).restore()).toBe(1390);
+});
+
+it.each(['S01E08','S01E8','第1季第8集'])('preserves a paused switch across equivalent labels starting with %s', async episodeLabel => {
+  const original = media(8);
+  const target = { ...original, sourceKey:'alt', vodId:'2', episodeLabel };
+  await play(original,1390);
+  const to = await viewingOrigin(target);
+  await linkEquivalent(await viewingOrigin(original),to,target);
+  const saved = await exportViewing();
+  await reset();
+  await importBackup(saved);
+  for (const label of ['S01E08','S01E8','第1季第8集','S1 E008']) {
+    const equivalent = {...target,episodeLabel:label};
+    expect(await resolveMediaOrigin(equivalent)).toBe(to);
+    expect(await startViewing(equivalent).restore()).toBe(1390);
+  }
+  for (const label of ['S02E08','S01E09','第8集','S01E08 导演剪辑版','S01E08-09',undefined]) {
+    const other = {...target,episodeLabel:label};
+    expect(await resolveMediaOrigin(other)).not.toBe(to);
+    expect(await startViewing(other).restore()).toBe(0);
+  }
+  expect(await startViewing(original).restore()).toBe(1390);
+});
+
+it('still recognizes a pre-upgrade confirmation with the exact unpadded source label', async () => {
+  const original = media(8);
+  const target = { ...original, sourceKey:'alt', vodId:'2', episodeLabel:'S01E8' };
+  await play(original,1390);
+  const to = await viewingOrigin(target);
+  await linkEquivalent(await viewingOrigin(original),to,target);
+  const saved = await exportViewing();
+  const confirmation = saved.rules.find(rule=>rule.origin===to)!.revisions.at(-1)!;
+  confirmation.confirmedMedia = await mediaDigest(JSON.stringify([target.proof,target.episodeLabel]));
+  await reset();
+  await importBackup(saved);
+  expect(await startViewing(target).restore()).toBe(1390);
+  expect(await startViewing({...target,proof:{...target.proof,director:'乙'}}).restore()).toBe(0);
 });
