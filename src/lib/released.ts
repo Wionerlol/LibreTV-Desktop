@@ -108,3 +108,25 @@ export function markReleased(data:Library,batches:Released[],value:boolean):Libr
   }
   return {...data,entries};
 }
+
+// "Through this episode" is confined to a single, unambiguous run.
+// Never infer an order from the provider's array or cross a correction.
+export function watchedThrough(detail: VideoDetail, index: number, rules: Viewing['binding'][]) {
+  const from = rules[index];
+  const selected = episodeNumber(detail.episodeInfo?.[index]?.label, from);
+  if (from === null || !selected?.episode || selected.season === 0 || selected.episode > detail.episodes.length) return [];
+  const indices = new Map<number,number>();
+  const urls = new Set<string>();
+  for (const [i, url] of detail.episodes.entries()) {
+    const rule = rules[i];
+    const n = episodeNumber(detail.episodeInfo?.[i]?.label, rule);
+    if (!n?.episode || n.season !== selected.season || n.episode > selected.episode) continue;
+    if (!url || urls.has(url) || indices.has(n.episode) || rule === null) return [];
+    if (from && from !== 'auto' || rule && rule !== 'auto') {
+      if (!from || from === 'auto' || !rule || rule === 'auto' || from.work !== rule.work || from.cut !== rule.cut) return [];
+    }
+    indices.set(n.episode,i);
+    urls.add(url);
+  }
+  return indices.size === selected.episode ? Array.from({length:selected.episode}, (_, i)=>indices.get(i+1)!) : [];
+}

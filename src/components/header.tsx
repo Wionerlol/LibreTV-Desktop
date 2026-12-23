@@ -32,9 +32,12 @@ export function Header({ showSearch = false, view = "" }: { view?: string; showS
       const {active,attention} = (e as CustomEvent).detail;
       setCount((active || '') + (attention ? ' !' : ''));
     }
+    const history = () => setHistoryOpen(true);
+    window.addEventListener('libretv:open-history',history);
     window.addEventListener('keydown',focus);
     window.addEventListener('libretv:downloads-updated',update);
     return () => {
+      window.removeEventListener('libretv:open-history',history);
       window.removeEventListener('keydown',focus);
       window.removeEventListener('libretv:downloads-updated',update);
     };

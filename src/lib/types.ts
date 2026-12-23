@@ -47,6 +47,8 @@ export interface VideoDetail {
 }
 
 export interface DoubanItem {
+  originalTitle?: string;
+  aliases?: string[];
   directors?: string;
   cast?: string;
   retrieved?: number;

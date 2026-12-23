@@ -571,3 +571,25 @@ it.each([0.25,1,10])('E-02 / P7-19 keeps a %f second continuation hidden across 
     await check(false);
   } finally {date.mockRestore();clock.mockRestore();}
 });
+
+it.each([294,359,360])('preserves %i seconds of first playback in history and only promotes sustained viewing',async seconds=>{
+  const clock=vi.spyOn(performance,'now').mockReturnValue(1000);
+  try {
+    const film={...input,totalEpisodes:1,episodeUrls:[input.mediaUrl]};
+    const video=Object.assign(new EventTarget(),{currentTime:0,paused:false,duration:4766,playbackRate:1,seeking:false});
+    const detach=startViewing(film).attach(video as unknown as HTMLVideoElement,e=>{throw e;});
+    clock.mockReturnValue(1000+seconds*1000);
+    video.currentTime=seconds;
+    await detach();
+    const backup=await exportViewing();
+    await viewingDb.facts.clear();
+    await restoreViewing(backup,false);
+    const rows=await listViewings();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({playbackPosition:seconds,main:seconds===360,sustained:seconds===360});
+    const {hero,ordered}=resumeRows(rows,{entries:{},lists:[]});
+    expect(hero).toBe(seconds===360 ? rows[0] : undefined);
+    expect(ordered(hero)).toEqual([]);
+    expect(await startViewing(film).restore()).toBe(seconds===360 ? seconds : 0);
+  } finally { clock.mockRestore(); }
+});

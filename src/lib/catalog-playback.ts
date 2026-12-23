@@ -7,7 +7,7 @@ export function candidateId(item:SearchResultItem) {
   return JSON.stringify([item.sourceKey,item.vodId]);
 }
 
-function sourceKind(type='') {
+export function sourceKind(type='') {
   // 剧情片 and 喜剧片 are both movie categories. A standalone 剧
   // inside a genre is not evidence that the work is a series.
   if (/电影|片$/.test(type.trim())) return 'movie';

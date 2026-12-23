@@ -1,8 +1,8 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
 import { resolveMediaOrigin, mediaProof } from '@/lib/viewing';
+import { assessSwitch, switchHits } from '@/lib/switch-candidates';
 import { episodeLabelAt } from '@/lib/episode-label';
 import { api } from '@/lib/client-api';
 import type { SourceConfig, SearchResultItem, VideoDetail } from '@/lib/types';
@@ -18,7 +18,7 @@ import { QualityBadge } from './quality-badge';
 import { useQualityProbe } from './use-quality-probe';
 
 /**
- * 换源面板：跨源按标题搜索 → 匹配同名/同前缀资源 → 并发测速（详情接口耗时）→ 按速度排序展示。
+ * 换源面板：保留每个同名条目，按作品证据排序。详情请求不证明可播。
  * 候选仅供选择，未核对版本和分集前不套用时间。
  */
 
@@ -40,13 +40,14 @@ const isCurrentCandidate = (c: Candidate, sourceKey: string, vodId: string) =>
   c.source.key === sourceKey && String(c.result.vodId) === String(vodId);
 
 export function SwitchSourceModal({
-  currentTitle,
+  currentTitle, currentDetail,
   currentSourceKey,
   currentVodId,
   currentLabel,
   onClose, onSwitch,
 }: {
   currentTitle: string;
+  currentDetail?: VideoDetail;
   currentSourceKey: string;
   currentVodId: string;
   currentLabel: string;
@@ -54,7 +55,6 @@ export function SwitchSourceModal({
   onSwitch: (href: string, sameCut: boolean, origin: string, evidence: string) => Promise<boolean>;
 }) {
   const store = useAppStore();
-  const client = useQueryClient();
   const preferenceKey = 'libretv-preferred:' + JSON.stringify([currentSourceKey, currentVodId]);
   const [preferred, setPreferred] = useState(() => {
     try { return localStorage.getItem(preferenceKey); } catch { return null; }
@@ -125,32 +125,23 @@ export function SwitchSourceModal({
         const { list } = await api.search(currentTitle, sources, store.yellowFilter, { signal: controller.signal });
         if (cancelled) return;
 
-        // 匹配口径：优先完全同名，其次名称以标题开头（兼容「小偷 HD」「小偷[电影解说]」这类修饰名）。
-        // 都没有则不展示该源——不再兜底取搜索第一条，避免把搜到的其他影片（如搜「小偷」
-        // 命中的《宝贝 小偷与大盗》）误当成换源目标。
-        const title = currentTitle.trim();
-        const matched: Candidate[] = [];
-        for (const s of sources) {
-          const hits = list.filter((r) => r.sourceKey === s.key);
-          const exact =
-            hits.find((r) => (r.name || '').trim() === title) ??
-            hits.find((r) => (r.name || '').trim().startsWith(title));
-          if (exact) matched.push({ source: s, result: exact });
-        }
-
-        // 2) 并发测速（详情接口耗时）并获取集数
+        const matched: Candidate[] = switchHits(currentTitle,list).flatMap(result=>{
+          const source=sources.find(s=>s.key===result.sourceKey);
+          return source ? [{source,result}] : [];
+        });
         setPhase('testing');
-        await Promise.all(
-          matched.map(async (c) => {
-            const r = await api.detailSpeed(c.result.vodId, c.source, controller.signal);
-            if (cancelled) return;
-            c.ok = r.ok;
-            c.ms = r.ms;
-            c.detail = r.detail;
-            c.episodes = r.detail?.episodes.length ?? 0;
-            c.error = r.ok ? undefined : r.error;
-          })
-        );
+        let cursor=0;
+        await Promise.all(Array.from({length:Math.min(6,matched.length)},async()=>{
+          while(!cancelled && cursor<matched.length){
+            const c=matched[cursor++];
+            const r=await api.detailSpeed(c.result.vodId,c.source,controller.signal);
+            c.detail=r.detail;
+            c.ms=r.ms;
+            c.episodes=r.detail?.episodes.length ?? 0;
+            c.ok=r.ok && c.episodes>0;
+            c.error=r.ok ? c.episodes ? undefined : '未提供分集' : r.error;
+          }
+        }));
         if (cancelled) return;
         setCandidates(matched);
         setPhase('done');
@@ -188,6 +179,9 @@ export function SwitchSourceModal({
     const bCurrent = isCurrentCandidate(b, currentSourceKey, currentVodId);
     if (aCurrent !== bCurrent) return aCurrent ? -1 : 1;
     if (a.ok !== b.ok) return a.ok ? -1 : 1;
+    const match = assessSwitch(currentDetail,currentLabel,b.result,b.detail).rank -
+      assessSwitch(currentDetail,currentLabel,a.result,a.detail).rank;
+    if (match) return match;
     const preference = Number(candidateKey(b) === preferred) - Number(candidateKey(a) === preferred);
     if (preference) return preference;
     if (priority === 'quality') {
@@ -197,7 +191,7 @@ export function SwitchSourceModal({
     const msA = a.ok ? a.ms ?? 99_999 : 99_999;
     const msB = b.ok ? b.ms ?? 99_999 : 99_999;
     return msA - msB;
-  }), [candidates, currentSourceKey, currentVodId, preferred, priority, qualities]);
+  }), [candidates, currentSourceKey, currentVodId, preferred, priority, qualities,currentDetail,currentLabel]);
 
   /**
    * 面板展示的源：优先用户点过的那个；还没点过时先落到「第一个可切换的源」——
@@ -251,7 +245,7 @@ export function SwitchSourceModal({
       setCandidates((prev) =>
         prev.map((x) =>
           candidateKey(x) === key
-            ? { ...x, ok: r.ok, ms: r.ms, detail: r.detail, episodes: r.detail?.episodes.length ?? 0, error: r.ok ? undefined : r.error }
+            ? { ...x, ok: r.ok && !!r.detail?.episodes.length, ms: r.ms, detail: r.detail, episodes: r.detail?.episodes.length ?? 0, error: r.ok ? undefined : r.error }
             : x
         )
       );
@@ -265,12 +259,13 @@ export function SwitchSourceModal({
     }
   };
 
+  const assessment=selected && assessSwitch(currentDetail,currentLabel,selected.result,selected.detail);
   const targetIndex = target?.key === selectedCandidateKey ? target.index :
-    selected?.episodes === 1 ? 0 : -1;
+    selected?.episodes === 1 ? 0 : assessment?.index ?? -1;
   const switchTo = async (c: Candidate, sameCut: boolean) => {
     const url = c.detail?.episodes?.[targetIndex];
     if (!url || !c.detail || busy) return;
-    if (c.detail) client.setQueryData(['detail', c.source.key, c.result.vodId, c.source.url], c.detail);
+
     setBusy(true);
     setProblem('');
     try {
@@ -325,8 +320,8 @@ export function SwitchSourceModal({
               {phase === 'searching'
                 ? '正在搜索各资源...'
                 : phase === 'testing'
-                  ? '正在测试各资源速率...'
-                  : `共 ${sorted.length} 个来源 · ${sorted.filter((c) => c.ok).length} 个可用`}
+                  ? '正在读取剧集详情...'
+                  : `共 ${sorted.length} 个条目 · ${sorted.filter((c) => c.ok).length} 个已读取详情，切换时验证播放`}
             </p>
             {phase === 'done' && progress.total > 0 && (
               <p className="text-xs text-faint tabular-nums mt-0.5">
@@ -349,7 +344,7 @@ export function SwitchSourceModal({
         {/* 内容区独占剩余高度并自己滚动：标题与拖拽条始终可见，不随内容滚走 */}
         <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden scrollbar-thin">
         {phase !== 'done' ? (
-          <LoadingState label={phase === 'searching' ? '搜索各资源中...' : '测速中...'} />
+          <LoadingState label={phase === 'searching' ? '搜索各资源中...' : '正在读取详情...'} />
         ) : sorted.length === 0 ? (
           <EmptyState variant="plain" title="其他点播源未找到同名资源" />
         ) : (
@@ -383,6 +378,7 @@ export function SwitchSourceModal({
                       onClick={() => { setSelectedKey(key); setProblem(''); }}
                     >
                       <span className="max-w-[8rem] truncate font-medium">{c.source.name}</span>
+                      <span>{c.detail?.videoInfo.year || c.result.year} {c.detail?.videoInfo.typeName || c.result.typeName} {c.episodes ? c.episodes+'集' : ''}</span>
                       {key === preferred && <span>上次手选</span>}
                       {isCurrent && <span className="text-[10px] opacity-80">当前</span>}
                       {qLabel && <span className="text-[10px] tabular-nums opacity-70">{qLabel}</span>}
@@ -390,9 +386,9 @@ export function SwitchSourceModal({
                         <span
                           className={cn(
                             'w-1.5 h-1.5 rounded-full shrink-0',
-                            (c.ms ?? 0) > 2000 ? 'bg-warning-solid' : 'bg-success-solid'
+                            (c.ms ?? 0) > 2000 ? 'bg-warning-solid' : 'bg-neutral-400'
                           )}
-                          title={`${c.ms}ms`}
+                          title={`详情响应 ${c.ms}ms，尚未验证播放`}
                         />
                       ) : (
                         <span className="text-[10px] text-danger">失败</span>
@@ -442,19 +438,19 @@ export function SwitchSourceModal({
                       </h3>
                       <QualityBadge entry={qualities[qKey]} loading={probing[qKey]} onRetry={() => retry([c.result])} />
                       {isCurrent && (
-                        <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-accent/15 text-accent">播放中</span>
+                        <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-accent/15 text-accent">当前源</span>
                       )}
                     </div>
                     <div className="mt-2 grid grid-cols-2 gap-2 sm:max-w-[16rem]">
                       <div className="rounded-md bg-chip px-2 py-1.5">
-                        <div className="text-[10px] text-faint">速度</div>
+                        <div className="text-[10px] text-faint">详情响应</div>
                         <div
                           className={cn(
                             'text-xs font-medium tabular-nums',
-                            !c.ok ? 'text-danger' : (c.ms ?? 0) > 2000 ? 'text-warning' : 'text-success'
+                            !c.ok ? 'text-danger' : (c.ms ?? 0) > 2000 ? 'text-warning' : 'text-content'
                           )}
                         >
-                          {c.ok ? `${c.ms}ms` : '不可用'}
+                          {isCurrent ? '当前源' : c.ok ? `${c.ms}ms · 待试播` : '读取失败'}
                         </div>
                       </div>
                       <div className="rounded-md bg-chip px-2 py-1.5">
@@ -470,7 +466,10 @@ export function SwitchSourceModal({
                       ) : (
                         <>
                           <div className="w-full text-xs text-muted">
-                            {c.result.name} · {c.result.year || '年份未知'} · {c.result.typeName || '类型未知'}
+                            {c.result.name} · {c.detail?.videoInfo.year || c.result.year || '年份未知'} · {c.detail?.videoInfo.typeName || c.result.typeName || '类型未知'}
+                            {c.detail?.videoInfo.director && ' · '+c.detail.videoInfo.director}
+                            {c.detail?.videoInfo.remarks && ' · '+c.detail.videoInfo.remarks}
+                            {assessment?.rank===0 && <p>作品或版本不一致，仅可独立播放</p>}
                             {(c.episodes ?? 0) > 1 && <label className="block mt-2">
                               当前为 {currentLabel}，请核对新源顺序
                               <select className="bg-chip p-1 ml-2 rounded" disabled={busy} value={targetIndex}
@@ -480,8 +479,8 @@ export function SwitchSourceModal({
                               </select>
                             </label>}
                           </div>
-                          <button type="button" className="btn-primary btn-sm" disabled={busy || targetIndex < 0} onClick={() => void switchTo(c, true)}>
-                            {busy ? '正在准备…' : '确认同集、同剪辑和时间轴，关联并接续播放'}
+                          <button type="button" className="btn-primary btn-sm" disabled={busy || targetIndex < 0 || assessment?.rank===0} onClick={() => void switchTo(c, true)}>
+                            {busy ? '正在准备…' : assessment?.index===targetIndex && targetIndex>=0 ? '同版接续播放' : '确认同集、同剪辑和时间轴，关联并接续播放'}
                           </button>
                           <button type="button" className="btn-ghost btn-sm" disabled={busy || targetIndex < 0} onClick={() => void switchTo(c, false)}>
                             独立播放
@@ -498,7 +497,7 @@ export function SwitchSourceModal({
                           disabled={retestingKey === key}
                           onClick={() => void retest(c)}
                         >
-                          {retestingKey === key ? '重测中...' : '重新测速'}
+                          {retestingKey === key ? '重测中...' : '重新读取详情'}
                         </button>
                       )}
                     </div>

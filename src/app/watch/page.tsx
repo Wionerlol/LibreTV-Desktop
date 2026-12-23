@@ -18,6 +18,7 @@ const PlayerShell = dynamic(() => import('@/components/player-shell').then((m) =
 import { EmptyState, LoadingState, Spinner } from '@/components/states';
 import { SwitchSourceModal } from '@/components/switch-source';
 import { ResumeChoice } from '@/components/resume-choice';
+import { WatchMarks } from '@/components/watch-marks';
 import { verifiedDownloadInput } from '@/lib/download-selection';
 import { db } from '@/lib/db';
 import { LocalPlayer, type SavedDownload } from '@/components/download-local';
@@ -32,6 +33,7 @@ import { readLibrary } from '@/lib/library';
 import { SeasonLink, compatibleSwitch, episodeHref, inspectEpisodes, nextSeasonHref, playbackConflict, verifyTransition } from '@/components/season-link';
 import { atSeasonEnd, episodeLabel, episodeNavigation } from '@/lib/episode-label';
 import { useLiveQuery } from 'dexie-react-hooks';
+import { probeSwitch } from '@/components/switch-probe';
 import { decodePreview } from '@/components/player-preview';
 import { buildWatchUrl, cn, formatTime } from '@/lib/utils';
 import { canRecover, canRecoverStartup, failoverCandidates } from '@/lib/player-failover';
@@ -251,12 +253,21 @@ function WatchContent() {
     pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
-    const timeout = setTimeout(() => controller.abort(), 8000);
+    const switching = !!expectedEvidence;
+    let stage='读取详情';
+    let timeout = setTimeout(() => controller.abort(), 8000);
+    const budget=(name:string,ms:number)=>{
+      stage=name;
+      if(!switching)return;
+      clearTimeout(timeout);
+      timeout=setTimeout(()=>controller.abort(),ms);
+    };
     const original = video.current;
     try {
       const changed=()=>{throw new Error('季集或版本有变化，原进度已保留。请核对版本或独立试播。');};
       const inspect=async()=>{
         const checked=await verifyTransition(href,controller.signal);
+        controller.signal.throwIfAborted();
         if(!checked || (expectedEvidence && checked.evidence!==expectedEvidence && !(returning && sameConfirmedEpisode(expectedEvidence,checked.evidence))))return changed();
         if(sameCut){
           const candidate=checked.detail;
@@ -277,7 +288,8 @@ function WatchContent() {
         // verify the playing episode before carrying any of its information.
         if(current && (inSeries || sameCut && !recovery.current)){
           const active=await verifyTransition(from,controller.signal,inSeries ? checked.detail : undefined);
-          if(!active || active.evidence!==current.evidence ||
+          controller.signal.throwIfAborted();
+          if(!active || !sameConfirmedEpisode(current.evidence,active.evidence) ||
             active.revision!==mapping?.revisions[currentIndex])return changed();
           if(auto && inSeries){
             const step=episodeNavigation(checked.detail,active.index,bindings ?? []).next;
@@ -290,10 +302,15 @@ function WatchContent() {
       if(auto && !inSeries && (!verify || !await verify(before)))return changed();
       // Confirm a frame can be decoded before giving up the current player.
       const resumeAt = sameCut ? switchPosition(original) ?? previous ?? await getRestorePosition() : 0;
-      if (controller.signal.aborted) return false;
-      await decodePreview(target, resumeAt, controller.signal, store.adFilter);
+      controller.signal.throwIfAborted();
+      budget('目标播放',15000);
+      const duration=switching ? await probeSwitch(target,resumeAt,controller.signal,store.adFilter) : undefined;
+      if(!switching)await decodePreview(target, resumeAt, controller.signal, store.adFilter);
+      controller.signal.throwIfAborted();
       if (controller.signal.aborted || original !== video.current) return false;
+      budget('复核详情',8000);
       const after=await inspect();
+      if(duration!==undefined && sameCut && (switchPosition(original) ?? resumeAt)>=duration)return changed();
       if(after.evidence!==before.evidence || after.revision!==before.revision)return changed();
       if (controller.signal.aborted || original !== video.current || pending.current!==controller)return false;
       if (verify && !await verify(after)) {
@@ -305,7 +322,7 @@ function WatchContent() {
       if (auto) triedRecovery.current = false;
       const position = switchPosition(original);
       point.current = { url: target, origin:after.origin, evidence:after.evidence, position: sameCut ? position ?? resumeAt : previous,
-        paused: !auto && !!original?.paused && !original.ended && !original.error && (sameCut || original.readyState >= 2) };
+        paused: !auto && !(switching && !returning && params.get('mode')==='trial') && !!original?.paused && !original.ended && !original.error && (sameCut || original.readyState >= 2) };
       if (!auto && currentUrl && current && position !== undefined) {
         const back = new URLSearchParams(searchParams.toString());
         back.set('url', currentUrl);
@@ -333,7 +350,11 @@ function WatchContent() {
         setFeedback(error.message);
         return false;
       }
-      if (!auto) throw new Error('目标未能核验或解码，已保留原播放。可重试或选择其他来源。');
+      if (!auto) {
+        const reason=stage==='目标播放' && error instanceof Error ? error.message :
+          controller.signal.aborted || error instanceof Error && error.name==='TimeoutError' ? stage+'超时' : stage+'失败';
+        throw new Error(reason+'，已保留原播放。可重试或选择其他来源。');
+      }
       setFeedback('下集暂时无法播放，请手动选集或换源');
       return false;
     } finally {
@@ -565,7 +586,7 @@ function WatchContent() {
       <button className="ml-3" onClick={() => suggest(undefined)}>保持原源</button>
     </div>}
     {panel === 'source' && (
-      <SwitchSourceModal currentTitle={videoTitle} currentSourceKey={sourceKey} currentVodId={vodId}
+      <SwitchSourceModal currentDetail={detail} currentTitle={detail?.videoInfo.title || videoTitle} currentSourceKey={sourceKey} currentVodId={vodId}
         currentLabel={saved ? episodeLabel(saved.episodeIndex, saved.episodeLabel, saved.binding) : labelAt(currentIndex)} onClose={close} onSwitch={async (href, sameCut, to, evidence) => {
           href+='&origin='+to;
           if (!sameCut) return prepare(href+'&mode=trial',false,false,undefined,undefined,evidence);
@@ -631,6 +652,9 @@ function WatchContent() {
           </div>
           {mode==='trial' && <span className="text-sm text-faint">独立试播 · 不更新续播</span>}
           <div className="ml-auto flex items-center gap-2">
+            {mode!=='trial' && currentUrl && current && detail && items && bindings && bindings[currentIndex]!==null &&
+              <WatchMarks key={current.origin} sourceKey={sourceKey} vodId={vodId} title={videoTitle}
+                detail={detail} items={items} bindings={bindings} index={currentIndex}/>}
             <button
               className="btn-ghost btn-sm"
               onClick={download}

@@ -194,6 +194,7 @@ export function PlayerShell({
     restoreCleanupRef.current?.();
     restoreCleanupRef.current = null;
     const rate = video.playbackRate;
+    video.defaultPlaybackRate = rate;
     const wasPlaying = !video.paused;
     const previous = restoredRef.current ? video.currentTime : undefined;
     const resumePaused = restoredRef.current ? !wasPlaying : propsRef.current.pausedOnLoad;
@@ -339,6 +340,9 @@ export function PlayerShell({
       detachViewing.current?.();
       detachViewing.current = null;
       recoveryRef.current?.dispose();
+      const activeVideo = artRef.current?.video;
+      // load() resets playbackRate even when we retain the same player.
+      if (activeVideo) activeVideo.defaultPlaybackRate = activeVideo.playbackRate;
       hlsRef.current?.destroy();
       hlsRef.current = null;
       currentMediaUrlRef.current = '';

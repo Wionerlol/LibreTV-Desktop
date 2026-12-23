@@ -21,6 +21,7 @@ interface BangumiSubject {
   id?: number;
   name?: string;
   name_cn?: string;
+  infobox?: { key?: string; value?: string | { v?: string }[] }[];
   images?: { large?: string; common?: string; medium?: string; small?: string; grid?: string };
   rating?: { score?: number; total?: number };
   air_date?: string;
@@ -34,7 +35,14 @@ interface BangumiCalendarDay {
 
 /** 单条 subject → DoubanItem；缺标题或封面的条目视为脏数据丢弃 */
 export function subjectToItem(subject: BangumiSubject): DoubanItem | undefined {
-  const title = subject.name_cn || subject.name;
+  const originalTitle = typeof subject.name === 'string' ? subject.name.trim() : '';
+  const title = (typeof subject.name_cn === 'string' && subject.name_cn.trim()) || originalTitle;
+  // Only accept aliases explicitly attached to this subject. The calendar
+  // can omit infobox entirely. Do not guess translations from similar titles.
+  const field = Array.isArray(subject.infobox) ? subject.infobox.find(f=>f?.key==='别名')?.value : undefined;
+  const values = Array.isArray(field) ? field.slice(0,16).map(v=>v?.v) : [field];
+  const aliases = [...new Set(values.map(v=>typeof v==='string'?v.trim():'')
+    .filter(v=>v && v.length<=100 && v!==title && v!==originalTitle))].slice(0,2);
   const cover = subject.images?.large || subject.images?.common || subject.images?.medium;
   if (!subject.id || !title || !cover) return undefined;
   const score = subject.rating?.score;
@@ -47,6 +55,8 @@ export function subjectToItem(subject: BangumiSubject): DoubanItem | undefined {
     ...(typeof subject.summary === 'string' && subject.summary ? { summary: subject.summary.slice(0,2000) } : {}),
     id: String(subject.id),
     title,
+    ...(originalTitle && originalTitle!==title ? {originalTitle} : {}),
+    ...(aliases.length ? {aliases} : {}),
     cover,
     rating,
     ...(!rating && (score!==0 || !!votes) ? {ratingUnknown:true} : {}),

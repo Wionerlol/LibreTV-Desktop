@@ -247,10 +247,14 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
         <FollowReminder card={card} library={library}/>
         <button onClick={()=>save(data=>({...data,entries:{...data.entries,[card.batchKey!]:{...data.entries[card.batchKey!],ignored:card.latest}}}),true)}>忽略本次更新</button>
       </div>)}
+    {rows[0] && !rows[0].main && !rows[0].sustained && <p className="mb-4 text-sm text-muted">
+      短暂试看不改变首页续播，可在<button aria-label="打开观看历史" className="text-accent underline mx-1" onClick={()=>window.dispatchEvent(new Event('libretv:open-history'))}>观看历史</button>中回看。
+    </p>}
     {current.length>0 && <section className="mb-8">
       <div className="flex items-center gap-4 mb-4">
-        {others.length>0 && <h2 className="text-xl font-semibold">继续观看</h2>}
+        <h2 className="text-xl font-semibold">{others.length ? '继续观看' : '续播管理'}</h2>
         <button className="text-accent" onClick={()=>{setFilter('全部');all.current?.showModal();}}>查看全部续播</button>
+        <span className="text-xs text-muted">点开「更多」管理续播</span>
       </div>
       {others.length>0 && <div className="resume-grid one-row">{cards(others)}</div>}
       <dialog ref={all} className="w-11/12 max-w-6xl bg-surface rounded-xl p-5 text-content backdrop:bg-black/60 backdrop:backdrop-blur-md" onClick={e=>{if(e.target===all.current)all.current.close();}}>

@@ -10,6 +10,7 @@ import { readViewingState } from '@/lib/viewing';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { ratingOrder } from '@/lib/backup';
 import { api } from '@/lib/client-api';
+import { searchAnimeSources } from '@/lib/anime-search';
 import { readQuality, useAppStore, isSourceDisabled, isInDisabledSubscription, resolveSource } from '@/lib/store';
 import { buildWatchUrl, formatTime, validateSourceUrl } from '@/lib/utils';
 import {
@@ -462,8 +463,10 @@ function useCatalogPlayback(row:Work, checking=false) {
     !isInDisabledSubscription(store,k)).map(k => resolveSource(store,k))
     .filter(s => !!s && !(s.isAdult && store.yellowFilter) && validateSourceUrl(s.url)).filter((s): s is NonNullable<typeof s> => !!s);
   const search = useQuery({
-    queryKey: ['catalog-match',row.key,sources.map(s => [s.key,s.url]),store.yellowFilter],
-    queryFn: ({ signal }) => api.search(row.title.slice(0,100),sources,store.yellowFilter,{signal}),
+    queryKey: ['catalog-match',row.key,row.title,row.originalTitle,row.aliases,sources.map(s => [s.key,s.url]),store.yellowFilter],
+    queryFn: ({ signal }) => row.provider==='Bangumi'
+      ? searchAnimeSources(row, title=>api.search(title,sources,store.yellowFilter,{signal}),signal)
+      : api.search(row.title.slice(0,100),sources,store.yellowFilter,{signal}),
     enabled: !!sources.length, staleTime: 60000, retry: false, refetchOnWindowFocus: false,
   });
   const candidates = search.data?.list ?? [];
@@ -565,7 +568,7 @@ function QuickPlay({row,open}:{row:Work;open:()=>void}) {
         </Link>)}
     </div>}
     {busy ? <span>正在查找片源…</span> : start<0 &&
-      <span>{!sources.length?'未启用片源':search.isError || detail.isError?'片源暂不可用':!chosen?'请确认片源':'请核对集数'}</span>}
+      <span>{!sources.length?'未启用片源':search.isError || detail.isError || (!search.data?.list.length && !!search.data?.failures?.length)?'片源暂不可用':!search.data?.list.length?'未找到匹配项':!chosen?'请确认片源':'请核对集数'}</span>}
     <button className="text-accent" onClick={open}>{row.isTv?'全部集数':'手选片源'}</button>
   </div>;
 }
@@ -614,6 +617,7 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
         <div className="space-y-4 flex-1 min-w-0 pr-7">
           <p className="text-xs font-medium">{row.provider} · {row.isTv===undefined ? '影视作品' : row.isTv ? '剧集 / 节目' : '电影'}</p>
           <h2 className="text-3xl font-bold break-words">{row.title}</h2>
+          {row.originalTitle && <p className="text-sm break-words">原名 · {row.originalTitle}</p>}
           <p>{[row.year,row.region,row.genre].filter(Boolean).join(' · ')}</p>
           {Object.entries(row.scores).map(([p,v]) => <p key={p}>{p} {v === null ? '暂无评分' : v ?? '评分待核实'} <RatingSource row={row} platform={p}/></p>)}
           {row.summary && <p className="text-sm">{row.summary}</p>}
@@ -627,6 +631,7 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
           </div>}
           <Actions row={row}/>
           <button className={chip} onClick={() => { close(); onSearch(row.title); }}>搜片源 ›</button>
+          {row.originalTitle && <button className={chip} onClick={() => { close(); onSearch(row.originalTitle!); }}>用原名搜片源 ›</button>}
         </div>
       </div>
       <div ref={selection} tabIndex={-1} className="rounded-xl bg-card/80 p-4 space-y-3 text-sm">
@@ -636,6 +641,7 @@ function WorkSheet({ row:base, close, onSearch,focusEpisodes,seasons,select }: D
           search.isError || (!candidates.length && !!search.data?.failures?.length) ?
             <button onClick={() => void search.refetch()}>片源查询未完成，重试</button> :
           !candidates.length ? <p>未找到匹配项，可手动搜片源。</p> : <>
+            {(!!search.data?.failures?.length || !!(search.data && 'incomplete' in search.data && search.data.incomplete)) && <button onClick={()=>void search.refetch()}>部分片源查询失败，重试</button>}
             {start>=0 && <Link prefetch={false} className="btn-primary inline-block" onClick={()=>remember(start)} href={href(start)}>
               {current && active>=0 ? '继续观看 · '+formatTime(current.playbackPosition) : '立即播放'}
               {row.isTv && ' · '+label(start)}

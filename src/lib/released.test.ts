@@ -1,5 +1,5 @@
 import {expect,it} from 'vitest';
-import {linkedSources,markReleased,releasedSeason,projectMarks} from './released';
+import {linkedSources,markReleased,releasedSeason,projectMarks,watchedThrough} from './released';
 import {associate,consolidate,emptyLibrary,sourceId} from './library';
 
 const refs=[1,2].map(n=>({sourceKey:'a',vodId:String(n),name:'星球 第'+n+'季'}));
@@ -61,4 +61,17 @@ it('keeps manual marks with unplayed numbers on address reuse, including a provi
   const restored=projectMarks(entry,markedSeason.origins,markedSeason.identities);
   expect(markedSeason.origins.map(o=>restored.episodeMarks?.[o])).toEqual([true,true]);
   expect(entry.episodeMarks?.[release.origins[2]]).toBeUndefined();
+});
+
+it('limits watch-page marks to verified earlier episodes in this season and cut',()=>{
+  const show=detail(2,4);
+  show.episodeInfo.push({label:'S01E01'});
+  show.episodes.push('https://example.invalid/S01E01');
+  expect(watchedThrough(show,2,[])).toEqual([4,3,2]);
+  expect(watchedThrough(show,0,[])).toEqual([]);
+  expect(watchedThrough(show,2,[undefined,undefined,undefined,null])).toEqual([]);
+  show.episodeInfo[3].label='S02E01';
+  expect(watchedThrough(show,2,[])).toEqual([]);
+  show.episodeInfo[3].label='S01E02';
+  expect(watchedThrough(show,2,[])).toEqual([]);
 });
