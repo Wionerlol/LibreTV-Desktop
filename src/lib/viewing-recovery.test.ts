@@ -315,3 +315,17 @@ it('still recognizes a pre-upgrade confirmation with the exact unpadded source l
   expect(await startViewing(target).restore()).toBe(1390);
   expect(await startViewing({...target,proof:{...target.proof,director:'乙'}}).restore()).toBe(0);
 });
+
+it('chains paused same-cut switches only through a verified intermediate address', async () => {
+  const a = media(8);
+  const b = {...a,sourceKey:'b'};
+  const c = {...a,sourceKey:'c'};
+  const [from,via,to] = await Promise.all([a,b,c].map(x=>viewingOrigin(x)));
+  await play(a,1390);
+  await linkEquivalent(from,via,b);
+  await expect(linkEquivalent(via,to,c,{...b,episodeLabel:'S02E08'})).rejects.toThrow();
+  await expect(linkEquivalent(via,to,c,b)).resolves.toBe(true);
+  await expect(linkEquivalent(via,from,a,b)).resolves.toBe(true);
+  expect(await startViewing(c).restore()).toBe(1390);
+  expect(await listViewings()).toHaveLength(1);
+});

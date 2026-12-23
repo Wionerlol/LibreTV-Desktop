@@ -364,7 +364,7 @@ export function resumeRows(rows: Viewing[], library: Library) {
     // Use the same anchored sequence as the home action. A manual mark on
     // the adjacent episode alone does not exhaust an existing season.
     const {skip,number}=homeSuccessor(row,entry,playing);
-    const target=skip.length && number ? (skip[0]===row.nextOrigin ? entry?.releasedOrigins?.[number-1] : undefined) : row.nextOrigin;
+    const target=skip.length && number && row.nextOrigin ? entry?.releasedOrigins?.[number-1] : row.nextOrigin;
     const next = target && row.binding !== null && row.totalEpisodes > 1 &&
       !(entry ? releaseWatched(entry,target,id=>finished.has(id)) : finished.has(target));
     const season=catalogSource(library,row);

@@ -406,9 +406,12 @@ export function applyCorrection(plan: Awaited<ReturnType<typeof previewCorrectio
 
 // A confirmed pair shares only this media timeline. Never invent a season,
 // episode or cut from a title, and never override a detached origin.
-export async function linkEquivalent(from: string, to: string, targetMedia: Pick<Input, 'title' | 'proof' | 'episodeLabel'>) {
+export async function linkEquivalent(from: string, to: string,
+  targetMedia: Pick<Input, 'title' | 'proof' | 'episodeLabel'>,
+  sourceMedia?: Pick<Input, 'title' | 'proof' | 'episodeLabel'>) {
   if (!validOrigin(from) || !validOrigin(to) || from === to) throw new Error('请核对来源');
   const [evidence] = await confirmationEvidence(targetMedia);
+  const sourceEvidence = sourceMedia ? await confirmationEvidence(sourceMedia) : [];
   await pendingWrites;
   return viewingDb.transaction('rw', viewingDb.rules, viewingDb.facts, async () => {
     const [a,b] = await viewingDb.rules.bulkGet([from,to]);
@@ -423,7 +426,11 @@ export async function linkEquivalent(from: string, to: string, targetMedia: Pick
       throw new Error('两个版本已有不同关联，请在历史中核对');
     }
     const rows = await listViewings();
-    const current = rows.find(r => r.origin === from);
+    // A paused intermediate source has no viewing fact. Reuse only its
+    // verified link to a surviving timeline, without inventing playback.
+    const current = rows.find(r => r.origin === from) ??
+      (left?.shared && a?.sourceState === 'confirmed-before-play' && !requiresOriginalRecord(a, sourceEvidence)
+        ? rows.find(r => r.timeline === left.shared?.key) : undefined);
     if (!current) throw new Error('请先播放当前分集后再确认同版');
     const beforePlay = !rows.some(row => row.origin === to);
     const proof = targetMedia.proof;

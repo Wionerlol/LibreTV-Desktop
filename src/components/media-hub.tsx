@@ -81,7 +81,7 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
       // A followed release can still be opened after the previous episode's
       // URL rotated. Validate the new successor without reviving the old URL.
       let i=target?.index ?? -1;
-      if(i<0 && index<0 && release && entry && (row.binding===undefined || row.binding==='auto')){
+      if(i<0 && index<0 && (release || row.nextOrigin) && entry && (row.binding===undefined || row.binding==='auto')){
         const published=entry.releasedOrigins ?? [];
         const position=published.findIndex(origin=>entry.releaseAliases?.[origin]===row.origin);
         const anchor=position>=0 ? origins.indexOf(published[position]) : -1;
@@ -95,7 +95,10 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
           if(origin===published[position+1] && number===position+2+skip.length)i=successor.index;
         }
       }
-      if (row.nextOrigin && origins[i] !== row.nextOrigin) return null;
+      // A verified release snapshot can project a watched mark onto a
+      // replacement URL. Never follow an old address now in another slot.
+      if (row.nextOrigin && origins[i] !== row.nextOrigin &&
+          (!skip.length || origins.includes(row.nextOrigin) || bindings[i] !== undefined && bindings[i] !== 'auto')) return null;
       // Recheck each marked release against the fresh detail. A changed
       // address, correction or gap must never permit an unchecked jump.
       for(const marked of skip){

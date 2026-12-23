@@ -74,6 +74,20 @@ it.each([false,true])('resumes at the first unmarked published episode, reversed
   entry.episodeMarks[origins[9]]=false;
   expect(resumeRows([row],fixture.library).ordered()).toEqual([row]);
 
+  for (const slot of [7,8]) {
+    const rotated=make(10);
+    const index=reversed?9-slot:slot;
+    rotated.episodes[index]='https://example.invalid/replacement.mp4';
+    const ids=await ordered(rotated);
+    fixture.library.entries[id]={...entry,releasedOrigins:ids,releaseAliases:{[ids[7]]:row.origin},
+      episodeMarks:{[ids[8]]:slot===8}};
+    fixture.detail.mockResolvedValue(rotated);
+    expect(resumeRows([row],fixture.library).ordered()).toEqual([row]);
+    render();
+    expect((await lookup())?.label).toContain(slot===8?'10':'9');
+  }
+  expect(fixture.decode).toHaveBeenCalledTimes(3);
+  fixture.library.entries[id]=entry;
   // Previously only eight episodes existed. Ignoring 9–10 suppresses reminders,
   // but cannot make 11 the next episode after 8 when both addresses rotate.
   fixture.rows=[{...row,totalEpisodes:8,nextOrigin:undefined}];
@@ -85,13 +99,13 @@ it.each([false,true])('resumes at the first unmarked published episode, reversed
   fixture.detail.mockResolvedValue(fresh);
   expect(render()).toContain('查找第9集片源');
   expect((await lookup())?.label).toContain('9');
-  expect(fixture.decode.mock.calls[1][0]).toContain('new-S03E09');
+  expect(fixture.decode.mock.calls[3][0]).toContain('new-S03E09');
   const changed=make(11,true);
   changed.episodes[reversed?2:8]='https://example.invalid/other.mp4';
   fixture.detail.mockResolvedValue(changed);
   expect(await lookup()).toBeNull();
   fixture.detail.mockResolvedValue({...fresh,videoInfo:{...fresh.videoInfo,title:title+' 导演剪辑版'}});
   expect(await lookup()).toBeNull();
-  expect(fixture.decode).toHaveBeenCalledTimes(2);
+  expect(fixture.decode).toHaveBeenCalledTimes(4);
   expect(fixture.rows[0].playbackPosition).toBe(2699);
 });

@@ -257,7 +257,7 @@ function WatchContent() {
       const changed=()=>{throw new Error('季集或版本有变化，原进度已保留。请核对版本或独立试播。');};
       const inspect=async()=>{
         const checked=await verifyTransition(href,controller.signal);
-        if(!checked || (expectedEvidence && checked.evidence!==expectedEvidence))return changed();
+        if(!checked || (expectedEvidence && checked.evidence!==expectedEvidence && !(returning && sameConfirmedEpisode(expectedEvidence,checked.evidence))))return changed();
         if(sameCut){
           const candidate=checked.detail;
           if(!compatibleSwitch({
@@ -581,7 +581,9 @@ function WatchContent() {
             const info = checked.detail.videoInfo;
             try {
               linked = await linkEquivalent(from,to,{title:info.title ?? '', proof:mediaProof(info),
-                episodeLabel:checked.detail.episodeInfo?.[checked.index]?.label});
+                episodeLabel:checked.detail.episodeInfo?.[checked.index]?.label}, detail && {
+                title:videoTitle, proof:mediaProof(detail.videoInfo), episodeLabel:detail.episodeInfo?.[currentIndex]?.label,
+              });
               return true;
             }
             catch { linkFailed = true; return false; }
