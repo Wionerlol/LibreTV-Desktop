@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { externalRatings, parseRatingIds, readBangumi, readMappings } from './external-ratings';
-import { fetchUpstreamJson, getCache } from './fetch-utils';
+import { fetchUpstreamJson, getCache, setCache } from './fetch-utils';
 
 vi.mock('./fetch-utils', () => ({fetchUpstreamJson:vi.fn(),getCache:vi.fn(),setCache:vi.fn()}));
 
@@ -69,4 +69,22 @@ it.each(['mapping','bangumi'])('discards expired zero-vote evidence on %s timeou
   expect(result.items[ids[0]]?.Bangumi).toBeUndefined();
   if(service==='bangumi')expect(result.items[ids[0]].IMDb?.value).toBe(8.4);
   expect(prior).toEqual({value:null,id:'311',at:123,votes:0});
+});
+
+it.each(['311','312'])('honors the latest mapping across consecutive provider and mapping outages (%s)',async bgm=>{
+  const prior={value:8.8,id:'311',at:123,votes:500};
+  const cache=new Map<string,unknown>([['last-external-rating:'+ids[0],{Bangumi:prior}]]);
+  vi.mocked(getCache).mockImplementation(key=>cache.get(key));
+  vi.mocked(setCache).mockImplementation((key,value)=>{ cache.set(key,value); });
+  const signal=new AbortController().signal;
+  vi.mocked(fetchUpstreamJson).mockResolvedValueOnce({results:{bindings:[{...row,bgm:{value:bgm}}]}})
+    .mockRejectedValueOnce(Error('provider timeout')).mockRejectedValueOnce(Error('mapping timeout'));
+  for(let i=0;i<2;i++){
+    const result=await externalRatings(ids,signal);
+    expect(result.partial).toBe(true);
+    expect(result.items[ids[0]]?.Bangumi).toEqual(bgm==='311'?{...prior,cached:true}:undefined);
+  }
+  vi.mocked(fetchUpstreamJson).mockResolvedValueOnce({results:{bindings:[{...row,bgm:{value:bgm}}]}})
+    .mockResolvedValueOnce({id:Number(bgm),type:2,rating:{score:7.5,total:100}});
+  expect((await externalRatings(ids,signal)).items[ids[0]].Bangumi).toMatchObject({id:bgm,value:7.5});
 });

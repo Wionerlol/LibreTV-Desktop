@@ -257,7 +257,7 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
           label: '撤销',
           onClick: () => {
             void db.history.add({
-              id: item.id,
+              id: item.id, confirmedEpisode: item.confirmedEpisode,
               sourceKey: item.sourceKey,
               sourceUrl: item.sourceUrl,
               vodId: item.vodId,

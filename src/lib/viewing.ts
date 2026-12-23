@@ -39,7 +39,7 @@ type Facts = HistoryEntry & {
 };
 export type Viewing = Facts & { main: boolean; timeline: string; sharedWork?: string; binding?: Target };
 type Revision = { id: string; target: Target; single: boolean; shared?: { key: string; work: string } };
-type Rule = { origin: string; revisions: Revision[] };
+type Rule = { origin: string; revisions: Revision[]; members?: string[] };
 
 export const viewingDb = new Dexie('libretv-viewing') as Dexie & {
   facts: EntityTable<Facts, 'id'>;
@@ -130,6 +130,7 @@ export async function resolveMediaOrigin(input:Input,rows?:Viewing[]) {
   }
   const compatible:string[]=[];
   const confirmed:string[]=[];
+  const direct=new Set<string>();
   let original=false;
   for(const [origin,group] of groups){
     const active=group.filter(r=>r.eligible || r.main);
@@ -138,10 +139,14 @@ export async function resolveMediaOrigin(input:Input,rows?:Viewing[]) {
     if(origin===address)original=true;
     if(!matchesHistory(anchors,input))continue;
     compatible.push(origin);
+    if(anchors.some(r=>mediaMatches({...r,binding:undefined},input)))direct.add(origin);
     // A short play during a metadata outage must not shadow either known edition.
     if(anchors.some(r=>(!input.proof?.director || r.proof?.director) &&
         (!input.proof?.year || r.proof?.year)))confirmed.push(origin);
   }
+  // A repaired label can also match a correction on a different record.
+  // Its own recorded source label takes precedence over that inferred match.
+  if(compatible.length>1 && direct.size===1)return [...direct][0];
   if(confirmed.length===1)return confirmed[0];
   if(compatible.length===1)return compatible[0];
   if(!original && !compatible.length)return address;
@@ -175,11 +180,19 @@ export function projectViewings(rows: Facts[], rules: Rule[]): Viewing[] {
   // incompatible facts onto a stable separate identity derived from their
   // first event, without rewriting raw addresses, positions or backups.
   const groups=new Map<string,{anchor:Facts;origin:string}[]>();
+  const members=new Map<string,string>();
+  for(const rule of rules)for(const id of rule.members ?? [])members.set(id,rule.origin);
   const projected=[...rows].sort((a,b)=>a.sequence-b.sequence).map(row=>{
     const group=groups.get(row.origin) ?? [];
-    const match=group.find(({anchor,origin})=>mediaMatches({...anchor,binding:bindings.get(origin)?.target},row));
-    const origin=match?.origin ?? (group.length ? row.origin.slice(0,32)+row.id.replaceAll('-','') : row.origin);
-    if(!match)group.push({anchor:row,origin});
+    const derived=row.origin.slice(0,32)+row.id.replaceAll('-','');
+    // Older backups have no member list, but their split rules already
+    // encode the first event ID. Respect that decision even after deletion.
+    const pinned=members.get(row.id) ?? (bindings.has(derived) ? derived : undefined);
+    const match=group.find(({anchor})=>mediaMatches(anchor,row)) ??
+      group.find(({anchor,origin})=>mediaMatches({...anchor,binding:bindings.get(origin)?.target},row));
+    const origin=pinned?.startsWith(row.origin.slice(0,32)) ? pinned :
+      match?.origin ?? (group.length ? derived : row.origin);
+    if(!group.some(item=>item.origin===origin))group.push({anchor:row,origin});
     groups.set(row.origin,group);
     return origin===row.origin ? row : {...row,origin,address:row.address ?? row.origin};
   });
@@ -267,6 +280,25 @@ export async function previewCorrection(origins: string[], target: Target, direc
   return { id: recordId(), changes };
 }
 
+// Freeze the identities exposed by a split, without editing the facts.
+// All events in the projected group survive deletion of its first event.
+async function rememberSplits(rows:Viewing[]) {
+  if(!rows.some(row=>row.address))return;
+  const raw=new Map((await viewingDb.facts.toArray()).map(row=>[row.id,row.origin]));
+  const groups=new Map<string,string[]>();
+  for(const row of rows){
+    if(raw.get(row.id)===row.origin)continue;
+    const ids=groups.get(row.origin) ?? [];
+    ids.push(row.id);
+    groups.set(row.origin,ids);
+  }
+  for(const [origin,ids] of groups){
+    const rule=await viewingDb.rules.get(origin) ?? {origin,revisions:[]};
+    const members=[...new Set([...(rule.members ?? []),...ids])];
+    if(members.length!==rule.members?.length)await viewingDb.rules.put({...rule,members});
+  }
+}
+
 export function applyCorrection(plan: Awaited<ReturnType<typeof previewCorrection>>) {
   return viewingDb.transaction('rw', viewingDb.rules, viewingDb.facts, async () => {
     const rows = await listViewings();
@@ -280,6 +312,7 @@ export function applyCorrection(plan: Awaited<ReturnType<typeof previewCorrectio
           row.origin!==c.aligned[i].origin || row.playbackPosition!==c.aligned[i].position))
         throw new Error('已预览的位置发生变化，请重新核对');
     }
+    await rememberSplits(rows);
     for (const c of plan.changes) {
       if (c.exception) continue;
       const rule = await viewingDb.rules.get(c.origin) ?? { origin: c.origin, revisions: [] };
@@ -328,7 +361,7 @@ export async function linkEquivalent(from: string, to: string) {
 }
 
 export function undoCorrection(id: string) {
-  return viewingDb.transaction('rw', viewingDb.rules, async () => {
+  return viewingDb.transaction('rw', viewingDb.rules, viewingDb.facts, async () => {
     let restored = 0;
     for (const rule of await viewingDb.rules.toArray()) {
       if (rule.revisions.at(-1)?.id !== id) continue;
@@ -337,6 +370,7 @@ export function undoCorrection(id: string) {
       await viewingDb.rules.put(rule);
       restored++;
     }
+    if(restored)await rememberSplits(await listViewings());
     return restored;
   });
 }
@@ -533,7 +567,9 @@ function validShared(value: NonNullable<Revision['shared']>) {
     return Array.isArray(pair) && pair.length === 2 && pair.every(safeText) && JSON.stringify(pair) === value.work;
   } catch { return false; }
 }
-const validRule = (rule: Rule) => validOrigin(rule?.origin) && only(rule, ['origin', 'revisions']) && Array.isArray(rule.revisions) &&
+const validRule = (rule: Rule) => validOrigin(rule?.origin) && only(rule, ['origin', 'revisions','members']) &&
+  (rule.members===undefined || Array.isArray(rule.members) && rule.members.every(uuid) &&
+    rule.members.some(id=>id.replaceAll('-','')===rule.origin.slice(32))) && Array.isArray(rule.revisions) &&
   rule.revisions.every(r => uuid(r?.id) && only(r, ['id', 'target', 'single','shared']) &&
     (r.shared === undefined || r.target === 'auto' && validShared(r.shared)) && typeof r.single === 'boolean' &&
     (r.target === 'auto' || r.target === null || validBinding(r.target) &&

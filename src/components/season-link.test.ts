@@ -233,3 +233,13 @@ it('rechecks both sides before carrying a position or returning to a previous ve
   expect(compatibleSwitch(from,{...from,proof:{cut:'导演剪辑版'}})).toBe(false);
   expect(compatibleSwitch(from,{...from,binding:null})).toBe(false);
 });
+
+it('scopes corrected legacy positions, history events and offline choices to one navigation',()=>{
+  const params=new URLSearchParams('source=a&id=1&index=0&origin=old&position=1390&legacy=1&generic=1&mode=trial&historyEvent=old&resumeEvent=old&intent=resume');
+  const next=new URL(episodeHref(params,1,'https://example.org/9','next'),'https://example.org');
+  for(const key of ['legacy','generic','historyEvent','resumeEvent','position','intent'])
+    expect(next.searchParams.has(key)).toBe(false);
+  expect(next.searchParams.get('origin')).toBe('next');
+  expect(next.searchParams.get('mode')).toBe('trial');
+  expect(params.get('legacy')).toBe('1');
+});

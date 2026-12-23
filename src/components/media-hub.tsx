@@ -11,7 +11,7 @@ import { api } from '@/lib/client-api';
 import { viewingDb, listViewings, type Viewing } from '@/lib/viewing';
 import { libraryCards, pendingUpdates } from './library-wall-model';
 import { atSeasonEnd, episodeLabel, episodeNumber, stepEpisode } from '@/lib/episode-label';
-import { recoverSeasonMarks, pinComplete, rowEntry, rowKey, playbackState, resumeRows, workKey } from '@/lib/library';
+import { recoverSeasonMarks, pinCaughtUp, pinComplete, rowEntry, rowKey, playbackState, resumeRows, workKey } from '@/lib/library';
 import { buildWatchUrl, formatTime } from '@/lib/utils';
 import { enabledSource, useAppStore, resolveSource } from '@/lib/store';
 import { FollowReminder, LibraryWall } from './library-wall';
@@ -41,9 +41,9 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
   const provider = useAppStore(s => resolveSource(s,row.sourceKey));
   const filter = useAppStore(s => s.adFilter);
   const entry=rowEntry(library,row);
-  const release=!playing && !!entry?.latest && entry.latest>(entry.ignored ?? 0) && !row.nextOrigin;
+  const release=!playing && !row.nextOrigin && Math.max(entry?.latest ?? 0,entry?.releasedOrigins?.length ?? 0)>(entry?.ignored ?? 0);
   const [requested,setRequested]=useState('');
-  const batch=JSON.stringify([row.id,row.sequence,entry?.latest,entry?.updated]);
+  const batch=JSON.stringify([row.id,row.sequence,entry?.latest,entry?.updated,entry?.releasedOrigins]);
   const nearEnd = (row.totalEpisodes > 1 || release) && row.duration > 0 &&
     (!playing || row.duration - row.playbackPosition <= Math.min(240, row.duration * 0.08));
   // Rule edits do not change a fact's sequence. Retire prepared links on
@@ -180,7 +180,7 @@ export function MediaHub({libraryPage}:{libraryPage:boolean}) {
   const playing = (r:Viewing)=>state(r, rowEntry(library,r)).playing;
   const pinRecord = rows.find(r=>r.main && workKey(r,library)===library.pin);
   const active = current.find(r=>workKey(r,library)===chosen);
-  const pinned = !active && library.pin && (!pinRecord || hero===pinRecord) && library.entries[library.pin];
+  const pinned = !active && library.pin && (!pinRecord ? !pinCaughtUp(rows,library) : hero===pinRecord) && library.entries[library.pin];
   const row = active ?? (!pinned || hero && workKey(hero,library)===library.pin ? hero : undefined);
   const feature = query.data?.[0];
   const title = row?.title || (pinned && pinned.title) || feature?.title;

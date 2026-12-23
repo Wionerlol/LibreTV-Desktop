@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
-import { emptyLibrary, sourceId, type Entry } from './library';
+import { resumeRows, workKey, emptyLibrary, sourceId, type Entry } from './library';
 import { releasedSeason } from './released';
-import { observeRelease, followChange, hasUpdate, numberedSeries, updateOrigins } from './follow';
+import { releaseSnapshot, observeRelease, followChange, hasUpdate, numberedSeries, updateOrigins } from './follow';
 import { viewingOrigin, type Viewing } from './viewing';
 
 const row = { title:'剧集', sourceKey:'a', vodId:'123', episodeIndex:1,
@@ -121,4 +121,27 @@ it('uses only verified regular episode identities after reloading or dismissing 
     async()=>[undefined,undefined,null],undefined,[saved])).rejects.toThrow();
   expect(await numberedSeries({...saved,proof:{director:'王甲'}},{
     ...initial,videoInfo:{...initial.videoInfo,director:'王乙'}})).toBeUndefined();
+});
+
+it('reprojects a pending batch after a URL rotation, without reissuing the notification',async()=>{
+  const notified={...entry,follow:true,observed:2,latest:3,updated:15,updateOrigins:['old']};
+  const regular=['one','two','replacement'];
+  const rotated=observeRelease(notified,regular,20);
+  expect(rotated).toMatchObject({updated:15,updateOrigins:['replacement']});
+  expect(await updateOrigins(row,notified,regular,false,regular)).toEqual(['replacement']);
+  expect(observeRelease(rotated,[...regular,'four'],30).updateOrigins).toEqual(['replacement','four']);
+  expect(await updateOrigins(row,notified,[],false,[...regular,'four'])).toEqual(['replacement','four']);
+});
+
+it('updates an unfollowed pin only from confirmed normal detail evidence',()=>{
+  const watched={...row,origin:'two',main:true,regularCount:2,watched:true};
+  const key=workKey(watched);
+  const data=(entry:Entry)=>({pin:key,entries:{[key]:entry},lists:[]});
+  const seen=releaseSnapshot({...entry,follow:false},['one','two'],false);
+  expect(resumeRows([watched],data(seen)).hero).toBeUndefined();
+  const fresh=releaseSnapshot(seen,['one','two','three'],false);
+  expect(fresh.follow).toBe(false);
+  expect(resumeRows([watched],data(fresh)).hero).toBe(watched);
+  expect(releaseSnapshot(fresh,['one','two'],true)).toBe(fresh);
+  expect(resumeRows([watched],data({...fresh,ignored:3})).hero).toBeUndefined();
 });

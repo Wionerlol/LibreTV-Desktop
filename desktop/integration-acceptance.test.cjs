@@ -79,3 +79,15 @@ test('batch acceptance picker is confined to the smoke profile and exercises can
   assert.equal(new Set(destinations).size,3);
   for(const file of destinations)assert.equal(path.dirname(path.dirname(file)),profile);
 });
+
+test('batch manifests serve distinct audited segment sequences', () => {
+  const { episodePlaylist } = require('./integration-acceptance.cjs');
+  const head = '#EXTM3U\n';
+  const segments = [0,1,2].map(n => '#EXTINF:2,\nclip-00'+n+'.ts\n');
+  const end = '#EXT-X-ENDLIST\n';
+  const source = Buffer.from(head+segments.join('')+end);
+  for (const count of [1,2]) {
+    assert.equal(episodePlaylist(source,count).toString(),head+segments.slice(0,count).join('')+end);
+  }
+  assert.throws(()=>episodePlaylist(Buffer.from(head),1));
+});

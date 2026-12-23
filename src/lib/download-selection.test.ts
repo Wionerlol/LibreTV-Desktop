@@ -1,7 +1,8 @@
 import { episodeLabel, episodeNavigation } from './episode-label';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import type { Viewing } from './viewing';
-import { sameDownload, downloadProgress, nextSelection, planDownloads, seasonSelection } from './download-selection';
+import * as ledger from './viewing';
+import { verifiedDownloadInput, sameDownload, downloadProgress, nextSelection, planDownloads, seasonSelection } from './download-selection';
 
 it('uses a fixed range even if a member is already saved or missing', () => {
   const episodes = Array.from({ length: 12 }, (_, i) => ({ title: String(i + 1), url: 'media-' + i }));
@@ -126,4 +127,25 @@ it('respects a confirmed repair within its original cut and no other season', ()
   expect(sameDownload(previous,fixed)).toBe(true);
   expect(sameDownload(previous,{...fixed,origin:{...fixed.origin,episodeLabel:'S02E09'}})).toBe(false);
   expect(sameDownload(previous,{...fixed,origin:{...fixed.origin,expectedTimeline:'cut-B'}})).toBe(false);
+});
+
+it('only accepts the selected file event on its current, non-detached timeline',async()=>{
+  const binding={work:'剧集',season:1,episode:8,cut:'导演版'};
+  const origin={sourceKey:'s',vodId:'v',title:'剧集',episodeIndex:7,totalEpisodes:8,episodeLabel:'S01E08',
+    expectedOrigin:'file-B',expectedTimeline:'file-B'};
+  const task={id:'download',url:'https://example.invalid/b.mp4',origin};
+  const key=ledger.timeline('file-B',binding);
+  const selected={...origin,origin:'file-B',timeline:key,localTaskId:'download',binding} as unknown as Viewing;
+  vi.spyOn(ledger,'resolveMediaOrigin').mockResolvedValue('file-B');
+  const lookup=vi.spyOn(ledger.viewingDb.rules,'get').mockResolvedValue({
+    origin:'file-B',revisions:[{id:'correction',target:binding,single:true}],
+  });
+  try{
+    expect(await verifiedDownloadInput(task)).toBeUndefined();
+    expect(await verifiedDownloadInput(task,selected)).toMatchObject({expectedOrigin:'file-B',expectedTimeline:key});
+    expect(await verifiedDownloadInput(task,{...selected,localTaskId:'other'})).toBeUndefined();
+    expect(await verifiedDownloadInput(task,{...selected,timeline:'file-B'})).toBeUndefined();
+    lookup.mockResolvedValue({origin:'file-B',revisions:[{id:'detach',target:null,single:true}]});
+    expect(await verifiedDownloadInput(task,selected)).toBeUndefined();
+  }finally{vi.restoreAllMocks();}
 });

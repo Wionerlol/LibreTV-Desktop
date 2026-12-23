@@ -76,9 +76,17 @@ export function hasUpdate(entry?: Entry) {
 // them changes row.totalEpisodes, so it cannot serve as the batch boundary.
 export async function updateOrigins(row: Viewing, entry: Entry, episodes: string[], reversed = false, regular?:string[]) {
   const start = previousCount(entry,row);
-  if ((regular ?? episodes).length <= start) return;
+  if(regular){
+    // These are verified contiguous regular episodes in episode order. Preserve
+    // the batch boundary, not the previous URLs, even if no new episode arrived.
+    const pending=hasUpdate(entry) ? entry.updateOrigins?.length ?? 0 : 0;
+    if(regular.length<start || regular.length===start && !pending)return;
+    const batch=regular.slice(Math.max(entry.ignored ?? 0,start-pending));
+    if(regular.length===start && batch.every((origin,i)=>entry.updateOrigins?.[i]===origin))return;
+    return batch;
+  }
+  if (episodes.length <= start) return;
   const origins = hasUpdate(entry) ? [...entry.updateOrigins ?? []] : [];
-  if(regular)return [...origins,...regular.slice(start)];
   for (let order = start; order < episodes.length; order++) {
     const index = reversed ? episodes.length-1-order : order;
     origins.push(await viewingOrigin({ ...row, episodeIndex: index, totalEpisodes: episodes.length,
@@ -93,8 +101,23 @@ export function observeRelease(entry:Entry,origins:string[],now:number) {
   if(!entry.follow || !origins.length)return entry;
   const previous=Math.max(entry.observed ?? 0,entry.latest ?? 0,entry.ignored ?? 0);
   if(!previous)return {...entry,observed:origins.length};
-  if(origins.length<=previous)return entry;
-  return {...entry,latest:origins.length,updated:now,updateOrigins:[
-    ...hasUpdate(entry) ? entry.updateOrigins ?? [] : [],...origins.slice(previous),
-  ]};
+  if(origins.length<previous)return entry;
+  const pending=hasUpdate(entry) ? entry.updateOrigins?.length ?? 0 : 0;
+  const updateOrigins=origins.slice(Math.max(entry.ignored ?? 0,previous-pending));
+  if(origins.length===previous){
+    if(!pending || updateOrigins.every((origin,i)=>entry.updateOrigins?.[i]===origin))return entry;
+    return {...entry,updateOrigins};
+  }
+  return {...entry,latest:origins.length,updated:now,updateOrigins};
+}
+
+
+// Normal detail visits can supply release evidence for a pin without
+// subscribing it or starting any additional network requests.
+export function releaseSnapshot(entry:Entry,origins:string[],ended:boolean) {
+  if(!origins.length || origins.length<Math.max(entry.releasedOrigins?.length ?? 0,entry.latest ?? 0,entry.ignored ?? 0,entry.observed ?? 0))return entry;
+  const endedOrigins=ended ? origins : undefined;
+  if(JSON.stringify(entry.releasedOrigins)===JSON.stringify(origins) &&
+     JSON.stringify(entry.endedOrigins)===JSON.stringify(endedOrigins))return entry;
+  return {...entry,releasedOrigins:origins,endedOrigins};
 }

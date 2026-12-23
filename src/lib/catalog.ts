@@ -29,7 +29,7 @@ export function asWork(item: DoubanItem, feed: Feed): Work {
   } };
 }
 
-type SubjectInfo = Pick<DoubanItem,'id'|'rating'|'ratingUnknown'|'retrieved'|'directors'|'cast'|'summary'|'year'|'region'|'genre'|'isTv'>;
+type SubjectInfo = Pick<DoubanItem,'id'|'votes'|'rating'|'ratingUnknown'|'retrieved'|'directors'|'cast'|'summary'|'year'|'region'|'genre'|'isTv'>;
 
 // The two endpoints have different cache lifetimes. Merge metadata separately
 // from the score, its observation time and votes. Never copy a list position
@@ -51,7 +51,7 @@ export function mergeSubject(row:Work, info?:SubjectInfo, failed=false):Work {
   const value = source.rating===undefined ? (source.ratingUnknown ? undefined : null) : Number(source.rating);
   return {...merged,failedAt:source===info && !failed ? undefined : row.failedAt,rating:source.rating,ratingUnknown:source.ratingUnknown,retrieved:source.retrieved,
     cachedRating:fallback || (source===row ? row.cachedRating : failed),
-    votes:source===row ? row.votes : undefined,scores:{...row.scores,豆瓣:value}};
+    votes:source.votes ?? (source===info && value===row.scores.豆瓣 ? row.votes : undefined),scores:{...row.scores,豆瓣:value}};
 }
 
 // React Query keeps the prior result on refetch failure. A historical numeric
@@ -114,6 +114,17 @@ export function compareScores(a: Scores, b: Scores, platform: Platform, asc: boo
 }
 
 export type Bookmark = { chart:number; index:string; top?:number; offset?:number; period?:string; neighbor?:string };
+
+// A refreshed row can leave a filtered chart even when rank and period
+// stay fixed. Keep the prior list until the user accepts the refresh.
+export function chartUpdatePending(visible:Work[],live:Work[]) {
+  return visible.length!==live.length || visible.some((row,i)=>{
+    const next=live[i];
+    return row.key!==next.key || row.period!==next.period || row.rank!==next.rank ||
+      row.scores[row.provider]!==next.scores[next.provider] ||
+      row.year!==next.year || row.genre!==next.genre || row.region!==next.region;
+  });
+}
 
 export function restoreChart(rows:Work[], bookmark:Bookmark) {
   const period = rows[0]?.period;

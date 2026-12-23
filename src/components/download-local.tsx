@@ -3,14 +3,14 @@
 import { useEffect, useRef, useState } from 'react';
 import type { DownloadTaskEntry } from '@/lib/db';
 import { getDesktopDownloadBridge } from '@/lib/desktop-download-target';
-import { startViewing } from '@/lib/viewing';
+import { startViewing, type Viewing } from '@/lib/viewing';
 import { verifiedDownloadInput, type DownloadOrigin } from '@/lib/download-selection';
 
 export type { DownloadOrigin } from '@/lib/download-selection';
 
 export type SavedDownload = DownloadTaskEntry & { origin?: DownloadOrigin };
 
-export function LocalPlayer({ task, onBack }: { task: SavedDownload; onBack: () => void }) {
+export function LocalPlayer({ task, selected, onBack }: { task: SavedDownload; selected?: Viewing; onBack: () => void }) {
   const video = useRef<HTMLVideoElement>(null);
   const [error, setError] = useState('');
   const [independent, setIndependent] = useState(false);
@@ -32,17 +32,26 @@ export function LocalPlayer({ task, onBack }: { task: SavedDownload; onBack: () 
         return;
       }
       if (stopped) return bridge.release?.(id);
-      const input = await verifiedDownloadInput(task);
+      const independent = selected?.sourceKey==='local';
+      const input = independent ? undefined : await verifiedDownloadInput(task,selected);
+      if (selected && (independent ? selected.vodId!==task.id : !input))
+        throw Error('所选位置已变化，请返回重新核对');
       if (stopped) return;
       setIndependent(!input);
       const session = startViewing({...(input ?? {
         sourceKey: 'local', vodId: task.id, title: task.title, mediaUrl: task.id, episodeIndex: 0, totalEpisodes: 1,
-      }),localTaskId:task.id});
+        expectedOrigin:selected?.origin, expectedTimeline:selected?.timeline,
+      }),localTaskId:task.id},'resume',selected?.id);
       const position = await session.restore();
+      if(selected && position!==selected.playbackPosition)throw Error('所选位置已变化，请返回重新核对');
       if (stopped) return;
       document.querySelectorAll('video').forEach(item => { if (item !== element) item.pause(); });
       element.onloadedmetadata = () => {
         if (stopped) return;
+        if(selected && position>=element.duration){
+          setError('所选位置超出本地文件时长，请返回核对版本');
+          return;
+        }
         if (position > 0 && position < element.duration) element.currentTime = position;
         detach = session.attach(element, () => setError('观看位置无法保存，请检查本地存储'));
         setReady(true);
@@ -67,7 +76,7 @@ export function LocalPlayer({ task, onBack }: { task: SavedDownload; onBack: () 
       element.load();
       if (id) void bridge.release?.(id).catch(() => {});
     };
-  }, [task, attempt]);
+  }, [task, selected, attempt]);
 
   return <section className="space-y-3">
     <button className="btn-ghost" onClick={onBack}>返回下载</button>

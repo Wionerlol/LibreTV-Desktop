@@ -119,4 +119,14 @@ describe('配置备份观看历史', () => {
     expect(fixture.settings.get(PERSIST_KEY)).toBe('现有设置');
     expect([...fixture.history.values()]).toEqual([modern]);
   });
+
+  it('keeps a confirmed legacy episode through export and import without replacing its source slot', async()=>{
+    const confirmedEpisode={origin:'a'.repeat(64),evidence:'[{},"第8集"]',label:'第8集'};
+    const row={...modern,confirmedEpisode,episodeIndex:0,playbackPosition:1390,duration:2700};
+    fixture.history.set(row.id,row);
+    const saved=await exportConfig();
+    fixture.history.clear();
+    await importConfig(saved);
+    expect(fixture.history.get(row.id)).toEqual(row);
+  });
 });

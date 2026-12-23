@@ -17,6 +17,8 @@ interface DoubanRawSubject {
   title: string;
   cover: string;
   rate?: unknown;
+  rank?: unknown;
+  rating_count?: unknown;
   summary?: string;
   url?: string;
 }
@@ -82,7 +84,8 @@ export async function fetchDoubanRecommend(
     title: s.title,
     cover: s.cover,
     ...(typeof s.summary==='string' && s.summary.trim() ? {summary:s.summary.trim().slice(0,2000)} : {}),
-    ...readDoubanRating(s.rate),
+    ...(typeof s.rank==='number' && Number.isSafeInteger(s.rank) && s.rank>0 ? {rank:s.rank} : {}),
+    ...readDoubanRating(s.rate,s.rating_count),
     retrieved: Date.now(),
     isTv: type === 'tv',
   }));
@@ -91,7 +94,7 @@ export async function fetchDoubanRecommend(
   return items;
 }
 
-type Subject = Pick<DoubanItem, 'id'|'year'|'region'|'genre'|'rating'|'isTv'|'directors'|'cast'|'summary'|'retrieved'|'ratingUnknown'>;
+type Subject = Pick<DoubanItem, 'id'|'votes'|'year'|'region'|'genre'|'rating'|'isTv'|'directors'|'cast'|'summary'|'retrieved'|'ratingUnknown'>;
 
 function yearOf(value: unknown) {
   const n = Number(value);
@@ -104,13 +107,14 @@ function names(value: unknown) {
 
 // List and subject responses share a scale and explicit missing-score markers.
 // Missing fields, invalid sentinels and malformed payloads are not proof of absence.
-export function readDoubanRating(value: unknown) {
+export function readDoubanRating(value: unknown, votes?:unknown) {
   const raw = typeof value==='string' ? value.trim() : value;
   const score = typeof raw==='number' ? raw :
     typeof raw==='string' && /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : undefined;
   const rating = score!==undefined && score>0 && score<=10 ? String(score) : undefined;
   const missing = score===0 || raw==='暂无评分' || raw==='' || raw===null;
-  return { rating, ratingUnknown: !rating && !missing };
+  return { rating, ratingUnknown: !rating && !missing,
+    ...(rating && typeof votes==='number' && Number.isSafeInteger(votes) && votes>0 ? {votes} : {}) };
 }
 
 export function readSubject(id: string, data: Record<string,unknown>): Subject {
@@ -121,7 +125,7 @@ export function readSubject(id: string, data: Record<string,unknown>): Subject {
     directors:names(data.directors), cast:names(data.actors),
     isTv:data.subtype === 'TV' ? true : data.subtype === 'Movie' ? false : undefined,
     ...(typeof data.summary==='string' && data.summary.trim() ? {summary:data.summary.trim().slice(0,2000)} : {}),
-    ...readDoubanRating(data.rate),
+    ...readDoubanRating(data.rate,data.rating_count),
     retrieved: Date.now(),
   };
 }

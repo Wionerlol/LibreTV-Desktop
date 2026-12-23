@@ -47,6 +47,16 @@ async function readContainedFile(folder, name, limit) {
   }
 }
 
+// Only split the hash-verified offline fixture. Different lengths reveal
+// swapped tasks even when the three titles and native receipts look correct.
+function episodePlaylist(bytes,count) {
+  const lines = bytes.toString('utf8').trim().split(/\r?\n/);
+  const first = lines.findIndex(line => line.startsWith('#EXTINF:'));
+  if (first < 0 || lines[first+6] !== '#EXT-X-ENDLIST' || ![1,2].includes(count))
+    throw new Error('Unexpected fixture playlist');
+  return Buffer.from([...lines.slice(0,first + count*2),'#EXT-X-ENDLIST',''].join('\n'));
+}
+
 async function prepareIntegrationFixtures(profile) {
   try {
     verifySmokeProfile(profile);
@@ -58,9 +68,11 @@ async function prepareIntegrationFixtures(profile) {
       return [name, bytes];
     }));
     const files = Object.fromEntries(entries.filter(Boolean));
-    // Distinct episode URLs, identical audited test bytes. Never serve an arbitrary path.
+
     if (files['clip.m3u8']) {
-      for (const number of [9,10,11]) files['episode-' + number + '.m3u8'] = files['clip.m3u8'];
+      files['episode-9.m3u8'] = episodePlaylist(files['clip.m3u8'],2);
+      files['episode-10.m3u8'] = episodePlaylist(files['clip.m3u8'],1);
+      files['episode-11.m3u8'] = files['clip.m3u8'];
     }
     const names = Object.keys(checkedFixtures).filter((name) => name !== 'sources.json');
     return {
@@ -334,30 +346,38 @@ async function rendererBusiness({ sourceList, media, playlistURL, phase, origin,
         if ((await fetch('/api/detail?id=offline-check')).status !== 503)
           throw new Error('未确认测试包已阻断在线接口');
         window.dispatchEvent(new CustomEvent('libretv:show-download-manager'));
-        const card = await eventually(() => Array.from(document.querySelectorAll('.card')).find(item =>
-          item.textContent.includes(episodeTitle(8)) && button('本地播放', item)));
-        const group = card.closest('details');
-        if (group && !group.open) group.querySelector('summary').click();
-        button('本地播放', card).click();
-        const video = await eventually(() => document.querySelector('video[src^="/api/local-download/"]'));
-        await eventually(() => {
-          if (video.error) throw new Error('本地视频错误 ' + video.error.code);
-          return video.readyState >= 2 && video.duration > 0;
-        }, 12000);
-        video.muted = true;
-        await video.play();
-        const start = video.currentTime;
-        await eventually(() => video.currentTime > start + 0.1);
-        video.pause();
-        const target = video.duration * 0.5;
-        video.currentTime = target;
-        await eventually(() => !video.seeking && Math.abs(video.currentTime - target) < 0.15);
-        const frames = video.getVideoPlaybackQuality().totalVideoFrames;
-        if (!video.videoWidth || !frames || !video.currentSrc.startsWith(origin + '/api/local-download/')) {
-          throw new Error('没有本地视频帧');
+        const decoded = [];
+        for (const number of previous.batch ? [8,9,10] : [8]) {
+          const card = await eventually(() => Array.from(document.querySelectorAll('.card')).find(item =>
+            item.textContent.includes(episodeTitle(number)) && button('本地播放', item)));
+          const group = card.closest('details');
+          if (group && !group.open) group.querySelector('summary').click();
+          button('本地播放', card).click();
+          const video = await eventually(() => document.querySelector('video[src^="/api/local-download/"]'));
+          await eventually(() => {
+            if (video.error) throw new Error('本地视频错误 ' + video.error.code);
+            return video.readyState >= 2 && video.duration > 0;
+          }, 12000);
+          video.muted = true;
+          await video.play();
+          const start = video.currentTime;
+          await eventually(() => video.currentTime > start + 0.1);
+          video.pause();
+          const target = video.duration * 0.5;
+          video.currentTime = target;
+          await eventually(() => !video.seeking && Math.abs(video.currentTime - target) < 0.15);
+          const frames = video.getVideoPlaybackQuality().totalVideoFrames;
+          if (!video.videoWidth || !frames || !video.currentSrc.startsWith(origin + '/api/local-download/')) {
+            throw new Error('没有本地视频帧');
+          }
+          const duration = video.duration;
+          button('返回下载').click();
+          if (Math.abs(duration - (11-number)*2) > 0.35)
+            throw new Error('Local playback duration does not identify the selected episode');
+          await eventually(()=>!document.querySelector('video[src^="/api/local-download/"]'));
+          decoded.push({number, frames, target, duration});
         }
-        button('返回下载').click();
-        return { frames, target };
+        return { frames:decoded[0].frames, target:decoded[0].target, decoded };
       }, 'PASS', '重启时隔离外部请求及在线 API，下载页本地视频解码、计时和定位。未断开主机网络。');
     }
     if (previous.presets) {
@@ -990,6 +1010,8 @@ async function observeBusiness(window, log, { profile, phase, origin, fixture })
       if (observed.observed.batch) {
         const extra = await Promise.all(['nine.mp4','ten.mp4'].map(name => inspectDownload(profile,name)));
         if (!output || extra.some(file => !file)) throw new Error('Missing batch output');
+        if (new Set([output,...extra].map(file=>file.sha256)).size !== 3)
+          throw new Error('Batch download content not distinct');
         observed.observed.extraHashes = extra.map(file => file.sha256);
         const batch = observed.checks.find(check => check.name === 'batch-download');
         if (batch?.status === 'PASS') Object.assign(batch.metrics, {
@@ -1029,4 +1051,4 @@ async function observeBusiness(window, log, { profile, phase, origin, fixture })
   for (const check of observed.checks) log('integration-check', check);
 }
 
-module.exports = { verifyPackagedRoutes, createIntegrationSaveDialog, observeBusiness, prepareIntegrationFixtures, serveIntegrationMedia };
+module.exports = { episodePlaylist, verifyPackagedRoutes, createIntegrationSaveDialog, observeBusiness, prepareIntegrationFixtures, serveIntegrationMedia };

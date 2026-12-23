@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { asWork, cachedWork, charts, matchRating, mergeSubject, uniqueWorks, withRatings } from './catalog';
+import { asWork, cachedWork, charts, chartUpdatePending, matchRating, mergeSubject, uniqueWorks, withRatings } from './catalog';
 import { readDoubanRating, readSubject } from './douban';
 import { subjectToItem } from './bangumi';
 
@@ -99,4 +99,23 @@ it('keeps the original chart rank and summary during metadata enrichment',()=>{
   expect(mergeSubject(item,detail('7.8',2))).toMatchObject({rank:37,summary:'列表简介'});
   const subject=readSubject(item.id,{id:item.id,summary:'  详情简介  ',rate:'7.8'});
   expect(mergeSubject(item,subject)).toMatchObject({rank:37,summary:'详情简介'});
+});
+
+it('keeps counts when the same subject confirms the same score, and prefers newer counts',()=>{
+  const list={...row('8.2',1),votes:256};
+  expect(mergeSubject(list,detail('8.2',2)).votes).toBe(256);
+  expect(mergeSubject(list,{...readSubject('123',{id:'123',rate:'8.2',rating_count:270}),retrieved:2}).votes).toBe(270);
+  expect(mergeSubject(list,detail('7.8',2)).votes).toBeUndefined();
+});
+
+it('holds same-order background updates that affect chart membership until confirmed',()=>{
+  const rows=Array.from({length:50},(_,i)=>({...row('8.2',1),key:'豆瓣/'+(i+1),rank:i+1,period:'第13周'}));
+  const fresh=rows.map(r=>({...r,retrieved:2}));
+  expect(chartUpdatePending(rows,fresh)).toBe(false);
+  fresh[36]={...fresh[36],rating:'7.8',scores:{豆瓣:7.8}};
+  const held=chartUpdatePending(rows,fresh)?rows:fresh;
+  const included=(r:typeof rows[number])=>matchRating(r.scores,filter).status==='included';
+  expect(held.filter(included)).toHaveLength(50);
+  expect(fresh.filter(included)).toHaveLength(49);
+  expect(chartUpdatePending(fresh,fresh)).toBe(false);
 });

@@ -18,7 +18,8 @@ import { enqueueDownload } from './download-manager';
 import { inspectEpisodes, playbackConflict } from './season-link';
 import { listViewings, viewingDb, mediaProof, type Viewing } from '@/lib/viewing';
 import { followStatus, retryFollow } from '@/lib/follow-status';
-import { markIdentities, markReleased, projectMarks, type Released } from '@/lib/released';
+import { confirmedEnded, releaseSnapshot } from '@/lib/follow';
+import { markIdentities, markReleased, projectMarks, releasedSeason, type Released } from '@/lib/released';
 import { releasedSeries } from './released-series';
 import { canonicalKey, seasonKey, rowKey, rowEntry, sourceId } from '@/lib/library';
 import { WorkActions, useLibrary } from './library-actions';
@@ -263,11 +264,23 @@ function EpisodeList({ item, detail, reversed, reverse, copyLinks, close }: {
           return origin && row.main ? [{...row, origin}] : [];
         });
         setData({ origins, identities, trial, rows: relevant, bindings:bindings.map((value,i)=>trial[i]?undefined:value) });
+        // A pinned but unfollowed series only learns about releases from
+        // details the user already opened. Never initiate a background poll.
+        const ref=sourceId({sourceKey,vodId});
+        const key=seasonKey(library,ref);
+        const entry=library.entries[key];
+        if(!entry || entry.follow || !series || canonicalKey(library,key)!==library.pin || trial.some(Boolean))return;
+        const released=await releasedSeason(library,ref,detail,async()=>bindings,undefined,rows).catch(()=>undefined);
+        if(!released || !active)return;
+        const end=confirmedEnded(detail.videoInfo.remarks,released.origins.length);
+        const updated=releaseSnapshot(projectMarks(entry,released.origins,released.identities),released.origins,end);
+        if(updated!==entry)save(data=>data.pin===library.pin && JSON.stringify(data.entries[key])===JSON.stringify(entry) &&
+          JSON.stringify(data.sources)===JSON.stringify(library.sources) ? {...data,entries:{...data.entries,[key]:updated}} : data);
       }
     }
     void read().catch(() => { if (active) setFailed(true); });
     return () => { active = false; };
-  }, [sourceKey, title, vodId, detail, library]);
+  }, [sourceKey, title, vodId, detail, library, series, save]);
 
   const last = data?.rows.find(row => row.main);
   const bindingAt = (i: number) => data?.bindings[i];

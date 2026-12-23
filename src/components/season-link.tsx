@@ -80,7 +80,7 @@ export function compatibleSwitch(from:SwitchEvidence,to:SwitchEvidence) {
 export function episodeHref(params:URLSearchParams,index:number,url:string,origin:string) {
   const sp=new URLSearchParams(params);
   const trial=(sp.get('mode') || sp.get('intent'))==='trial';
-  for (const key of ['position','mode','resumeEvent','intent'])sp.delete(key);
+  for (const key of ['position','mode','resumeEvent','intent','legacy','generic','historyEvent'])sp.delete(key);
   if(trial)sp.set('mode','trial');
   sp.set('index',String(index));
   sp.set('url',url);

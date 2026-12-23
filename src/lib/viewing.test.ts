@@ -8,6 +8,7 @@ vi.mock('dexie', () => {
   class Table {
     rows = new Map();
     get(key: string) { return structuredClone(this.rows.get(key)); }
+    delete(key: string) { this.rows.delete(key); }
     bulkGet(keys: string[]) { return keys.map(k => this.get(k)); }
     put(row: { id?: string; origin: string }) { this.rows.set(row.id ?? row.origin, structuredClone(row)); }
     add(row: { id?: string; origin: string }) { this.put(row); }
@@ -390,4 +391,66 @@ it('isolates reversed same-number seasons and a third cut across correction, rei
   await undoCorrection(plan.id);
   expect(await read()).toEqual(times);
   expect((await exportViewing()).facts).toEqual(old.facts);
+});
+
+it.each(['delete old','rebind old','change old','delete first repaired','rebind without detaching'])(
+  'preserves each projected identity after %s and a backup roundtrip',async operation=>{
+    const old={...input,episodeLabel:'S01E03'};
+    const repaired={...input,episodeLabel:'S01E08'};
+    const target={work:'晴空',season:1,episode:8,cut:'原版'};
+    await play(1390,'rewatch',old).detach();
+    const [three]=await listViewings();
+    const link=await previewCorrection([three.origin],target);
+    await applyCorrection(link);
+    await play(1950,'rewatch',repaired).detach();
+    await play(2100,'rewatch',repaired).detach();
+    await undoCorrection(link.id);
+    const [eight,firstEight]=await listViewings();
+    expect(eight.origin).not.toBe(three.origin);
+    const detach=operation!=='rebind without detaching';
+    if(detach)await applyCorrection(await previewCorrection([eight.origin],null));
+    if(operation==='delete old')await viewingDb.facts.delete(three.id);
+    else if(operation==='delete first repaired')await viewingDb.facts.delete(firstEight.id);
+    else {
+      const edit=await previewCorrection([three.origin],{...target,episode:operation==='change old'?4:8});
+      expect(edit.changes).toMatchObject([{records:1,positions:[1390],aligned:[]}]);
+      await applyCorrection(edit);
+    }
+    async function check(){
+      const row=(await listViewings()).find(r=>r.id===eight.id)!;
+      expect(row.origin).toBe(eight.origin);
+      expect(row.binding).toBe(detach?null:undefined);
+      expect(await startViewing(repaired).restore()).toBe(2100);
+      expect(await startViewing(old).restore()).toBe(operation==='delete old'?0:1390);
+    }
+    await check();
+    const snapshot=await exportViewing();
+    expect(snapshot.omitted).toBe(0);
+    await viewingDb.facts.clear();
+    await viewingDb.rules.clear();
+    expect((await restoreViewing(snapshot,false)).invalid).toBe(0);
+    await check();
+  }
+);
+
+it('honors a legacy split rule without members even after removal of the old address owner',async()=>{
+  const old={...input,episodeLabel:'S01E03'};
+  const repaired={...input,episodeLabel:'S01E08'};
+  await play(1390,'rewatch',old).detach();
+  const [three]=await listViewings();
+  const link=await previewCorrection([three.origin],{work:'晴空',season:1,episode:8,cut:'原版'});
+  await applyCorrection(link);
+  await play(2100,'rewatch',repaired).detach();
+  await undoCorrection(link.id);
+  const [eight]=await listViewings();
+  await applyCorrection(await previewCorrection([eight.origin],null));
+  const legacy=await exportViewing();
+  for(const rule of legacy.rules)delete rule.members;
+  legacy.facts=legacy.facts.filter(row=>row.id!==three.id);
+  await viewingDb.facts.clear();
+  await viewingDb.rules.clear();
+  expect((await restoreViewing(legacy,false)).invalid).toBe(0);
+  expect((await listViewings())[0]).toMatchObject({origin:eight.origin,binding:null});
+  expect(await startViewing(repaired).restore()).toBe(2100);
+  expect(await startViewing(old).restore()).toBe(0);
 });

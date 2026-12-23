@@ -9,7 +9,7 @@ import { buildWatchUrl, formatTime } from '@/lib/utils';
 import { getDesktopDownloadBridge } from '@/lib/desktop-download-target';
 import { useAuth } from '@/components/auth';
 import { enabledSource } from '@/lib/store';
-import { LocalPlayer, type SavedDownload } from './download-local';
+import { LocalPlayer } from './download-local';
 
 export function ResumeChoice({children}:{children:ReactNode}) {
   const params=useSearchParams();
@@ -22,16 +22,18 @@ export function ResumeChoice({children}:{children:ReactNode}) {
 function CheckPositions({origin,children}:{origin:string;children:ReactNode}) {
   const router=useRouter();
   const [choices,setChoices]=useState<ReturnType<typeof resumeChoices>|null>(null);
-  const [task,select]=useState<SavedDownload>();
+  const [selection,select]=useState<NonNullable<typeof choices>['files'][number]>();
   const [failed,fail]=useState(false);
   useEffect(()=>{
+    if(selection)return;
     let live=true;
     Promise.all([listViewings(),db.downloads.toArray()]).then(([rows,tasks])=>{
       if(live)setChoices(resumeChoices(origin,rows,tasks));
     }).catch(()=>{if(live)fail(true);});
     return ()=>{live=false;};
-  },[origin]);
-  if(task)return <LocalPlayer task={task} onBack={()=>select(undefined)} />;
+  },[origin,selection]);
+  if(selection)return <LocalPlayer task={selection.task} selected={selection.row}
+    onBack={()=>{setChoices(null);select(undefined);}} />;
   if(choices===undefined)return children;
   if(!failed && !choices)return <p role="status">正在核对观看位置…</p>;
   const online=choices?.online;
@@ -41,13 +43,16 @@ function CheckPositions({origin,children}:{origin:string;children:ReactNode}) {
     {failed && <p role="alert">读取失败，请返回重试。原位置已保留。</p>}
     {choices && online && <>
       <p>无法确认剪辑和时间线是否一致。仅选择本次播放位置，不合并记录。</p>
-      {choices.files.map(({row,task})=><button key={task.id} className="btn-ghost block" onClick={()=>select(task)}>
+      {choices.files.map(file=>{
+        const {row,task}=file;
+        return <button key={row.id} className="btn-ghost block" onClick={()=>select(file)}>
         本地 · {formatTime(row.playbackPosition)} · {task.status==='completed'?'打开并核验文件':'尝试重新定位'}
-        <span className="block text-xs">{task.title} · {new Date(row.timestamp).toLocaleString()}</span>
-      </button>)}
+        <span className="block text-xs">{task.title} · {row.sourceKey==='local'?'独立记录':'文件记录'} · {new Date(row.timestamp).toLocaleString()}</span>
+        </button>;
+      })}
       <button className="btn-ghost block" disabled={!available} onClick={()=>router.replace(buildWatchUrl({
         sourceKey:online.sourceKey,vodId:online.vodId,title:online.title,index:online.episodeIndex,
-      })+'&origin='+online.origin+'&intent=resume')}>
+      })+'&origin='+online.origin+'&intent=resume&resumeEvent='+encodeURIComponent(online.id))}>
         在线 · {formatTime(online.playbackPosition)} · {available?'核对片源后播放':'暂不可用'}
         <span className="block text-xs">{online.sourceKey} · {new Date(online.timestamp).toLocaleString()}</span>
       </button>

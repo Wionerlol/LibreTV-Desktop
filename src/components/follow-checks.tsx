@@ -7,7 +7,7 @@ import { api } from '@/lib/client-api';
 import { enabledSource } from '@/lib/store';
 import { projectMarks, releasedSeason } from '@/lib/released';
 import { readLibrary, rowKey, sourceId } from '@/lib/library';
-import { confirmedEnded, followSource, observeRelease, followChange, numberedSeries, updateOrigins } from '@/lib/follow';
+import { releaseSnapshot, confirmedEnded, followSource, observeRelease, followChange, numberedSeries, updateOrigins } from '@/lib/follow';
 import { followStatus, retryFollow } from '@/lib/follow-status';
 import { listViewings, viewingDb } from '@/lib/viewing';
 
@@ -61,8 +61,8 @@ export function FollowChecks() {
                 !fresh || JSON.stringify(fresh)!==JSON.stringify(entry) ||
                 series.count < Math.max(fresh.observed ?? 0,fresh.latest ?? 0,fresh.ignored ?? 0)) continue;
             let next = followChange(projectMarks(fresh,release.origins,release.identities), row, series, Date.now());
-            const endedOrigins=series.ended ? release.origins : undefined;
-            if(JSON.stringify(endedOrigins)!==JSON.stringify(fresh.endedOrigins))next={...next,endedOrigins};
+            next=releaseSnapshot(next,release.origins,series.ended);
+
             const updated = origins && next.latest === series.count ? { ...next, updateOrigins: origins } : next;
             if (updated !== fresh && !save(data => ({ ...data, entries: { ...data.entries, [key]: updated } }))) break;
             failed.delete(key);
@@ -90,8 +90,8 @@ export function FollowChecks() {
                JSON.stringify(entry)!==JSON.stringify(current.entries[key]) ||
                origins.length<Math.max(entry.latest ?? 0,entry.observed ?? 0,entry.ignored ?? 0))continue;
             let next=observeRelease(projectMarks(entry,origins,identities),origins,Date.now());
-            const endedOrigins=confirmedEnded(detail.videoInfo.remarks,origins.length) ? origins : undefined;
-            if(JSON.stringify(endedOrigins)!==JSON.stringify(entry.endedOrigins))next={...next,endedOrigins};
+            next=releaseSnapshot(next,origins,confirmedEnded(detail.videoInfo.remarks,origins.length));
+
             if(next!==entry && !save(data=>({...data,entries:{...data.entries,[key]:next}})))break;
             failed.delete(key);
           } catch { /* Unverified seasons remain retryable. */ }

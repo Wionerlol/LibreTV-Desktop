@@ -302,7 +302,7 @@ function WatchContent() {
         const back = new URLSearchParams(searchParams.toString());
         back.set('url', currentUrl);
         back.delete('position');
-        back.delete('resumeEvent');
+        for (const key of ['resumeEvent','legacy','generic','historyEvent']) back.delete(key);
         if(current)back.set('origin',current.origin);
         if(mode!=='trial') {
           back.delete('mode');

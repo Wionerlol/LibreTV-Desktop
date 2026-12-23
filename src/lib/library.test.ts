@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { libraryCards } from '@/components/library-wall-model';
-import { pinComplete, recoverSeasonMarks, resumeRows, workKey, type Entry } from './library';
+import { pinCaughtUp, pinComplete, recoverSeasonMarks, resumeRows, workKey, type Entry } from './library';
 import type { Viewing } from './viewing';
 
 const first = { sourceKey:'a',vodId:'1',title:'电影',timeline:'t',origin:'o',
@@ -85,4 +85,13 @@ it('recovers legacy per-origin marks without copying ambiguous totals across sea
   expect(upgraded.entries[a].observed).toBe(8);
   expect(data.entries[a].episodeMarks[row.origin]).toBe(true);
   expect(resumeRows([row],{...upgraded,seasons:{}}).current).toEqual([]);
+});
+
+it('releases a manually completed pinned series only after terminal evidence, even without history',()=>{
+  const entry={title:'剧',added:1,follow:true,episodeMarks:{one:true,two:true},releasedOrigins:['one','two']};
+  const data={entries:{series:entry},pin:'series',lists:[]};
+  expect(pinComplete([],data)).toBe(false);
+  expect(pinCaughtUp([],data)).toBe(true);
+  expect(pinCaughtUp([],{...data,entries:{series:{...entry,releasedOrigins:['one','two','three']}}})).toBe(false);
+  expect(pinComplete([],{...data,entries:{series:{...entry,endedOrigins:['one','two']}}})).toBe(true);
 });

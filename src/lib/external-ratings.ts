@@ -94,6 +94,10 @@ export async function externalRatings(ids: string[], signal: AbortSignal) {
         const link = links[id];
         const ratings: Ratings = {};
         if (link?.IMDb) ratings.IMDb = link.IMDb;
+        // A new mapping invalidates the old subject immediately, including
+        // when both this score request and the next mapping request fail.
+        const prior = lastKnown(id)?.Bangumi;
+        if (prior && prior.id!==link?.bgm) setCache('last-external-rating:' + id,{...ratings},ttl * 4);
         if (link?.bgm) {
           try {
             const subject = await fetchUpstreamJson<Parameters<typeof readBangumi>[1]>(
@@ -102,7 +106,6 @@ export async function externalRatings(ids: string[], signal: AbortSignal) {
           } catch {
             partial = true;
             // Never keep a cached rating after a changed identifier.
-            const prior = lastKnown(id)?.Bangumi;
             if (prior?.id === link.bgm && prior.value!==null) ratings.Bangumi = {...prior,cached:true};
             if (ratings.IMDb || ratings.Bangumi) items[id] = ratings;
             continue;

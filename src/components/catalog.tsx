@@ -13,7 +13,7 @@ import { api } from '@/lib/client-api';
 import { readQuality, useAppStore, isSourceDisabled, isInDisabledSubscription, resolveSource } from '@/lib/store';
 import { buildWatchUrl, formatTime, validateSourceUrl } from '@/lib/utils';
 import {
-  charts, channels, uniqueWorks, mergeSubject, cachedWork, withRatings, ratingBatches, type RatingBatch, restoreChart, seriesTitle, sortDiscovery, type Bookmark, type Sort, matchRating, selectScore, platforms, asWork,
+  charts, channels, chartUpdatePending, uniqueWorks, mergeSubject, cachedWork, withRatings, ratingBatches, type RatingBatch, restoreChart, seriesTitle, sortDiscovery, type Bookmark, type Sort, matchRating, selectScore, platforms, asWork,
   type Feed, type Filter, type Platform, type Work,
 } from '@/lib/catalog';
 import { seasonEntry, catalogSource, rememberMatch } from '@/lib/library';
@@ -119,8 +119,8 @@ function Browse({ view, query, onSearch }: Props) {
   const liveRows=activeChart ? results[0]?.data : undefined, fetchingRows=results[0]?.isFetching;
   const [snapshot,setSnapshot]=useState<{chart:number;pages:number;rows:Work[]}>();
   const visible=snapshot?.chart===chart && snapshot.pages===pages && activeChart ? snapshot.rows : undefined;
-  const pendingOrder=!!visible && !!liveRows && (visible.length!==liveRows.length ||
-    visible.some((row,i)=>row.key!==liveRows[i]?.key || row.period!==liveRows[i]?.period || row.rank!==liveRows[i]?.rank));
+  const pendingOrder=!!visible && !!liveRows &&
+    chartUpdatePending(visible,liveRows);
   const chartRows=pendingOrder ? visible : liveRows;
   useEffect(()=>{
     if(!activeChart){ setSnapshot(undefined); return; }

@@ -35,7 +35,7 @@ export function sameDownload(saved: DownloadRef, candidate: DownloadRef) {
   return true;
 }
 
-export async function verifiedDownloadInput(task: DownloadRef) {
+export async function verifiedDownloadInput(task: DownloadRef & {id?:string},selected?:Viewing) {
   const origin = task.origin;
   if (!origin || origin.independent || !task.url || !Number.isSafeInteger(origin.episodeIndex) ||
       origin.episodeIndex < 0 || origin.episodeIndex >= origin.totalEpisodes ||
@@ -47,7 +47,14 @@ export async function verifiedDownloadInput(task: DownloadRef) {
   const revision = (await viewingDb.rules.get(expectedOrigin))?.revisions.at(-1);
   if ((origin.binding === null) !== (revision?.target === null)) return;
   const expectedTimeline = revision?.shared?.key ?? timeline(expectedOrigin, revision?.target);
-  if (origin.expectedTimeline ? origin.expectedTimeline !== expectedTimeline : expectedTimeline !== expectedOrigin) return;
+  if (selected) {
+    // An explicit file event may have been corrected since download. Only
+    // follow its current decision if the event and file still match.
+    if (!task.id || selected.localTaskId!==task.id || selected.origin!==expectedOrigin ||
+        selected.timeline!==expectedTimeline || selected.binding===null ||
+        selected.sourceKey!==origin.sourceKey || selected.vodId!==origin.vodId ||
+        !mediaMatches(selected,origin)) return;
+  } else if (origin.expectedTimeline ? origin.expectedTimeline !== expectedTimeline : expectedTimeline !== expectedOrigin) return;
   return { ...input, expectedOrigin, expectedTimeline };
 }
 
