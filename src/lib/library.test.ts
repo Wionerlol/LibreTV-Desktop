@@ -155,7 +155,8 @@ it('counts a verified previous address only in release status, while its watched
 });
 
 it('preserves stored follow activity when playback loads before the library on a cold start',()=>{
-  const row={...resumed,watched:true,sustained:true,timestamp:100,totalEpisodes:8};
+  const row={...resumed,watched:true,sustained:true,timestamp:100,totalEpisodes:8,
+    duration:2700,playbackPosition:2700,intervals:[[0,2700]] as Viewing['intervals']};
   const key=workKey(row);
   const entry={title:row.title,added:1,follow:true,star:true,latest:10,updateOrigins:['nine','ten']};
   const persisted={entries:{[key]:entry},lists:[]};

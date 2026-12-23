@@ -484,6 +484,16 @@ export function viewingStatus(intervals: Interval[], duration: number, position:
   return { watched, sustained };
 }
 
+// A continuing round retains its position and completion evidence. Only
+// actual viewing after removal can reverse the user's home-page choice.
+export function sustainedAfter(rows: Viewing[], row: Viewing, hiddenAt = Infinity) {
+  if (!row.sustained || row.timestamp <= hiddenAt) return false;
+  const recent = rows.filter(r => r.timeline === row.timeline && r.round === row.round &&
+    r.timestamp > hiddenAt && r.eligible && r.intent !== 'trial');
+  return viewingStatus(recent.flatMap(r => r.intervals), row.duration, row.playbackPosition,
+    Math.max(0, viewingSessions(recent).length - 1)).sustained;
+}
+
 // A provider list can contain specials. Only persist a regular-season
 // baseline when every slot can be classified without guessing.
 function regularCount(input:Input) {

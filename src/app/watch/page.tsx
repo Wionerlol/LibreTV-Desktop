@@ -35,7 +35,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { decodePreview } from '@/components/player-preview';
 import { buildWatchUrl, cn, formatTime } from '@/lib/utils';
 import { canRecover, canRecoverStartup, failoverCandidates } from '@/lib/player-failover';
-
+import { sameConfirmedEpisode, switchPosition } from '@/lib/watch-transition';
 /**
  * 播放页（唯一入口，替代旧版 watch.html → player.html 跳转链）。
  * 状态全部由 URL 驱动：/watch?source=xx&id=..&index=..&title=..
@@ -132,7 +132,7 @@ function WatchContent() {
     if (!episodes.length || checkingOrigin || !detailQuery.data) return false;
     if (!items) return true;
     if(legacy && (!old?.confirmedEpisode || old.confirmedEpisode.origin!==origin ||
-        old.confirmedEpisode.evidence!==current?.evidence || old.playbackPosition!==initial))return true;
+        !sameConfirmedEpisode(old.confirmedEpisode.evidence,current?.evidence) || old.playbackPosition!==initial))return true;
     if (!current) return origin ? items.some(item=>item.raw===origin) : !!directUrl;
     if (origin && point.current?.origin===origin && point.current.evidence!==current.evidence) return true;
     if (mode==='trial')return false;
@@ -289,9 +289,9 @@ function WatchContent() {
       const before=await inspect();
       if(auto && !inSeries && (!verify || !await verify(before)))return changed();
       // Confirm a frame can be decoded before giving up the current player.
-      const resumeAt = sameCut && !original?.currentTime ? previous ?? await getRestorePosition() : undefined;
+      const resumeAt = sameCut ? switchPosition(original) ?? previous ?? await getRestorePosition() : 0;
       if (controller.signal.aborted) return false;
-      await decodePreview(target, sameCut ? original?.currentTime || resumeAt || 0 : 0, controller.signal, store.adFilter);
+      await decodePreview(target, resumeAt, controller.signal, store.adFilter);
       if (controller.signal.aborted || original !== video.current) return false;
       const after=await inspect();
       if(after.evidence!==before.evidence || after.revision!==before.revision)return changed();
@@ -303,9 +303,10 @@ function WatchContent() {
       if (controller.signal.aborted || pending.current !== controller || original !== video.current ||
           (auto && (!original?.ended || !useAppStore.getState().autoplayNext))) return false;
       if (auto) triedRecovery.current = false;
-      point.current = { url: target, origin:after.origin, evidence:after.evidence, position: sameCut ? original?.currentTime || resumeAt : previous,
+      const position = switchPosition(original);
+      point.current = { url: target, origin:after.origin, evidence:after.evidence, position: sameCut ? position ?? resumeAt : previous,
         paused: !auto && !!original?.paused && !original.ended && !original.error && (sameCut || original.readyState >= 2) };
-      if (!auto && currentUrl && current && original?.currentTime) {
+      if (!auto && currentUrl && current && position !== undefined) {
         const back = new URLSearchParams(searchParams.toString());
         back.set('url', currentUrl);
         back.delete('position');
@@ -316,7 +317,7 @@ function WatchContent() {
           back.delete('mode');
           back.delete('intent');
         }
-        setReturnTo({ href: '/watch?' + back, position: original.currentTime, sameCut, evidence:current.evidence });
+        setReturnTo({ href: '/watch?' + back, position, sameCut, evidence:current.evidence });
       }
       setPanel(null);
       setTrialHref('');

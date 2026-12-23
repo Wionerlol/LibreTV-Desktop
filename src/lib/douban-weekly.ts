@@ -1,5 +1,6 @@
 import type { DoubanItem } from './types';
-import { fetchUpstream, getCache, setCache } from './fetch-utils';
+import { fetchUpstream } from './fetch-utils';
+import { olderEdition } from './chart-period';
 
 /**
  * 影视热榜聚合（经 60s API，免 key，https://github.com/vikiboss/60s）。
@@ -9,10 +10,10 @@ import { fetchUpstream, getCache, setCache } from './fetch-utils';
  * 数据中心出口 IP 常被限流，Vercel 上不可依赖）；可用 60S_API_BASE 指向自部署实例。
  */
 
-// Only successful requests publish. Compare start order per chart, even if
-// two responses arrive in the same millisecond or expose no period.
+// Six fixed keys. Expiry starts a refresh without forgetting the last
+// successful edition, which may be newer than a lagging mirror's response.
 let nextRequest = 0;
-const published = new Map<HotListId, number>();
+const published = new Map<HotListId, { request: number; items: DoubanItem[]; expires: number }>();
 
 const CACHE_TTL = 60 * 60 * 1000;
 const UA = 'LibreTV (+https://github.com/LibreSpark/LibreTV)';
@@ -175,9 +176,8 @@ async function fetchJson(path: string, signal?: AbortSignal): Promise<unknown> {
 
 export async function fetchHotList(id: HotListId, signal?: AbortSignal): Promise<DoubanItem[]> {
   signal?.throwIfAborted();
-  const cacheKey = `hot-list:${id}`;
-  const cached = getCache<DoubanItem[]>(cacheKey);
-  if (cached) return cached;
+  const cached = published.get(id);
+  if (cached && Date.now() <= cached.expires) return cached.items;
 
   const request = ++nextRequest;
   let items: DoubanItem[];
@@ -202,9 +202,24 @@ export async function fetchHotList(id: HotListId, signal?: AbortSignal): Promise
   if (items.length === 0) throw new Error('榜单数据为空');
 
   signal?.throwIfAborted();
-  if (request > (published.get(id) ?? 0)) {
-    setCache(cacheKey, items, CACHE_TTL);
-    published.set(id, request);
+  // Another request may have published while we waited. A confirmed
+  // edition takes precedence over request order in either direction.
+  const current = published.get(id);
+  const now = Date.now();
+  if (current) {
+    const previous = current.items[0].period;
+    const incoming = items[0].period;
+    if (olderEdition(incoming, previous)) {
+      if (now <= current.expires) return current.items;
+      // Retain the original observation time, including for score fallback.
+      // A rejected response must not outrank a pending same-edition refresh.
+      const stale = current.items.map(item => ({ ...item, staleAt: now }));
+      published.set(id, { ...current, items: stale, expires: now + CACHE_TTL });
+      return stale;
+    } else if (request < current.request && !olderEdition(previous, incoming)) {
+      return current.items;
+    }
   }
+  published.set(id, { request, items, expires: now + CACHE_TTL });
   return items;
 }

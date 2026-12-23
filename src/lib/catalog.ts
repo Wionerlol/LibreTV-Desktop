@@ -1,3 +1,4 @@
+import { olderEdition } from './chart-period';
 import type { DoubanItem } from './types';
 
 export const platforms = ['豆瓣','IMDb','TMDB','Bangumi'] as const;
@@ -24,9 +25,10 @@ export const channels: Record<string, Feed> = {
 export function asWork(item: DoubanItem, feed: Feed): Work {
   const provider = feed.type === 'calendar' ? 'Bangumi' : '豆瓣';
   const score = Number(item.rating);
-  return { ...item, rank:feed.type==='calendar' ? undefined : item.rank, key: provider + '/' + item.id, provider, scores: {
+  const row: Work = { ...item, rank:feed.type==='calendar' ? undefined : item.rank, key: provider + '/' + item.id, provider, scores: {
     [provider]: score > 0 && score <= 10 ? score : !item.ratingUnknown && item.rating === undefined ? null : undefined,
   } };
+  return item.staleAt ? cachedWork(row, item.staleAt) : row;
 }
 
 type SubjectInfo = Pick<DoubanItem,'id'|'votes'|'rating'|'ratingUnknown'|'retrieved'|'directors'|'cast'|'summary'|'year'|'region'|'genre'|'isTv'>;
@@ -128,7 +130,7 @@ export function chartUpdatePending(visible:Work[],live:Work[]) {
 
 export function restoreChart(rows:Work[], bookmark:Bookmark) {
   const period = rows[0]?.period;
-  if (period && bookmark.period && period !== bookmark.period) return { change:true, key:rows[0]?.key };
+  if (period && bookmark.period && period !== bookmark.period && !olderEdition(period, bookmark.period)) return { change:true, key:rows[0]?.key };
   const position = rows.find(r=>r.key === bookmark.index) ??
     (bookmark.chart === 2 ? undefined : rows.find(r=>r.key===bookmark.neighbor)) ??
     rows[Math.min(rows.length-1, Math.max(0, bookmark.offset ?? 0))];

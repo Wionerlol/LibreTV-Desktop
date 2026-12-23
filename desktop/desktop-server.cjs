@@ -260,7 +260,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
   let retryAfter = 0;
   const sessionLifecycle = new AbortController();
   let signedOut = false;
-  let appActive = 0;
+  const appActive = new Set();
   let mediaActive = 0;
 
   const server = http.createServer({
@@ -295,13 +295,18 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     // Closing a client socket can leave its async Next handler running.
     let mark;
     if (pathname === '/api/hot-list') {
-      // Closing the TCP client first races Next's final write. Before
-      // headers, cancel on the server side so Next sees destroyed immediately
-      // and its request signal cancels upstream. After headers, the chart JSON
-      // is already materialized and finiteReply drains it through 'finish'.
+      // Next installs a backpressure listener before its first Web Stream
+      // write. Destroying the socket in that gap strands its finish promise.
+      // Give that finite JSON pipe one turn to commit, then recheck. Pending
+      // upstream fetches without a writer still cancel synchronously.
       const signal = authority.signal;
-      const cancel = () => {
+      const cancelPending = () => {
         if (!res.headersSent) res.destroy();
+      };
+      const cancel = () => {
+        if (res.headersSent) return;
+        if (res.listenerCount('drain')) setImmediate(cancelPending);
+        else cancelPending();
       };
       if (signal.aborted) return res.destroy();
       signal.addEventListener('abort', cancel, { once: true });
@@ -477,8 +482,13 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     if (!pathnameAllowed(request.method, url.pathname, false)) return response(405);
     const logout = request.method === 'DELETE' && url.pathname === '/api/auth';
     if (signedOut) return response(401);
-    if (!logout && appActive >= APP_ACTIVE_LIMIT) return response(429);
-    appActive += 1;
+    if (!logout && appActive.size >= APP_ACTIVE_LIMIT) return response(429);
+    const pending = Promise.withResolvers();
+    appActive.add(pending.promise);
+    const release = () => {
+      appActive.delete(pending.promise);
+      pending.resolve();
+    };
     let reply;
     try {
       const signal = logout ? request.signal : AbortSignal.any([request.signal, sessionLifecycle.signal]);
@@ -514,8 +524,8 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
       if (error.status === 413 || error.status === 415) return response(error.status);
       return response(error.name === 'TimeoutError' || error.cause?.name === 'TimeoutError' ? 504 : 502);
     } finally {
-      if (reply && !reply.destroyed) reply.once('close', () => { appActive -= 1; });
-      else appActive -= 1;
+      if (reply && !reply.destroyed) reply.once('close', release);
+      else release();
     }
   }
 
@@ -643,7 +653,7 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     listenerListening: server.listening, sockets: peers.size,
     chartRequests: chartRequests.map(trace => ({ ...trace })),
     handlers: activeHandlers.size, handlerKinds: [...activeHandlers.values()],
-    appRequests: appActive, mediaRequests: mediaActive,
+    appRequests: appActive.size, mediaRequests: mediaActive,
   });
 
   async function drain(observe = () => {}) {
@@ -654,7 +664,12 @@ function createDesktopServer({ appHeaderTimeout = 60_000, mediaHeaderTimeout = 3
     observe('renderer-abort');
     if (server.listening) await new Promise((resolve) => server.close(resolve));
     observe('listener-close');
-    await Promise.allSettled(activeHandlers.keys());
+    // server.close can resolve before the peer close callbacks and the
+    // local HTTP client drain. Include both in the same shutdown deadline.
+    await Promise.allSettled([
+      ...activeHandlers.keys(), ...appActive,
+      ...Array.from(peers.values(), socket => new Promise(resolve => socket.once('close', resolve))),
+    ]);
   }
 
   return { server, bindMedia: (handler) => { localMedia = handler; }, bindWindow, load, bootstrap, drain, drainStatus, enable: (handler) => { handleRequest = handler; } };

@@ -734,3 +734,41 @@ for (const started of [false, true]) {
     assert.equal(f.bridge.drainStatus().handlers, 0);
   });
 }
+
+test('榜单管道已监听背压但首个写入尚在微任务中，退出仍收齐 finish 和处理器', { timeout: 4000 }, async t => {
+  const trace = [];
+  const draining = Promise.withResolvers();
+  const f = await fixture(t, { routes: {
+    async '/api/hot-list'(_req, res) {
+      // Match Next's pipeToNodeResponse ordering without requiring the web
+      // workspace in the standalone desktop test installation.
+      const finished = once(res, 'finish');
+      const drain = () => {};
+      res.on('drain', drain);
+      res.once('close', () => res.off('drain', drain));
+      queueMicrotask(() => {
+        trace.push(['abort', res.headersSent]);
+        draining.resolve(f.bridge.drain());
+      });
+      await Response.json({ items: [] }).body.pipeTo(new WritableStream({
+        write(chunk) {
+          trace.push(['write', res.destroyed]);
+          res.flushHeaders();
+          res.write(chunk);
+        },
+        async close() {
+          res.end();
+          await finished;
+          trace.push(['finish', res.writableFinished]);
+        },
+      }));
+    },
+  } });
+  if (!f) return;
+  await Promise.all([f.invoke(request('/api/hot-list')), draining.promise]);
+  assert.deepEqual(trace, [['abort', false], ['write', false], ['finish', true]]);
+  assert.equal(f.bridge.drainStatus().handlers, 0);
+  assert.equal(f.bridge.server.listening, false);
+  assert.equal(f.bridge.drainStatus().sockets, 0);
+  assert.equal(f.bridge.drainStatus().appRequests, 0);
+});

@@ -94,9 +94,9 @@ export function Drawer({
   useEffect(() => {
     if (!mounted) return;
     const handler = (e: KeyboardEvent) => {
+      // The topmost confirmation owns Escape and its focus loop.
+      if (e.defaultPrevented || e.isComposing || document.querySelector('dialog[open], [role="alertdialog"]')) return;
       if (e.key === 'Escape') {
-        // 抽屉内若有确认弹窗等上层对话框（role=alertdialog），Esc 交给它处理，避免一并关闭抽屉
-        if (document.querySelector('[role="alertdialog"]')) return;
         e.stopPropagation();
         onClose();
         return;

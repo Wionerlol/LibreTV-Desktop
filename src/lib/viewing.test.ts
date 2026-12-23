@@ -1,3 +1,4 @@
+import { reconcileViewingLibrary, resumeRows, workKey } from './library';
 import { beforeEach, it, expect, vi } from 'vitest';
 import {
   applyCorrection, exportViewing, linkEquivalent, listViewings, previewCorrection, restoreViewing,
@@ -529,4 +530,44 @@ it('imports an eligible main position even if an earlier batch only contained a 
   expect(await startViewing(input).restore()).toBe(1390);
   expect((await restoreViewing(all,false)).existing).toBe(2);
   expect((await listViewings()).map(row=>row.playbackPosition)).toEqual([120,1390]);
+});
+
+it.each([0.25,1,10])('E-02 / P7-19 keeps a %f second continuation hidden across import without losing its position', async seconds => {
+  const clock=vi.spyOn(performance,'now').mockReturnValue(1000);
+  const date=vi.spyOn(Date,'now').mockImplementation(()=>1700000000000+performance.now());
+  try {
+    const advance=async (delta:number,intent:'resume'|'trial'='resume')=>{
+      const from=await startViewing(input).restore();
+      const video=Object.assign(new EventTarget(),{currentTime:from,paused:false,duration:2700,playbackRate:1,seeking:false});
+      const detach=startViewing(input,intent).attach(video as unknown as HTMLVideoElement,e=>{throw e;});
+      clock.mockReturnValue(performance.now()+delta*1000);
+      video.currentTime+=delta;
+      await detach();
+    };
+    await advance(1390);
+    const key=workKey((await listViewings())[0]);
+    const entry={title:input.title,added:1,star:true,follow:false,hidden:true,hiddenAt:Date.now()};
+    const library={entries:{[key]:entry},lists:[]};
+    const check=async (hidden:boolean)=>{
+      const rows=await listViewings();
+      expect(resumeRows(rows,library).current).toHaveLength(hidden?0:1);
+      const saved=reconcileViewingLibrary(rows,library);
+      expect(saved.entries[key]).toEqual({...entry,hidden});
+      expect(saved.pin).toBeUndefined();
+      expect(resumeRows(rows,saved).hero?.playbackPosition).toBe(hidden?undefined:await startViewing(input).restore());
+    };
+    clock.mockReturnValue(performance.now()+3600000);
+    await advance(seconds);
+    await check(true);
+    const backup=await exportViewing();
+    await viewingDb.facts.clear();
+    expect((await restoreViewing(backup,false)).added).toBe(2);
+    expect(await startViewing(input).restore()).toBe(1390+seconds);
+    await advance(400,'trial');
+    await check(true);
+    await advance(200);
+    await check(true);
+    await advance(180);
+    await check(false);
+  } finally {date.mockRestore();clock.mockRestore();}
 });

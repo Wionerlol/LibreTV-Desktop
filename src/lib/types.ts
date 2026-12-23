@@ -52,6 +52,7 @@ export interface DoubanItem {
   retrieved?: number;
   ratingUnknown?: boolean;
   period?: string;
+  staleAt?: number;
   rank?: number;
   votes?: number;
   year?: number;

@@ -87,10 +87,12 @@ function ResumeAction({ row, playing, select }: { row: Viewing; playing: boolean
         const anchor=position>=0 ? origins.indexOf(published[position]) : -1;
         const successor=anchor>=0 ? stepEpisode(detail,anchor,1,bindings) : undefined;
         const label=detail.episodeInfo?.[anchor]?.label;
-        if(successor && !items[anchor].reused && !playbackConflict(library,row.sourceKey,row.vodId,detail,anchor,row) &&
+        if(successor && !successor.cross && !items[anchor].reused && !playbackConflict(library,row.sourceKey,row.vodId,detail,anchor,row) &&
            mediaMatches(row,{title:detail.videoInfo.title ?? row.title,proof:mediaProof(detail.videoInfo),episodeLabel:label})){
           const origin=origins[successor.index];
-          if(origin===published[position+1] && (entry.updateOrigins?.includes(origin) || skip[0]===origin))i=successor.index;
+          // Ignoring a reminder changes the notification batch, not the
+          // order of the verified releases after the saved episode.
+          if(origin===published[position+1] && number===position+2+skip.length)i=successor.index;
         }
       }
       if (row.nextOrigin && origins[i] !== row.nextOrigin) return null;

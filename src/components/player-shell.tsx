@@ -195,7 +195,7 @@ export function PlayerShell({
     restoreCleanupRef.current = null;
     const rate = video.playbackRate;
     const wasPlaying = !video.paused;
-    const previous = restoredRef.current ? video.currentTime : 0;
+    const previous = restoredRef.current ? video.currentTime : undefined;
     const resumePaused = restoredRef.current ? !wasPlaying : propsRef.current.pausedOnLoad;
     restoredRef.current = false;
     detachViewing.current?.();
@@ -217,7 +217,7 @@ export function PlayerShell({
 
       restoreInFlight = true;
       try {
-        const saved = previous || (await propsRef.current.getRestorePosition?.()) || 0;
+        const saved = previous ?? (await propsRef.current.getRestorePosition?.()) ?? 0;
         if (cancelled) return;
         const currentDuration = artRef.current?.duration || video.duration || duration;
         let prefetchAnchor = video.currentTime;

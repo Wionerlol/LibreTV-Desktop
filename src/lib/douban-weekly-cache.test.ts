@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { asWork, charts, restoreChart } from './catalog';
-import { fetchHotList } from './douban-weekly';
+let fetchHotList: typeof import('./douban-weekly').fetchHotList;
 
 vi.mock('./ssrf', () => ({ checkUpstreamAllowed: async () => ({ ok: true }) }));
 
@@ -13,8 +13,10 @@ function chart(period: string, rating: number) {
 
 const upstream = vi.fn<typeof fetch>();
 let now = Date.now();
-beforeEach(() => {
-  // Expire the previous scenario's cache, but keep concurrent requests in the same millisecond.
+beforeEach(async () => {
+  // Each scenario has its own latest edition, even after the cache TTL expires.
+  vi.resetModules();
+  ({ fetchHotList } = await import('./douban-weekly'));
   now += 7_200_002;
   vi.spyOn(Date, 'now').mockReturnValue(now);
   vi.stubEnv('60S_API_BASE', 'https://60s.viki.moe');
@@ -72,6 +74,69 @@ describe('hot list cache publication', () => {
     await expect(fetchHotList(id)).rejects.toThrow('offline');
     expect((await fetchHotList(id))[0].period).toBe(newer);
     expect(upstream).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('weekly edition protection', () => {
+  const future = '2026-12-21';
+  for (const overlap of [false, true]) {
+    it.each([older, newer, future])(`handles fallback %s (${overlap ? 'overlap' : 'expired'})`, async period => {
+      vi.stubEnv('60S_API_BASE', 'https://primary.invalid');
+      const held = Promise.withResolvers<Response>();
+      upstream.mockReturnValueOnce(held.promise)
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        .mockResolvedValueOnce(chart(period, 6));
+      const first = fetchHotList(id);
+      if (!overlap) {
+        held.resolve(chart(newer, 8));
+        await first;
+        vi.mocked(Date.now).mockReturnValue(now + 3_600_001);
+      }
+      const second = await fetchHotList(id);
+      held.resolve(chart(newer, 8));
+      const initial = await first;
+      const result = await fetchHotList(id);
+      const expected = period === older ? newer : period;
+      expect(initial[0].period).toBe(overlap && period === future ? future : newer);
+      expect(second[0].period).toBe(overlap ? period : expected);
+      expect(result[0]).toMatchObject({ period: expected, rating: period === older ? '8' : '6' });
+      if (period === older) expect(result[0].retrieved).toBe(now);
+      const rows = result.map(item => asWork(item, charts[6]));
+      expect(!!rows[0].cachedRating).toBe(!overlap && period === older);
+      expect(restoreChart(rows, { chart: 6, index: rows[1].key, offset: 1, period: newer }))
+        .toEqual({ change: period === future, key: rows[period === future ? 0 : 1].key });
+      expect(upstream.mock.calls.map(([url]) => new URL(String(url)).hostname))
+        .toEqual(['primary.invalid', 'primary.invalid', '60s.viki.moe']);
+    });
+  }
+
+  it('lets an in-flight same-edition refresh supersede a rejected stale fallback', async () => {
+    const held = Promise.withResolvers<Response>();
+    upstream.mockResolvedValueOnce(chart(newer, 6)).mockReturnValueOnce(held.promise)
+      .mockResolvedValueOnce(chart(older, 5));
+    await fetchHotList(id);
+    vi.mocked(Date.now).mockReturnValue(now + 3_600_001);
+    const refresh = fetchHotList(id);
+    expect((await fetchHotList(id))[0]).toMatchObject({ period: newer, rating: '6', retrieved: now });
+    held.resolve(chart(newer, 8));
+    await refresh;
+    const result = (await fetchHotList(id))[0];
+    expect(result).toMatchObject({ period: newer, rating: '8', retrieved: now + 3_600_001 });
+    expect(result.staleAt).toBeUndefined();
+  });
+
+  it.each(['edition-2', '2026-02-30', ''])('does not infer date order for %s', async period => {
+    upstream.mockResolvedValueOnce(chart(newer, 8)).mockResolvedValueOnce(chart(period, 7));
+    await fetchHotList(id);
+    vi.mocked(Date.now).mockReturnValue(now + 3_600_001);
+    expect((await fetchHotList(id))[0]).toMatchObject({ period, rating: '7' });
+  });
+
+  it('does not reset the saved position when only an older edition is available after restart', async () => {
+    upstream.mockResolvedValueOnce(chart(older, 8));
+    const rows = (await fetchHotList(id)).map(item => asWork(item, charts[6]));
+    expect(restoreChart(rows, { chart: 6, index: rows[1].key, offset: 1, period: newer }))
+      .toEqual({ change: false, key: rows[1].key });
   });
 });
 

@@ -5,7 +5,7 @@ import type { Viewing } from './viewing';
 
 const film = {sourceKey:'source',vodId:'1',title:'电影',totalEpisodes:1,episodeIndex:0,
   main:true,eligible:true,sustained:true,intent:'resume',timestamp:100,origin:'a',timeline:'t',
-  round:'round',watched:false,playbackPosition:1390,intervals:[[0,1390]]} as Viewing;
+  round:'round',watched:false,duration:2700,playbackPosition:1390,intervals:[[0,1390]]} as Viewing;
 const series = {...film,title:'剧集',totalEpisodes:8,episodeIndex:7};
 const trial = {...film,intent:'trial' as const,eligible:false,main:false,sustained:false,
   timestamp:300,playbackPosition:10,intervals:[[0,10]] as Viewing['intervals']};

@@ -1,5 +1,6 @@
+import { episodeNumber } from './episode-label';
 import type { Scores } from './catalog';
-import type { Viewing } from './viewing';
+import { sustainedAfter, type Viewing } from './viewing';
 
 export type Entry = {
   title: string; score?: number; platform?: string; year?: number; region?: string; genre?: string; pic?: string; added: number; want?: boolean; star?: boolean;
@@ -320,15 +321,30 @@ export function reconcileViewingLibrary(rows:Viewing[],library:Library) {
     if(!row.sustained || changes[id])continue;
     const root=workKey(row,data);
     const parent=data.entries[root];
-    if(parent?.hidden && row.timestamp>(parent.hiddenAt ?? Infinity))changes[root]={...parent,hidden:false};
+    if(parent?.hidden && sustainedAfter(rows,row,parent.hiddenAt))changes[root]={...parent,hidden:false};
     const current=data.entries[id];
-    if(current && !(current.hidden && row.timestamp>(current.hiddenAt ?? Infinity)))continue;
+    if(current && !(current.hidden && sustainedAfter(rows,row,current.hiddenAt)))continue;
     changes[id]=current ? {...current,hidden:false} :
       {title:row.title,pic:row.pic?.match(/^https?:\/\//i)?row.pic:undefined,added:row.timestamp};
   }
   const release=pinComplete(rows,data);
   return release || Object.keys(changes).length ? {...data,pin:release ? undefined : data.pin,
     entries:{...data.entries,...changes}} : data;
+}
+
+// A notification may omit ignored episodes. Only skip an unbroken run
+// of explicit watched marks anchored to the same verified release list.
+export function homeSuccessor(row:Viewing,entry:Entry|undefined,playing:boolean) {
+  const current=episodeNumber(row.episodeLabel,row.binding)?.episode;
+  const published=entry?.releasedOrigins;
+  const skip:string[]=[];
+  if(current && published && !playing && (row.binding===undefined || row.binding==='auto')){
+    const anchor=published[current-1];
+    if(anchor && (anchor===row.origin || entry.releaseAliases?.[anchor]===row.origin)){
+      for(let i=current;i<published.length && entry.episodeMarks?.[published[i]];i++)skip.push(published[i]);
+    }
+  }
+  return {number:current ? current+skip.length+1 : undefined,skip};
 }
 
 export function resumeRows(rows: Viewing[], library: Library) {
@@ -342,11 +358,15 @@ export function resumeRows(rows: Viewing[], library: Library) {
     seen.add(key);
     const entry = rowEntry(library,row);
     const root = library.entries[key];
-    const hidden = root?.hidden && !(row.sustained && row.timestamp > (root.hiddenAt ?? Infinity));
+    const hidden = root?.hidden && !sustainedAfter(rows,row,root.hiddenAt);
     const { playing } = state(row, entry);
     if(key===library.pin && caughtUp && !playing)return false;
-    const next = row.nextOrigin && row.binding !== null && row.totalEpisodes > 1 &&
-      !(entry ? releaseWatched(entry,row.nextOrigin,id=>finished.has(id)) : finished.has(row.nextOrigin));
+    // Use the same anchored sequence as the home action. A manual mark on
+    // the adjacent episode alone does not exhaust an existing season.
+    const {skip,number}=homeSuccessor(row,entry,playing);
+    const target=skip.length && number ? (skip[0]===row.nextOrigin ? entry?.releasedOrigins?.[number-1] : undefined) : row.nextOrigin;
+    const next = target && row.binding !== null && row.totalEpisodes > 1 &&
+      !(entry ? releaseWatched(entry,target,id=>finished.has(id)) : finished.has(target));
     const season=catalogSource(library,row);
     const route=season ? library.seasons?.[season] : undefined;
     const linkedSeason=route?.fromSource===sourceId(row) && (row.binding===undefined || row.binding==='auto') &&
